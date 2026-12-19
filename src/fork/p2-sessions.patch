@@ -1,0 +1,300 @@
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -672,6 +672,8 @@
+     }
+   } else if (command == "retryIn") {
+     Q_EMIT retryIn(args.toInt());
++  } else if (command == "inputSessionGenerations") {
++    qDebug().noquote() << "Authenticated input session generations:" << args;
+   } else if (command == "peerFingerprint") {
+     Q_EMIT peerFingerprint(args);
+   } else if (command == "missingKeyboardLayouts") {
+--- a/src/lib/net/SecureSocket.cpp
++++ b/src/lib/net/SecureSocket.cpp
+@@ -613,7 +613,7 @@
+   sendEvent(StreamInputShutdown);
+ }
+ 
+-bool SecureSocket::verifyCertFingerprint(const QString &FingerprintDatabasePath) const
++bool SecureSocket::verifyCertFingerprint(const QString &FingerprintDatabasePath)
+ {
+   const auto cert = SSL_get_peer_certificate(m_ssl->m_ssl);
+   const auto sha256 = deskflow::sslCertFingerprint(cert, QCryptographicHash::Sha256);
+@@ -637,6 +637,7 @@
+     return false;
+   }
+ 
++  m_verifiedPeer = sha256;
+   LOG_DEBUG("fingerprint matches trusted fingerprint");
+   return true;
+ }
+--- a/src/lib/net/SecureSocket.h
++++ b/src/lib/net/SecureSocket.h
+@@ -7,6 +7,7 @@
+ 
+ #pragma once
+ 
++#include "net/Fingerprint.h"
+ #include "net/SecurityLevel.h"
+ #include "net/TCPSocket.h"
+ 
+@@ -68,6 +69,12 @@
+   void initSsl(bool server);
+   bool loadCertificate(const QString &filename);
+ 
++  // Read only after the secure accept event has handed off the connection.
++  const Fingerprint &verifiedPeer() const
++  {
++    return m_verifiedPeer;
++  }
++
+ private:
+   // SSL
+   void initContext(bool server);
+@@ -78,7 +85,7 @@
+   bool showCertificate() const;
+   void checkResult(int n, int &retry);
+   void disconnect();
+-  bool verifyCertFingerprint(const QString &FingerprintDatabasePath) const;
++  bool verifyCertFingerprint(const QString &FingerprintDatabasePath);
+ 
+   ISocketMultiplexerJob *serviceConnect(ISocketMultiplexerJob *const socket, bool, bool, bool);
+ 
+@@ -93,6 +100,7 @@
+   std::mutex ssl_mutex_;
+ 
+   std::unique_ptr<Ssl> m_ssl;
++  Fingerprint m_verifiedPeer;
+   bool m_secureReady = false;
+   bool m_fatal = false;
+   SecurityLevel m_securityLevel = SecurityLevel::Encrypted;
+--- a/src/lib/server/CMakeLists.txt
++++ b/src/lib/server/CMakeLists.txt
+@@ -34,6 +34,7 @@
+   Config.h
+   InputFilter.cpp
+   InputFilter.h
++  InputSessions.h
+   PrimaryClient.cpp
+   PrimaryClient.h
+   Server.cpp
+diff --git a/src/lib/server/InputSessions.h b/src/lib/server/InputSessions.h
+new file mode 100644
+--- /dev/null
++++ b/src/lib/server/InputSessions.h
+@@ -0,0 +1,55 @@
++/*
++ * DeskSkim -- mouse and keyboard sharing utility
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#pragma once
++
++#include <QByteArray>
++#include <QHash>
++#include <QUuid>
++
++#include <utility>
++
++namespace deskflow::server {
++
++class InputSessions
++{
++public:
++  // Only the input event thread owns this registry.
++  bool admit(const void *connection, const QByteArray &verifiedFingerprint)
++  {
++    if (!connection || verifiedFingerprint.size() != 32 || m_sessions.contains(connection))
++      return false;
++
++    for (const auto &session : std::as_const(m_sessions)) {
++      if (session.fingerprint == verifiedFingerprint)
++        return false;
++    }
++
++    m_sessions.insert(connection, {verifiedFingerprint, QUuid::createUuid()});
++    return true;
++  }
++
++  void remove(const void *connection)
++  {
++    m_sessions.remove(connection);
++  }
++
++  QUuid generation(const void *connection) const
++  {
++    const auto session = m_sessions.constFind(connection);
++    return session == m_sessions.constEnd() ? QUuid{} : session->generation;
++  }
++
++private:
++  struct Session
++  {
++    QByteArray fingerprint;
++    QUuid generation;
++  };
++
++  QHash<const void *, Session> m_sessions;
++};
++
++}
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -19,6 +19,7 @@
+ #include "deskflow/ProtocolTypes.h"
+ #include "deskflow/StreamChunker.h"
+ #include "deskflow/ipc/CoreIpc.h"
++#include "net/SecureSocket.h"
+ #include "net/TCPSocket.h"
+ #include "server/ClientListener.h"
+ #include "server/ClientProxy.h"
+@@ -29,6 +30,9 @@
+ #include <algorithm>
+ #include <array>
+ #endif
++#include <QJsonDocument>
++#include <QJsonObject>
++
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+@@ -318,12 +322,19 @@
+ {
+   const auto primaryName = getName(m_primaryClient);
+   QStringList clientList;
+-  for (const auto &[name, _] : m_clients) {
+-    if (name != primaryName) {
+-      clientList.append(QString::fromStdString(name));
+-    }
++  QJsonObject generations;
++  for (const auto &[name, client] : m_clients) {
++    if (name == primaryName)
++      continue;
++    const auto screen = QString::fromStdString(name);
++    clientList.append(screen);
++    const auto generation = m_inputSessions.generation(client);
++    if (!generation.isNull())
++      generations.insert(screen, generation.toString(QUuid::WithoutBraces));
+   }
+   ipcSendToClient("connectedClients", clientList.join(","));
++  ipcSendToClient("inputSessionGenerations",
++                  QString::fromUtf8(QJsonDocument(generations).toJson(QJsonDocument::Compact)));
+ }
+ 
+ std::string Server::getName(const BaseClientProxy *client) const
+@@ -1893,6 +1904,16 @@
+     return false;
+   }
+ 
++  const auto *stream = client->getStream();
++  if (const auto *filter = dynamic_cast<const PacketStreamFilter *>(stream))
++    stream = filter->getStream();
++
++  if (const auto *secure = dynamic_cast<const SecureSocket *>(stream);
++      secure && secure->verifiedPeer().isValid() && !m_inputSessions.admit(client, secure->verifiedPeer().data)) {
++    LOG_WARN("the authenticated device already has an active input connection");
++    return false;
++  }
++
+   // add event handlers
+   m_events->addHandler(EventTypes::ComputerShapeChanged, client->getEventTarget(), [this, client](const auto &) {
+     handleShapeChanged(client);
+@@ -1937,6 +1958,7 @@
+   // remove from list
+   m_clients.erase(getName(client));
+   m_clientSet.erase(i);
++  m_inputSessions.remove(client);
+ 
+   return true;
+ }
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -16,6 +16,7 @@
+ #include "deskflow/KeyTypes.h"
+ #include "deskflow/MouseTypes.h"
+ #include "server/Config.h"
++#include "server/InputSessions.h"
+ 
+ #include <climits>
+ #include <map>
+@@ -411,6 +412,7 @@
+   using ClientSet = std::set<BaseClientProxy *>;
+   ClientList m_clients;
+   ClientSet m_clientSet;
++  deskflow::server::InputSessions m_inputSessions;
+ 
+   // all old connections that we're waiting to hangup
+   using OldClients = std::map<BaseClientProxy *, EventQueueTimer *>;
+--- a/src/unittests/server/CMakeLists.txt
++++ b/src/unittests/server/CMakeLists.txt
+@@ -28,3 +28,10 @@
+   SOURCE ClientProxyTests.cpp
+   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/server"
+ )
++
++create_test(
++  NAME InputSessionTests
++  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
++  DEPENDS server
++  SOURCE InputSessionTests.cpp
++)
+diff --git a/src/unittests/server/InputSessionTests.cpp b/src/unittests/server/InputSessionTests.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/unittests/server/InputSessionTests.cpp
+@@ -0,0 +1,55 @@
++/*
++ * DeskSkim -- mouse and keyboard sharing utility
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#include "server/InputSessions.h"
++
++#include <QTest>
++
++class InputSessionTests : public QObject
++{
++  Q_OBJECT
++
++private Q_SLOTS:
++  void requiresVerifiedIdentity()
++  {
++    deskflow::server::InputSessions sessions;
++    const int connection = 0;
++    QVERIFY(!sessions.admit(&connection, QByteArray("malformed")));
++    QVERIFY(sessions.generation(&connection).isNull());
++  }
++
++  void reconnectGetsNewGeneration()
++  {
++    deskflow::server::InputSessions sessions;
++    const QByteArray fingerprint(32, 'A');
++    const int first = 0;
++    const int duplicate = 1;
++    QVERIFY(sessions.admit(&first, fingerprint));
++    const auto original = sessions.generation(&first);
++    QVERIFY(!original.isNull());
++    QVERIFY(!sessions.admit(&duplicate, fingerprint));
++    sessions.remove(&first);
++    QVERIFY(sessions.admit(&duplicate, fingerprint));
++    QVERIFY(sessions.generation(&first).isNull());
++    QVERIFY(sessions.generation(&duplicate) != original);
++    sessions.remove(&first);
++    QVERIFY(!sessions.generation(&duplicate).isNull());
++  }
++
++  void separatePeersStayActive()
++  {
++    deskflow::server::InputSessions sessions;
++    const int first = 0;
++    const int second = 1;
++    QVERIFY(sessions.admit(&first, QByteArray(32, 'A')));
++    QVERIFY(sessions.admit(&second, QByteArray(32, 'B')));
++    const auto other = sessions.generation(&second);
++    sessions.remove(&first);
++    QCOMPARE(sessions.generation(&second), other);
++  }
++};
++
++QTEST_GUILESS_MAIN(InputSessionTests)
++#include "InputSessionTests.moc"

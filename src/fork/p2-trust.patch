@@ -1,0 +1,411 @@
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -38,6 +38,7 @@
+ #include <QCloseEvent>
+ #include <QDesktopServices>
+ #include <QFileDialog>
++#include <QInputDialog>
+ #include <QLocalServer>
+ #include <QLocalSocket>
+ #include <QMenu>
+@@ -77,6 +78,7 @@
+       m_actionTrayQuit{new QAction(this)},
+       m_actionRestore{new QAction(this)},
+       m_actionSettings{new QAction(this)},
++      m_actionRevokeTrust{new QAction(this)},
+       m_actionStartCore{new QAction(this)},
+       m_actionRestartCore{new QAction(this)},
+       m_actionStopCore{new QAction(this)},
+@@ -265,6 +267,7 @@
+   connect(m_actionTrayQuit, &QAction::triggered, this, &MainWindow::close);
+   connect(m_actionRestore, &QAction::triggered, this, &MainWindow::showAndActivate);
+   connect(m_actionSettings, &QAction::triggered, this, &MainWindow::openSettings);
++  connect(m_actionRevokeTrust, &QAction::triggered, this, &MainWindow::revokeTrust);
+   connect(m_actionStartCore, &QAction::triggered, this, &MainWindow::startCore);
+   connect(m_actionRestartCore, &QAction::triggered, this, &MainWindow::resetCore);
+   connect(m_actionStopCore, &QAction::triggered, this, &MainWindow::stopCore);
+@@ -642,6 +645,7 @@
+   m_menuFile->addAction(m_actionQuit);
+ 
+   m_menuEdit->addAction(m_actionSettings);
++  m_menuEdit->addAction(m_actionRevokeTrust);
+   m_menuEdit->addAction(tr("图片剪贴板…"), this, [this] {
+     const QString program = QCoreApplication::applicationDirPath() + QStringLiteral("/deskskim-clipboard")
+ #ifdef Q_OS_WIN
+@@ -829,17 +833,21 @@
+ 
+ void MainWindow::handlePeerFingerprint(const QString &fingerprint)
+ {
+-  const auto sha256Text = QString(fingerprint).remove(':');
++  const auto sha256Text = QString(fingerprint).remove(':').toLower();
+   const Fingerprint sha256 = {QCryptographicHash::Sha256, QByteArray::fromHex(sha256Text.toLatin1())};
+-
+-  const bool isClient = m_coreProcess.mode() == CoreMode::Client;
++  if (!sha256.isValid() || sha256.data.toHex() != sha256Text.toLatin1())
++    return;
++
++  const auto role = m_coreProcess.mode();
++  const auto path = trustedFingerprintDatabase();
++  const bool isClient = role == CoreMode::Client;
+   if ((isClient && m_checkedServers.contains(sha256Text)) || (!isClient && m_checkedClients.contains(sha256Text))) {
+     qDebug("ignoring fingerprint, already handled");
+     return;
+   }
+ 
+   FingerprintDatabase db;
+-  db.read(trustedFingerprintDatabase());
++  db.read(path);
+ 
+   if (db.isTrusted(sha256)) {
+     qDebug("fingerprint is trusted");
+@@ -857,9 +865,10 @@
+   FingerprintDialog fingerprintDialog(this, m_fingerprint, mode, sha256);
+ 
+   if (fingerprintDialog.exec() == QDialog::Accepted) {
+-    db.addTrusted(sha256);
+-    if (!db.write(trustedFingerprintDatabase())) {
+-      qCritical().noquote() << "unable to write fingerprint to db:" << trustedFingerprintDatabase();
++    if (role != m_coreProcess.mode() || path != trustedFingerprintDatabase())
++      return;
++    if (!FingerprintDatabase::updateTrusted(path, sha256, true)) {
++      qCritical().noquote() << "unable to write fingerprint to db:" << path;
+       m_coreProcess.stop();
+       return;
+     }
+@@ -870,6 +879,42 @@
+       m_checkedClients.removeAll(sha256Text);
+     }
+   }
++}
++
++void MainWindow::revokeTrust()
++{
++  const auto role = m_coreProcess.mode();
++  const auto path = trustedFingerprintDatabase();
++  FingerprintDatabase db;
++  db.read(path);
++
++  const auto title = tr("Revoke device trust");
++  QStringList entries;
++  for (const auto &fingerprint : db.fingerprints())
++    entries.append(fingerprint.toDbLine());
++
++  if (entries.isEmpty()) {
++    QMessageBox::information(this, title, tr("No trusted devices for the current role."));
++    return;
++  }
++
++  bool accepted = false;
++  const auto selected = QInputDialog::getItem(
++      this, title, tr("Select a device fingerprint. Revoking trust stops sharing."), entries, 0, false, &accepted
++  );
++  if (!accepted || role != m_coreProcess.mode() || path != trustedFingerprintDatabase())
++    return;
++
++  const auto fingerprint = Fingerprint::fromDbLine(selected);
++  if (!FingerprintDatabase::updateTrusted(path, fingerprint, false)) {
++    QMessageBox::warning(this, title, tr("Could not save the trust change."));
++    return;
++  }
++
++  m_checkedServers.removeAll(QString::fromLatin1(fingerprint.data.toHex()));
++  m_checkedClients.removeAll(QString::fromLatin1(fingerprint.data.toHex()));
++  if (m_coreProcess.processState() != deskflow::core::ProcessState::Stopped)
++    m_coreProcess.stop();
+ }
+ 
+ bool MainWindow::maybeHideToTray()
+@@ -1043,6 +1088,7 @@
+   //: %1 will be the replaced with the appname
+   m_actionRestore->setText(tr("&Open %1").arg(kAppName));
+   m_actionSettings->setText(tr("&Preferences"));
++  m_actionRevokeTrust->setText(tr("Revoke device trust…"));
+   m_actionStartCore->setText(tr("&Start"));
+   m_actionRestartCore->setText(tr("Rest&art"));
+   m_actionStopCore->setText(tr("S&top"));
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -119,6 +119,7 @@
+   void handleUnrecognisedClient(const QString &clientName);
+   void handleConnectionRefused(deskflow::core::ConnectionRefusal reason);
+   void handlePeerFingerprint(const QString &fingerprint);
++  void revokeTrust();
+   void handleMissingKeyboardLayouts(const QString &layouts);
+   void closeEvent(QCloseEvent *event) override;
+   bool maybeHideToTray();
+@@ -198,6 +199,7 @@
+   QAction *m_actionTrayQuit = nullptr;
+   QAction *m_actionRestore = nullptr;
+   QAction *m_actionSettings = nullptr;
++  QAction *m_actionRevokeTrust = nullptr;
+   QAction *m_actionStartCore = nullptr;
+   QAction *m_actionRestartCore = nullptr;
+   QAction *m_actionStopCore = nullptr;
+--- a/src/lib/gui/dialogs/FingerprintDialog.cpp
++++ b/src/lib/gui/dialogs/FingerprintDialog.cpp
+@@ -52,17 +52,19 @@
+     m_lblHeader->setAlignment(Qt::AlignHCenter);
+     m_lblFooter->setAlignment(Qt::AlignHCenter);
+ 
+-    auto body =
+-        tr("Compare the fingerprints in this dialog to those on the %1.\n"
+-           "Only connect if they match!");
++    const auto code = isServer ? Fingerprint::pairingCode(localFingerprint, remoteFingerprint)
++                               : Fingerprint::pairingCode(remoteFingerprint, localFingerprint);
++    const auto body = code.isEmpty()
++                          ? tr("Compare the full fingerprints on both devices before approving.")
++                          : tr("Pairing code %1\nCompare this code on both devices before approving.").arg(code);
+ 
+     if (isServer) {
+       setWindowTitle(tr("New client connecting"));
+-      m_lblHeader->setText(body.arg(tr("client")));
++      m_lblHeader->setText(body);
+       m_lblFooter->setText(tr("\nTrust client and allow connection?\n"));
+     } else {
+       setWindowTitle(tr("Connecting to a new server"));
+-      m_lblHeader->setText(body.arg(tr("server")));
++      m_lblHeader->setText(body);
+       m_lblFooter->setText(tr("\nDo you want to connect to the server?\n"));
+     }
+ 
+--- a/src/lib/net/Fingerprint.cpp
++++ b/src/lib/net/Fingerprint.cpp
+@@ -59,6 +59,20 @@
+   return result;
+ }
+ 
++QString Fingerprint::pairingCode(const Fingerprint &server, const Fingerprint &client)
++{
++  using QCryptographicHash::Sha256;
++  if (server.type != Sha256 || client.type != Sha256 || !server.isValid() || !client.isValid())
++    return {};
++
++  QCryptographicHash hash(Sha256);
++  hash.addData("DeskSkim pairing v1");
++  hash.addData(server.data);
++  hash.addData(client.data);
++  const auto code = QString::fromLatin1(hash.result().left(6).toHex().toUpper());
++  return code.mid(0, 4) + '-' + code.mid(4, 4) + '-' + code.mid(8, 4);
++}
++
+ QString Fingerprint::typeToString(QCryptographicHash::Algorithm type)
+ {
+   switch (type) {
+--- a/src/lib/net/Fingerprint.h
++++ b/src/lib/net/Fingerprint.h
+@@ -28,6 +28,7 @@
+   bool operator==(const Fingerprint &other) const = default;
+   QString toDbLine() const;
+   static Fingerprint fromDbLine(const QString &line);
++  static QString pairingCode(const Fingerprint &server, const Fingerprint &client);
+   static QString typeToString(QCryptographicHash::Algorithm type);
+   static QCryptographicHash::Algorithm typeFromString(const QString &type);
+ };
+--- a/src/lib/net/FingerprintDatabase.cpp
++++ b/src/lib/net/FingerprintDatabase.cpp
+@@ -7,16 +7,21 @@
+ 
+ #include "FingerprintDatabase.h"
+ 
++#include <QDir>
+ #include <QFile>
++#include <QFileInfo>
++#include <QLockFile>
++#include <QSaveFile>
+ #include <QTextStream>
+ 
+-void FingerprintDatabase::read(const QString &path)
++bool FingerprintDatabase::read(const QString &path)
+ {
+   QFile file(path);
+   if (!file.open(QIODevice::ReadOnly))
+-    return;
++    return false;
+   QTextStream in(&file);
+   readStream(in);
++  return in.status() == QTextStream::Ok;
+ }
+ 
+ void FingerprintDatabase::readStream(QTextStream &in)
+@@ -40,17 +45,24 @@
+     if (!fingerprint.isValid()) {
+       continue;
+     }
++    const auto canonical = fingerprint.toDbLine();
++    if (line.startsWith("v2:") ? line.toLower() != canonical
++                                : line.toLower().toLatin1() != fingerprint.data.toHex(':'))
++      continue;
+     m_fingerprints.append(fingerprint);
+   }
+ }
+ 
+ bool FingerprintDatabase::write(const QString &path)
+ {
+-  QFile file(path);
++  QSaveFile file(path);
+   if (!file.open(QIODevice::WriteOnly))
+     return false;
+   QTextStream out(&file);
+-  return (writeStream(out));
++  if (!writeStream(out))
++    return false;
++  out.flush();
++  return out.status() == QTextStream::Ok && file.commit();
+ }
+ 
+ bool FingerprintDatabase::writeStream(QTextStream &out)
+@@ -66,6 +78,30 @@
+     out << fingerprint.toDbLine() << "\n";
+   }
+   return true;
++}
++
++bool FingerprintDatabase::updateTrusted(const QString &path, const Fingerprint &fingerprint, bool trusted)
++{
++  if (!fingerprint.isValid() || !QDir().mkpath(QFileInfo(path).absolutePath()))
++    return false;
++
++  QLockFile lock(path + QStringLiteral(".lock"));
++  if (!lock.tryLock(1000))
++    return false;
++
++  FingerprintDatabase db;
++  if (QFile::exists(path) && !db.read(path))
++    return false;
++
++  if (db.isTrusted(fingerprint) == trusted)
++    return true;
++
++  if (trusted)
++    db.addTrusted(fingerprint);
++  else
++    db.m_fingerprints.removeAll(fingerprint);
++
++  return db.write(path);
+ }
+ 
+ void FingerprintDatabase::clear()
+--- a/src/lib/net/FingerprintDatabase.h
++++ b/src/lib/net/FingerprintDatabase.h
+@@ -14,11 +14,13 @@
+ class FingerprintDatabase
+ {
+ public:
+-  void read(const QString &path);
++  bool read(const QString &path);
+   bool write(const QString &path);
+ 
+   void readStream(QTextStream &in);
+   bool writeStream(QTextStream &out);
++
++  static bool updateTrusted(const QString &path, const Fingerprint &fingerprint, bool trusted);
+ 
+   void clear();
+   void addTrusted(const Fingerprint &fingerprint);
+--- a/src/lib/net/SecureSocket.cpp
++++ b/src/lib/net/SecureSocket.cpp
+@@ -624,28 +624,16 @@
+   if (!sha256.isValid())
+     return false;
+ 
+-  const auto fingerprint = deskflow::formatSSLFingerprint(sha256.data, false);
+-  LOG_DEBUG("peer fingerprint: %s", qPrintable(fingerprint));
+-  ipcSendToClient("peerFingerprint", fingerprint);
+-
+-  QFile file(FingerprintDatabasePath);
+-
+   FingerprintDatabase db;
+-  db.read(FingerprintDatabasePath);
+-  const bool emptyDB = db.fingerprints().empty();
+-
+-  const auto &path = FingerprintDatabasePath;
+-  if (file.exists() && emptyDB) {
+-    LOG_ERR("failed to open trusted fingerprints file: %s", qPrintable(path));
+-    return false;
+-  }
+-
+-  if (!emptyDB) {
+-    LOG_DEBUG("read %d fingerprint(s) from file: %s", db.fingerprints().size(), qPrintable(path));
++  if (QFile::exists(FingerprintDatabasePath) && !db.read(FingerprintDatabasePath)) {
++    LOG_ERR("failed to read trusted fingerprints file: %s", qPrintable(FingerprintDatabasePath));
++    return false;
+   }
+ 
+   if (!db.isTrusted(sha256)) {
++    const auto fingerprint = deskflow::formatSSLFingerprint(sha256.data, false);
+     LOG_WARN("fingerprint does not match trusted fingerprint");
++    ipcSendToClient("peerFingerprint", fingerprint);
+     return false;
+   }
+ 
+--- a/src/unittests/net/FingerprintDatabaseTests.cpp
++++ b/src/unittests/net/FingerprintDatabaseTests.cpp
+@@ -9,6 +9,9 @@
+ 
+ #include "net/Fingerprint.h"
+ #include "net/FingerprintDatabase.h"
++
++#include <QLockFile>
++#include <QTemporaryDir>
+ 
+ void FingerprintDatabaseTests::readFile()
+ {
+@@ -81,4 +84,49 @@
+   QCOMPARE(db.fingerprints().size(), 2);
+ }
+ 
++void FingerprintDatabaseTests::transactionalTrust()
++{
++  QTemporaryDir temp;
++  QVERIFY(temp.isValid());
++  const auto path = temp.filePath("tls/trusted-clients");
++  const Fingerprint first = {QCryptographicHash::Sha256, QByteArray(32, 'A')};
++  const Fingerprint second = {QCryptographicHash::Sha256, QByteArray(32, 'B')};
++  QVERIFY(FingerprintDatabase::updateTrusted(path, first, true));
++  QVERIFY(FingerprintDatabase::updateTrusted(path, second, true));
++  QVERIFY(FingerprintDatabase::updateTrusted(path, first, true));
++  QVERIFY(!FingerprintDatabase::updateTrusted(path, {QCryptographicHash::Sha256, "short"}, true));
++
++  QLockFile lock(path + QStringLiteral(".lock"));
++  QVERIFY(lock.tryLock());
++  QVERIFY(!FingerprintDatabase::updateTrusted(path, first, false));
++  lock.unlock();
++
++  FingerprintDatabase snapshot;
++  QVERIFY(snapshot.read(path));
++  QCOMPARE(snapshot.fingerprints().size(), 2);
++  QVERIFY(snapshot.isTrusted(first));
++  QVERIFY(FingerprintDatabase::updateTrusted(path, first, false));
++
++  FingerprintDatabase reconnected;
++  QVERIFY(reconnected.read(path));
++  QCOMPARE(reconnected.fingerprints().size(), 1);
++  QVERIFY(!reconnected.isTrusted(first));
++  QVERIFY(reconnected.isTrusted(second));
++}
++
++void FingerprintDatabaseTests::pairingCode()
++{
++  const Fingerprint server = {QCryptographicHash::Sha256, QByteArray(32, 'A')};
++  const Fingerprint client = {QCryptographicHash::Sha256, QByteArray(32, 'B')};
++  const auto code = Fingerprint::pairingCode(server, client);
++  QCOMPARE(code.size(), 14);
++  QVERIFY(code != Fingerprint::pairingCode(client, server));
++  QVERIFY(Fingerprint::pairingCode(server, {}).isEmpty());
++  auto invalid = QStringLiteral("v2:sha256:") + QString::fromLatin1(server.data.toHex()) + "ZZ";
++  QTextStream corrupted(&invalid);
++  FingerprintDatabase db;
++  db.readStream(corrupted);
++  QVERIFY(db.fingerprints().isEmpty());
++}
++
+ QTEST_MAIN(FingerprintDatabaseTests)
+--- a/src/unittests/net/FingerprintDatabaseTests.h
++++ b/src/unittests/net/FingerprintDatabaseTests.h
+@@ -14,4 +14,6 @@
+   void writeFile();
+   void clear();
+   void trusted();
++  void transactionalTrust();
++  void pairingCode();
+ };

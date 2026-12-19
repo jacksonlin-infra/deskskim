@@ -1,0 +1,466 @@
+--- a/src/lib/client/CMakeLists.txt
++++ b/src/lib/client/CMakeLists.txt
+@@ -14,4 +14,4 @@
+   ServerProxy1_8.h
+ )
+ 
+-target_link_libraries(client PUBLIC common PRIVATE deskskim-native-clipboard)
++target_link_libraries(client PUBLIC common PRIVATE deskskim-native-clipboard deskskim-audio-route)
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -10,6 +10,7 @@
+ #include "clipboardsocket.h"
+ #include "desktopclipboard.h"
+ #include "desktopcapture.h"
++#include "helper.h"
+ 
+ #include "arch/Arch.h"
+ #include "base/IEventQueue.h"
+@@ -513,6 +514,14 @@
+   if (!input || input->inputAssociationToken().isEmpty())
+     return;
+ 
++#ifdef Q_OS_MACOS
++  if (qEnvironmentVariableIsSet("DESKSKIM_AUDIO_OUTPUT") && input->verifiedPeer().isValid()) {
++    m_audioHelper = std::make_unique<deskskim::AudioHelper>();
++    m_audioHelper->start(QString::fromStdString(m_serverAddress.getHostname()), m_serverAddress.getPort(),
++                         Settings::value(Settings::Security::Certificate).toString(), input->verifiedPeer().data,
++                         input->inputAssociationToken());
++  }
++#endif
+   using enum EventTypes;
+   try {
+     m_extensionSocket = m_socketFactory->create(
+@@ -736,6 +745,7 @@
+ 
+ void Client::cleanupStream()
+ {
++  m_audioHelper.reset();
+   closeExtension();
+   delete m_stream;
+   m_stream = nullptr;
+--- a/src/lib/client/Client.h
++++ b/src/lib/client/Client.h
+@@ -24,6 +24,7 @@
+ class ClipboardSocket;
+ class DesktopClipboard;
+ class DesktopCapture;
++class AudioHelper;
+ }
+ 
+ class Event;
+@@ -245,6 +246,7 @@
+   QUuid m_currentCapture;
+   QUuid m_lastCapture;
+   std::unique_ptr<deskskim::DesktopCapture> m_desktopCapture;
++  std::unique_ptr<deskskim::AudioHelper> m_audioHelper;
+   std::unique_ptr<deskskim::ClipboardSocket> m_clipboardSocket;
+   std::unique_ptr<deskskim::DesktopClipboard> m_desktopClipboard;
+   deskflow::IStream *m_stream = nullptr;
+--- a/src/lib/net/TCPSocket.cpp
++++ b/src/lib/net/TCPSocket.cpp
+@@ -164,6 +164,12 @@
+   if (wasEmpty) {
+     setJob(newJob());
+   }
++}
++
++uint32_t TCPSocket::outputPending()
++{
++  Lock lock(&m_mutex);
++  return m_outputBuffer.getSize();
+ }
+ 
+ void TCPSocket::flush()
+--- a/src/lib/net/TCPSocket.h
++++ b/src/lib/net/TCPSocket.h
+@@ -53,6 +53,7 @@
+   bool isReady() const override;
+   bool isFatal() const override;
+   uint32_t getSize() const override;
++  uint32_t outputPending();
+ 
+   // IDataSocket overrides
+   void connect(const NetworkAddress &) override;
+--- a/src/lib/server/CMakeLists.txt
++++ b/src/lib/server/CMakeLists.txt
+@@ -41,7 +41,7 @@
+   Server.h
+ )
+ 
+-target_link_libraries(server PUBLIC common PRIVATE net deskskim-native-clipboard)
++target_link_libraries(server PUBLIC common PRIVATE net deskskim-native-clipboard deskskim-audio-route)
+ 
+ if(UNIX)
+   target_link_libraries(server PUBLIC app)
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -11,6 +11,10 @@
+ #include "clipboardsocket.h"
+ #include "desktopclipboard.h"
+ #include "desktopcapture.h"
++#include "wire.h"
++#ifdef Q_OS_WIN
++#include "capture_win.h"
++#endif
+ #include "server/Server.h"
+ 
+ #include "arch/Arch.h"
+@@ -65,6 +69,21 @@
+ {
+   assert(server != nullptr);
+   m_server = server;
++  m_syntheticAudio = qEnvironmentVariableIntValue("DESKSKIM_P4_SYNTHETIC_AUDIO") == 1;
++  bool microphone = false;
++#ifdef Q_OS_WIN
++  microphone = !m_syntheticAudio && qEnvironmentVariableIntValue("DESKSKIM_ENABLE_MICROPHONE") == 1;
++#endif
++  if (m_securityLevel != SecurityLevel::PlainText && (m_syntheticAudio || microphone)) {
++#ifdef Q_OS_WIN
++    if (microphone)
++      m_audioCapture = std::make_unique<deskskim::WinCapture>();
++#endif
++    m_audioSender = std::make_unique<deskskim::AudioSender>();
++    m_audioTimer = m_events->newTimer(0.01, nullptr);
++    m_events->addHandler(EventTypes::Timer, m_audioTimer, [this](const auto &) { updateAudio(); });
++    LOG_INFO("DeskSkim audio source enabled (%s)", m_syntheticAudio ? "synthetic" : "WASAPI");
++  }
+   if (m_server->clipboardExtensionRequested()) {
+     m_clipboardRelay = std::make_unique<deskskim::ClipboardRelay>();
+     m_desktopClipboard = std::make_unique<deskskim::DesktopClipboard>();
+@@ -110,6 +129,15 @@
+     m_clipboardTimer = nullptr;
+   }
+ 
++  if (m_audioTimer) {
++    m_events->removeHandlers(m_audioTimer);
++    m_events->deleteTimer(m_audioTimer);
++    m_audioTimer = nullptr;
++    m_audioSender.reset();
++#ifdef Q_OS_WIN
++    m_audioCapture.reset();
++#endif
++  }
+   while (!m_extensions.empty())
+     closeExtension(m_extensions.begin()->first);
+ 
+@@ -219,7 +247,7 @@
+ 
+   using enum EventTypes;
+   auto *timer = m_events->newTimer(1.0, nullptr);
+-  m_extensions.emplace(socket, Extension{timer, QDeadlineTimer(3500), {}, false, {}, false});
++  m_extensions.emplace(socket, Extension{timer, QDeadlineTimer(3500), {}, false, {}, false, {}});
+   for (const auto type : {SocketDisconnected, StreamInputShutdown, StreamOutputShutdown, StreamOutputError})
+     m_events->addHandler(type, socket->getEventTarget(), [this, socket](const auto &) { closeExtension(socket); });
+   m_events->addHandler(StreamInputReady, socket->getEventTarget(), [this, socket](const auto &) { readExtension(socket); });
+@@ -242,6 +270,11 @@
+       closeExtension(socket);
+     return;
+   }
++  if (channel.audio) {
++    if (!readAudio(socket))
++      closeExtension(socket);
++    return;
++  }
+   const auto size = socket->getSize();
+   if (channel.replied || size > ext::OfferSize || channel.deadline.hasExpired()) {
+     closeExtension(socket);
+@@ -257,6 +290,26 @@
+   }
+ 
+   auto status = ext::Status::Invalid;
++  using deskskim::AudioStream;
++  const auto control = request.startsWith(deskskim::audioStreamMagic(AudioStream::Control));
++  if (control || request.startsWith(deskskim::audioStreamMagic(AudioStream::Media))) {
++    const auto kind = control ? AudioStream::Control : AudioStream::Media;
++    if (m_audioSender && request[4] == ext::ProtocolMajor && request[5] == ext::ProtocolMinor &&
++        ext::capabilities(request, true) == 0 && ext::payloadLimit(request, true) == 0) {
++      const auto generation = m_server->claimAudio(socket->verifiedPeer().data, request.last(ext::TokenSize), kind);
++      if (!generation.isNull() && (control || audioSocket(generation, AudioStream::Control))) {
++        channel.generation = generation;
++        channel.audio = kind;
++        status = ext::Status::Accepted;
++      }
++    }
++    const auto response = ext::reply(status, channel.generation);
++    socket->write(response.constData(), response.size());
++    channel.replied = true;
++    LOG_INFO("audio %s channel %s", control ? "control" : "media",
++             status == ext::Status::Accepted ? "authorized" : "refused");
++    return;
++  }
+   if (ext::validOffer(request)) {
+     status = ext::Status::Incompatible;
+     if (request[4] == ext::ProtocolMajor) {
+@@ -282,6 +335,86 @@
+   const auto response = ext::reply(status, channel.generation, capabilities, limit);
+   socket->write(response.constData(), response.size());
+   LOG_INFO("extension channel %s", status == ext::Status::Accepted ? "authorized" : "refused");
++}
++
++SecureSocket *ClientListener::audioSocket(const QUuid &generation, deskskim::AudioStream kind) const
++{
++  if (generation.isNull() || !m_server->hasInputGeneration(generation))
++    return nullptr;
++  for (const auto &[socket, channel] : m_extensions) {
++    if (channel.generation == generation && channel.audio == kind)
++      return socket;
++  }
++  return nullptr;
++}
++
++void ClientListener::sendAudioCommands(const std::vector<deskskim::AudioRouteCommand> &commands)
++{
++  using namespace deskskim;
++  for (const auto &command : commands) {
++    auto *socket = audioSocket(command.route.recipient, AudioStream::Control);
++    if (!socket || socket->outputPending() >= 8 * audioControlBytes)
++      continue;
++    const auto type = command.type == AudioRouteCommand::Type::Prepare ? AudioMessage::Prepare : AudioMessage::Stop;
++    const auto bytes = encodeAudioControl({type, {command.route, 0}});
++    socket->write(bytes.constData(), bytes.size());
++    LOG_DEBUG("audio route %s generation %llu", type == AudioMessage::Prepare ? "prepare" : "stop",
++              static_cast<unsigned long long>(command.route.generation));
++  }
++}
++
++bool ClientListener::readAudio(SecureSocket *socket)
++{
++  using namespace deskskim;
++  const auto &channel = m_extensions.at(socket);
++  if (!m_audioSender || !m_server->hasInputGeneration(channel.generation))
++    return false;
++  if (channel.audio == AudioStream::Media)
++    return socket->getSize() == 0;
++  if (socket->getSize() > 8 * audioControlBytes)
++    return false;
++  while (socket->getSize() >= audioControlBytes) {
++    QByteArray bytes(audioControlBytes, Qt::Uninitialized);
++    if (socket->read(bytes.data(), bytes.size()) != bytes.size())
++      return false;
++    const auto frame = decodeAudioControl(bytes);
++    if (!frame || frame->grant.route.recipient != channel.generation)
++      return false;
++    const auto now = std::chrono::steady_clock::now();
++    if (frame->type == AudioMessage::Ready) {
++      if (audioSocket(channel.generation, AudioStream::Media))
++        m_audioSender->ready(frame->grant, now);
++    } else if (frame->type == AudioMessage::Stopped) {
++      sendAudioCommands(m_audioSender->stopped(frame->grant.route, now));
++    } else {
++      return false;
++    }
++  }
++  return true;
++}
++
++void ClientListener::updateAudio()
++{
++  using namespace deskskim;
++  const auto focus = m_server->activeInputGeneration();
++  auto *media = audioSocket(focus, AudioStream::Media);
++  const bool online = media && audioSocket(focus, AudioStream::Control);
++  const auto now = std::chrono::steady_clock::now();
++  sendAudioCommands(m_audioSender->select({online, AudioMode::FollowFocus, {focus, online, online}, {}}, now));
++  if (m_syntheticAudio && online)
++    m_audioSender->captured(syntheticAudioFrame(m_audioSample), now);
++#ifdef Q_OS_WIN
++  if (m_audioCapture) {
++    m_audioCapture->enable(online);
++    for (auto &packet : m_audioCapture->take())
++      m_audioSender->captured(std::move(packet.samples), packet.capturedAt);
++  }
++#endif
++  if (online && media->outputPending() < 2 * maximumAudioPacket) {
++    const auto bytes = frameAudioPacket(m_audioSender->packet(now));
++    if (!bytes.isEmpty())
++      media->write(bytes.constData(), bytes.size());
++  }
+ }
+ 
+ bool ClientListener::readClipboard(SecureSocket *socket)
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -17,9 +17,15 @@
+ #include <deque>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <set>
++#include <vector>
+ 
+ namespace deskskim {
++enum class AudioStream;
++class AudioSender;
++class WinCapture;
++struct AudioRouteCommand;
+ class ClipboardRelay;
+ class ClipboardSocket;
+ class DesktopClipboard;
+@@ -92,6 +98,10 @@
+   void readExtension(SecureSocket *socket);
+   void closeExtension(SecureSocket *socket);
+   void updateClipboard();
++  void updateAudio();
++  bool readAudio(SecureSocket *socket);
++  SecureSocket *audioSocket(const QUuid &generation, deskskim::AudioStream kind) const;
++  void sendAudioCommands(const std::vector<deskskim::AudioRouteCommand> &commands);
+   bool readClipboard(SecureSocket *socket);
+   void cancelClipboardExcept(const QUuid &source);
+ 
+@@ -122,8 +132,16 @@
+     bool replied = false;
+     std::unique_ptr<deskskim::ClipboardSocket> clipboard;
+     bool supportsCapture = false;
++    std::optional<deskskim::AudioStream> audio;
+   };
+   std::map<SecureSocket *, Extension> m_extensions;
++  EventQueueTimer *m_audioTimer = nullptr;
++  std::unique_ptr<deskskim::AudioSender> m_audioSender;
++  bool m_syntheticAudio = false;
++#ifdef Q_OS_WIN
++  std::unique_ptr<deskskim::WinCapture> m_audioCapture;
++#endif
++  quint64 m_audioSample = 0;
+   EventQueueTimer *m_clipboardTimer = nullptr;
+   std::unique_ptr<deskskim::ClipboardRelay> m_clipboardRelay;
+   std::unique_ptr<deskskim::DesktopClipboard> m_desktopClipboard;
+--- a/src/lib/server/InputSessions.h
++++ b/src/lib/server/InputSessions.h
+@@ -7,6 +7,7 @@
+ 
+ #include <QByteArray>
+ #include "net/ExtensionProtocol.h"
++#include "net/AudioAssociation.h"
+ 
+ #include <QDeadlineTimer>
+ #include <QHash>
+@@ -30,27 +31,45 @@
+         return false;
+     }
+ 
+-    m_sessions.insert(connection, {verifiedFingerprint, QUuid::createUuid(), associationToken, QDeadlineTimer(45000)});
++    m_sessions.insert(connection, {verifiedFingerprint, QUuid::createUuid(), associationToken,
++                                   deskskim::audioAssociation(deskskim::AudioStream::Control, associationToken),
++                                   deskskim::audioAssociation(deskskim::AudioStream::Media, associationToken),
++                                   QDeadlineTimer(45000)});
+     return true;
+   }
+ 
+   QUuid claimExtension(const QByteArray &fingerprint, const QByteArray &token)
+   {
++    return claim(fingerprint, token, &Session::token);
++  }
++
++  QUuid claimAudio(const QByteArray &fingerprint, const QByteArray &token, deskskim::AudioStream stream)
++  {
++    return claim(fingerprint, token, stream == deskskim::AudioStream::Control ? &Session::audioControl :
++                                                                              &Session::audioMedia);
++  }
++
++private:
++  struct Session;
++
++  QUuid claim(const QByteArray &fingerprint, const QByteArray &token, QByteArray Session::*credential)
++  {
+     if (fingerprint.size() != 32 || token.size() != 32)
+       return {};
+     for (auto &session : m_sessions) {
+-      if (session.fingerprint != fingerprint || session.token.size() != token.size() ||
+-          session.expires.hasExpired())
++      if (session.fingerprint != fingerprint || session.expires.hasExpired())
+         continue;
+-      if (!extension::sameToken(session.token, token))
++      auto &stored = session.*credential;
++      if (!extension::sameToken(stored, token))
+         return {};
+-      session.token.fill('\0');
+-      session.token.clear();
++      stored.fill('\0');
++      stored.clear();
+       return session.generation;
+     }
+     return {};
+   }
+ 
++public:
+   bool containsGeneration(const QUuid &generation) const
+   {
+     for (const auto &session : m_sessions) {
+@@ -77,6 +96,8 @@
+     QByteArray fingerprint;
+     QUuid generation;
+     QByteArray token;
++    QByteArray audioControl;
++    QByteArray audioMedia;
+     QDeadlineTimer expires;
+   };
+ 
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -163,6 +163,10 @@
+   QUuid claimExtension(const QByteArray &fingerprint, const QByteArray &token)
+   {
+     return m_inputSessions.claimExtension(fingerprint, token);
++  }
++  QUuid claimAudio(const QByteArray &fingerprint, const QByteArray &token, deskskim::AudioStream stream)
++  {
++    return m_inputSessions.claimAudio(fingerprint, token, stream);
+   }
+   bool hasInputGeneration(const QUuid &generation) const
+   {
+--- a/src/unittests/server/InputSessionTests.cpp
++++ b/src/unittests/server/InputSessionTests.cpp
+@@ -63,6 +63,33 @@
+     QVERIFY(acceptedReply(reply(Status::Accepted, original)));
+   }
+ 
++  void audioCredentialHasOnePurposeAndOneInputSession()
++  {
++    using deskskim::AudioStream;
++    deskflow::server::InputSessions sessions;
++    const int connection = 0;
++    const QByteArray fingerprint(32, 'F');
++    const QByteArray input(32, 'I');
++    const auto control = deskskim::audioAssociation(AudioStream::Control, input);
++    const auto media = deskskim::audioAssociation(AudioStream::Media, input);
++    QVERIFY(sessions.admit(&connection, fingerprint, input));
++    const auto generation = sessions.generation(&connection);
++    QVERIFY(sessions.claimAudio(QByteArray(32, 'G'), control, AudioStream::Control).isNull());
++    QVERIFY(sessions.claimAudio(fingerprint, control, AudioStream::Media).isNull());
++    QVERIFY(sessions.claimAudio(fingerprint, input, AudioStream::Control).isNull());
++    QCOMPARE(sessions.claimAudio(fingerprint, control, AudioStream::Control), generation);
++    QVERIFY(sessions.claimAudio(fingerprint, control, AudioStream::Control).isNull());
++    QCOMPARE(sessions.claimExtension(fingerprint, input), generation);
++    QCOMPARE(sessions.claimAudio(fingerprint, media, AudioStream::Media), generation);
++    QVERIFY(sessions.claimAudio(fingerprint, media, AudioStream::Media).isNull());
++
++    sessions.remove(&connection);
++    QVERIFY(sessions.admit(&connection, fingerprint, QByteArray(32, 'N')));
++    QVERIFY(sessions.generation(&connection) != generation);
++    QVERIFY(sessions.claimAudio(fingerprint, control, AudioStream::Control).isNull());
++    QVERIFY(sessions.claimAudio(fingerprint, media, AudioStream::Media).isNull());
++  }
++
+   void separatePeersStayActive()
+   {
+     deskflow::server::InputSessions sessions;
+--- a/src/lib/net/SecureSocket.cpp
++++ b/src/lib/net/SecureSocket.cpp
+@@ -443,13 +443,11 @@
+ 
+ void SecureSocket::freeSSL()
+ {
++  // Removing the job waits for any running socket callback. That callback
++  // can take ssl_mutex_, so detach before acquiring the TLS lock.
++  setJob(nullptr);
+   std::scoped_lock ssl_lock{ssl_mutex_};
+-
+   isFatal(true);
+-  // take socket from multiplexer ASAP otherwise the race condition
+-  // could cause events to get called on a dead object. TCPSocket
+-  // will do this, too, but the double-call is harmless
+-  setJob(nullptr);
+   if (m_ssl) {
+     if (m_ssl->m_ssl != nullptr) {
+       SSL_set_quiet_shutdown(m_ssl->m_ssl, 1);

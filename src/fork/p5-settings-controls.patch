@@ -1,0 +1,134 @@
+diff --git a/src/lib/gui/CMakeLists.txt b/src/lib/gui/CMakeLists.txt
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -131,7 +131,10 @@
+ qt_add_resources(${target} deskskim_product
+   PREFIX "/deskskim/product"
+   BASE "${CMAKE_CURRENT_SOURCE_DIR}/product"
+-  FILES product/app-icon.png product/menu-arrow.svg
++  FILES
++    product/app-icon.png product/menu-arrow.svg
++    product/switch-off.svg product/switch-on.svg
++    product/switch-off-disabled.svg product/switch-on-disabled.svg
+ )
+ 
+ if(WIN32)
+diff --git a/src/lib/gui/dialogs/SettingsDialog.cpp b/src/lib/gui/dialogs/SettingsDialog.cpp
+--- a/src/lib/gui/dialogs/SettingsDialog.cpp
++++ b/src/lib/gui/dialogs/SettingsDialog.cpp
+@@ -33,6 +33,8 @@
+ {
+ 
+   ui->setupUi(this);
++  ui->comboCloseBehavior->setItemData(0, false);
++  ui->comboCloseBehavior->setItemData(1, true);
+   ui->cbAutoUpdate->hide();
+   ui->windowOnStartRow->hide();
+   layout()->setContentsMargins(0, 0, 0, 0);
+@@ -115,7 +117,7 @@
+   connect(ui->cbPreventSleep, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbLaunchAtLogin, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbStartSharingWithApp, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+-  connect(ui->rbCloseToTray, &QRadioButton::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
++  connect(ui->comboCloseBehavior, &QComboBox::currentIndexChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbElevateDaemon, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbAutoUpdate, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbGuiDebug, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+@@ -238,7 +240,7 @@
+   Settings::setValue(Settings::Security::KeySize, ui->comboTlsKeyLength->currentText().toInt());
+   Settings::setValue(Settings::Security::Certificate, ui->lineTlsCertPath->text());
+   Settings::setValue(Settings::Security::TlsEnabled, ui->groupSecurity->isChecked());
+-  Settings::setValue(Settings::Gui::CloseToTray, ui->rbCloseToTray->isChecked());
++  Settings::setValue(Settings::Gui::CloseToTray, ui->comboCloseBehavior->currentData().toBool());
+   Settings::setValue(Settings::Security::CheckPeers, ui->cbRequireClientCert->isChecked());
+   const bool shareClipboard = ui->groupSecurity->isChecked() && ui->cbRequireClientCert->isChecked() &&
+                               ui->cbAuthenticatedClipboard->isChecked();
+@@ -294,8 +296,7 @@
+   ui->rbShowOnStart->setChecked(!autoHide);
+ 
+   const auto closeToTray = Settings::value(Settings::Gui::CloseToTray).toBool();
+-  ui->rbCloseToTray->setChecked(closeToTray);
+-  ui->rbExitOnClose->setChecked(!closeToTray);
++  ui->comboCloseBehavior->setCurrentIndex(ui->comboCloseBehavior->findData(closeToTray));
+ 
+   ui->lblDebugWarning->setVisible(
+       Settings::value(Settings::Log::Level).toInt() > static_cast<int>(LogLevel::Level::Info)
+@@ -394,8 +395,7 @@
+   ui->cbStartSharingWithApp->setEnabled(writable);
+   ui->lineTlsCertPath->setEnabled(writable);
+   ui->comboTlsKeyLength->setEnabled(writable);
+-  ui->rbCloseToTray->setEnabled(writable);
+-  ui->rbExitOnClose->setEnabled(writable);
++  ui->comboCloseBehavior->setEnabled(writable);
+   ui->cbRunEnterCommand->setEnabled(writable);
+   ui->cbRunExitCommand->setEnabled(writable);
+   ui->lineCommandEnter->setEnabled(writable && ui->cbRunEnterCommand->isChecked());
+@@ -441,7 +441,7 @@
+       (ui->lineLogFilename->text() != Settings::value(Settings::Log::File).toString()) ||
+       (ui->rbAutoHide->isChecked() != Settings::value(Settings::Gui::Autohide).toBool()) ||
+       (ui->cbPreventSleep->isChecked() != Settings::value(Settings::Core::PreventSleep).toBool()) ||
+-      (ui->rbCloseToTray->isChecked() != Settings::value(Settings::Gui::CloseToTray).toBool()) ||
++      (ui->comboCloseBehavior->currentData().toBool() != Settings::value(Settings::Gui::CloseToTray).toBool()) ||
+       (ui->cbElevateDaemon->isChecked() != Settings::value(Settings::Daemon::Elevate).toBool()) ||
+       (ui->cbAutoUpdate->isChecked() != Settings::value(Settings::Gui::AutoUpdateCheck).toBool()) ||
+       (ui->cbGuiDebug->isChecked() != Settings::value(Settings::Log::GuiDebug).toBool()) ||
+@@ -476,7 +476,7 @@
+       (ui->lineLogFilename->text() == Settings::defaultValue(Settings::Log::File).toString()) &&
+       (ui->rbAutoHide->isChecked() == Settings::defaultValue(Settings::Gui::Autohide).toBool()) &&
+       (ui->cbPreventSleep->isChecked() == Settings::defaultValue(Settings::Core::PreventSleep).toBool()) &&
+-      (ui->rbCloseToTray->isChecked() == Settings::defaultValue(Settings::Gui::CloseToTray).toBool()) &&
++      (ui->comboCloseBehavior->currentData().toBool() == Settings::defaultValue(Settings::Gui::CloseToTray).toBool()) &&
+       (ui->cbElevateDaemon->isChecked() == Settings::defaultValue(Settings::Daemon::Elevate).toBool()) &&
+       (ui->cbAutoUpdate->isChecked() == Settings::defaultValue(Settings::Gui::AutoUpdateCheck).toBool()) &&
+       (ui->cbGuiDebug->isChecked() == Settings::defaultValue(Settings::Log::GuiDebug).toBool()) &&
+@@ -520,8 +520,7 @@
+   ui->rbShowOnStart->setChecked(!autoHide);
+ 
+   const auto closeToTray = Settings::defaultValue(Settings::Gui::CloseToTray).toBool();
+-  ui->rbCloseToTray->setChecked(closeToTray);
+-  ui->rbExitOnClose->setChecked(!closeToTray);
++  ui->comboCloseBehavior->setCurrentIndex(ui->comboCloseBehavior->findData(closeToTray));
+ 
+   const auto processMode = Settings::defaultValue(Settings::Core::ProcessMode).value<Settings::ProcessMode>();
+   ui->groupService->setChecked(processMode == Settings::ProcessMode::Service);
+diff --git a/src/lib/gui/dialogs/SettingsDialog.ui b/src/lib/gui/dialogs/SettingsDialog.ui
+--- a/src/lib/gui/dialogs/SettingsDialog.ui
++++ b/src/lib/gui/dialogs/SettingsDialog.ui
+@@ -250,23 +250,20 @@
+           </widget>
+          </item>
+          <item>
+-          <widget class="QWidget" name="widget_2" native="true">
+-           <layout class="QVBoxLayout" name="verticalLayout_13">
+-            <item>
+-             <widget class="QRadioButton" name="rbExitOnClose">
+-              <property name="text">
+-               <string>Exit</string>
+-              </property>
+-             </widget>
+-            </item>
+-            <item>
+-             <widget class="QRadioButton" name="rbCloseToTray">
+-              <property name="text">
+-               <string>Send to background</string>
+-              </property>
+-             </widget>
+-            </item>
+-           </layout>
++          <widget class="QComboBox" name="comboCloseBehavior">
++           <property name="accessibleName">
++            <string>When the main window is closed</string>
++           </property>
++           <item>
++            <property name="text">
++             <string>Exit</string>
++            </property>
++           </item>
++           <item>
++            <property name="text">
++             <string>Send to background</string>
++            </property>
++           </item>
+           </widget>
+          </item>
+          <property name="topMargin">

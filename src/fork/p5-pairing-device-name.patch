@@ -1,0 +1,149 @@
+--- a/src/lib/gui/dialogs/FingerprintDialog.cpp
++++ b/src/lib/gui/dialogs/FingerprintDialog.cpp
+@@ -15,7 +15,7 @@
+ 
+ FingerprintDialog::FingerprintDialog(
+     QWidget *parent, const Fingerprint &localFingerprint, FingerprintDialogMode mode,
+-    const Fingerprint &remoteFingerprint
++    const Fingerprint &remoteFingerprint, const QString &peerName, const QString &address
+ )
+     : QDialog(parent),
+       m_lblHeader{new QLabel(this)},
+@@ -55,6 +55,18 @@
+     const auto code = isServer ? Fingerprint::pairingCode(localFingerprint, remoteFingerprint)
+                                : Fingerprint::pairingCode(remoteFingerprint, localFingerprint);
+     setWindowTitle(tr("核对设备"));
++    auto *peer = new QLabel(this);
++    peer->setObjectName(QStringLiteral("pairingPeer"));
++    peer->setTextFormat(Qt::PlainText);
++    peer->setAlignment(Qt::AlignHCenter);
++    peer->setWordWrap(true);
++    if (!peerName.isEmpty())
++      peer->setText(tr("正在配对的设备 · %1").arg(peerName));
++    else if (!address.isEmpty())
++      peer->setText(tr("正在配对的主控地址 · %1").arg(address));
++    else
++      peer->setText(tr("这台设备未提供名称，请在它的屏幕上核对配对码。"));
++    layout->insertWidget(0, peer);
+     m_localPreview->toggleMode(true);
+     m_remotePreview->toggleMode(true);
+     m_localPreview->hide();
+--- a/src/lib/gui/dialogs/FingerprintDialog.h
++++ b/src/lib/gui/dialogs/FingerprintDialog.h
+@@ -28,7 +28,8 @@
+ public:
+   explicit FingerprintDialog(
+       QWidget *parent = nullptr, const Fingerprint &localFingerprint = {},
+-      FingerprintDialogMode mode = FingerprintDialogMode::Local, const Fingerprint &remoteFingerprint = {}
++      FingerprintDialogMode mode = FingerprintDialogMode::Local, const Fingerprint &remoteFingerprint = {},
++      const QString &peerName = {}, const QString &address = {}
+   );
+   ~FingerprintDialog() override = default;
+ 
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -996,7 +996,8 @@
+ 
+ void MainWindow::handlePeerFingerprint(const QString &fingerprint)
+ {
+-  const auto sha256Text = QString(fingerprint).remove(':').toLower();
++  const auto sha256Text = fingerprint.section(u' ', 0, 0).remove(':').toLower();
++  const auto peerName = fingerprint.section(u' ', 1, 1);
+   const Fingerprint sha256 = {QCryptographicHash::Sha256, QByteArray::fromHex(sha256Text.toLatin1())};
+   if (!sha256.isValid() || sha256.data.toHex() != sha256Text.toLatin1())
+     return;
+@@ -1025,7 +1026,8 @@
+   }
+ 
+   auto mode = isClient ? FingerprintDialogMode::Client : FingerprintDialogMode::Server;
+-  FingerprintDialog fingerprintDialog(this, m_fingerprint, mode, sha256);
++  const auto address = isClient ? Settings::value(Settings::Client::RemoteHost).toString() : QString{};
++  FingerprintDialog fingerprintDialog(this, m_fingerprint, mode, sha256, peerName, address);
+ 
+   const auto result = fingerprintDialog.exec();
+   if (result == QDialog::Accepted) {
+@@ -1036,7 +1038,7 @@
+       m_coreProcess.stop();
+       return;
+     }
+-    if (m_product) m_product->recordEvent("paired");
++    if (m_product) m_product->recordEvent("paired", peerName.isEmpty() ? address : peerName);
+     if (isClient) {
+       auto names = Settings::value("deskskimProduct/pairedHosts").toMap();
+       names.insert(sha256Text, Settings::value(Settings::Client::RemoteHost));
+--- a/src/lib/net/SecureSocket.cpp
++++ b/src/lib/net/SecureSocket.cpp
+@@ -24,6 +24,7 @@
+ #include <cstring>
+ #include <iterator>
+ #include <memory>
++#include <QRegularExpression>
+ #include <openssl/err.h>
+ #include <openssl/ssl.h>
+ 
+@@ -38,7 +39,16 @@
+ {
+   SSL_CTX *m_context = nullptr;
+   SSL *m_ssl = nullptr;
++  QByteArray localName;
++  QString peerName;
+ };
++
++static QString pairingDeviceName(const QByteArray &name)
++{
++  static const QRegularExpression allowed(QStringLiteral("\\A[A-Za-z0-9][A-Za-z0-9_.-]{0,62}\\z"));
++  const auto text = QString::fromLatin1(name);
++  return allowed.match(text).hasMatch() ? text : QString{};
++}
+ 
+ static int verifyIgnoreCertCallback(X509_STORE_CTX *, void *)
+ {
+@@ -360,6 +370,28 @@
+   if (m_ssl->m_context == nullptr) {
+     SslLogger::logError();
+   }
++
++  // Optional private-use extension. Names are display hints. The actual
++  // admission decision still requires the pinned certificate on each side.
++  constexpr unsigned int pairingNameExtension = 0xffa5;
++  m_ssl->localName = pairingDeviceName(Settings::value(Settings::Core::ComputerName).toString().toLatin1()).toLatin1();
++  SSL_CTX_add_custom_ext(
++      m_ssl->m_context, pairingNameExtension,
++      SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_2_SERVER_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS | SSL_EXT_IGNORE_ON_RESUMPTION,
++      [](SSL *, unsigned int, unsigned int context, const unsigned char **out, size_t *len, X509 *, size_t, int *, void *data) {
++        const auto &name = static_cast<Ssl *>(data)->localName;
++        // Offer the extension even with an unnamed client so it can receive
++        // the controller's name.
++        if (name.isEmpty() && context != SSL_EXT_CLIENT_HELLO) return 0;
++        *out = reinterpret_cast<const unsigned char *>(name.constData());
++        *len = static_cast<size_t>(name.size());
++        return 1;
++      }, nullptr, m_ssl.get(),
++      [](SSL *, unsigned int, unsigned int, const unsigned char *in, size_t len, X509 *, size_t, int *, void *data) {
++        if (len <= 63)
++          static_cast<Ssl *>(data)->peerName = pairingDeviceName(QByteArray(reinterpret_cast<const char *>(in), len));
++        return 1;
++      }, m_ssl.get());
+ 
+   if (server && m_securityLevel == SecurityLevel::PeerAuth &&
+       Settings::value(Settings::Security::ExtensionChannel).toBool()) {
+@@ -697,8 +729,17 @@
+   if (!db.isTrusted(sha256)) {
+     const auto fingerprint = deskflow::formatSSLFingerprint(sha256.data, false);
+     LOG_WARN("fingerprint does not match trusted fingerprint");
+-    if (!m_extensionSelected && !m_extensionRequested)
+-      ipcSendToClient("peerFingerprint", fingerprint);
++    if (!m_extensionSelected && !m_extensionRequested) {
++      auto name = m_ssl->peerName;
++      if (name.isEmpty() && SSL_is_server(m_ssl->m_ssl)) {
++        // Python's identity probe can supply SNI but not a custom extension.
++        const QByteArray hint(SSL_get_servername(m_ssl->m_ssl, TLSEXT_NAMETYPE_host_name));
++        const QByteArray suffix(".pair.deskskim.invalid");
++        if (hint.endsWith(suffix))
++          name = pairingDeviceName(hint.chopped(suffix.size()));
++      }
++      ipcSendToClient("peerFingerprint", name.isEmpty() ? fingerprint : fingerprint + QLatin1Char(' ') + name);
++    }
+     return false;
+   }
+ 

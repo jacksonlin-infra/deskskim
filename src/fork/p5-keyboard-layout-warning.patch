@@ -1,0 +1,90 @@
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -922,25 +922,38 @@
+
+ void MainWindow::handleMissingKeyboardLayouts(const QString &layouts)
+ {
+-  if (Settings::value(Settings::Gui::IgnoreMissingKeyboardLayouts).toBool())
+-    return;
+-
+-  QMessageBox msgBox(this);
+-  msgBox.setIcon(QMessageBox::Warning);
+-  msgBox.setWindowTitle(tr("Missing Keyboard Layouts"));
+-  msgBox.setText(tr("<p>Keyboard layout support requires matching layouts on all computers. "
+-                    "The following layouts from the other computer are not installed on this computer:</p>"
+-                    "<p><b>%1</b></p>"
+-                    "<p>Please install them to enable support for these layouts.</p>")
+-                     .arg(layouts));
+-
+-  auto *checkBox = new QCheckBox(tr("Don't show this again"), &msgBox);
+-  msgBox.setCheckBox(checkBox);
+-  msgBox.exec();
+-
+-  if (checkBox->isChecked()) {
+-    Settings::setValue(Settings::Gui::IgnoreMissingKeyboardLayouts, true);
+-  }
++  if (!Settings::value(Settings::Client::LanguageSync).toBool() ||
++      Settings::value(Settings::Gui::IgnoreMissingKeyboardLayouts).toBool())
++    return;
++
++  auto missingLayouts = layouts.split(QStringLiteral(", "), Qt::SkipEmptyParts);
++  missingLayouts.removeDuplicates();
++  missingLayouts.sort();
++  const auto layoutList = missingLayouts.join(QStringLiteral(", "));
++  if (layoutList.isEmpty() || m_reportedMissingLayouts.contains(layoutList))
++    return;
++  m_reportedMissingLayouts.insert(layoutList);
++
++  if (!m_missingLayoutsWarning) {
++    m_missingLayoutsWarning = new QMessageBox(
++        QMessageBox::Warning, tr("Missing Keyboard Layouts"), {}, QMessageBox::Ok, this
++    );
++    m_missingLayoutsWarning->setWindowModality(Qt::NonModal);
++    auto *checkBox = new QCheckBox(tr("Don't show this again"), m_missingLayoutsWarning);
++    m_missingLayoutsWarning->setCheckBox(checkBox);
++    connect(m_missingLayoutsWarning, &QDialog::finished, this, [checkBox] {
++      if (checkBox->isChecked()) {
++        Settings::setValue(Settings::Gui::IgnoreMissingKeyboardLayouts, true);
++        checkBox->setChecked(false);
++      }
++    });
++  }
++  m_missingLayoutsWarning->setText(tr("<p>Keyboard layout support requires matching layouts on all computers. "
++                                     "The following layouts from the other computer are not installed on this computer:</p>"
++                                     "<p><b>%1</b></p>"
++                                     "<p>Please install them to enable support for these layouts.</p>")
++                                       .arg(layoutList.toHtmlEscaped()));
++  m_missingLayoutsWarning->show();
+ }
+
+ void MainWindow::handlePeerFingerprint(const QString &fingerprint)
+diff --git a/src/lib/gui/MainWindow.h b/src/lib/gui/MainWindow.h
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -28,6 +28,7 @@
+ class QAction;
+ class QMenu;
+ class QLocalServer;
++class QMessageBox;
+
+ class DeskflowApplication;
+ class LogDock;
+@@ -124,7 +125,7 @@
+   void handleConnectionRefused(deskflow::core::ConnectionRefusal reason);
+   void handlePeerFingerprint(const QString &fingerprint);
+   void revokeTrust();
+-  void handleMissingKeyboardLayouts(const QString &layouts);
++  Q_SLOT void handleMissingKeyboardLayouts(const QString &layouts);
+   void closeEvent(QCloseEvent *event) override;
+   bool maybeHideToTray();
+   void secureSocket(bool secureSocket);
+@@ -186,6 +187,8 @@
+   bool m_secureSocket = false;
+   bool m_saveOnExit = true;
+   bool m_clientErrorVisible = false;
++  QSet<QString> m_reportedMissingLayouts;
++  QMessageBox *m_missingLayoutsWarning = nullptr;
+   ServerConfig m_serverConfig;
+   deskflow::gui::CoreProcess m_coreProcess;
+   WorkbenchDialog *m_workbench = nullptr;

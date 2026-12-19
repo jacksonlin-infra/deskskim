@@ -1,0 +1,400 @@
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -26,6 +26,8 @@
+   MainWindow.cpp
+   MainWindow.h
+   MainWindow.ui
++  product/FileSharingShortcut.cpp
++  product/FileSharingShortcut.h
+   product/ProductView.cpp
+   product/ProductView.h
+   product/ProductSettings.h
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -20,6 +20,7 @@
+ #include "gui/core/CoreProcess.h"
+ #include "gui/core/NetworkMonitor.h"
+ #include "net/Fingerprint.h"
++#include "product/FileSharingShortcut.h"
+ 
+ #ifdef Q_OS_MACOS
+ #include "gui/OSXHelpers.h"
+@@ -137,6 +138,7 @@
+   void saveSettings() const;
+   void showConfigureServer(const QString &message, bool shortcuts = false);
+   void openWorkbench();
++  void openFileSharing();
+   void setProductRole(CoreMode role);
+   void setProductAddress(const QString &address);
+   void configureProductSession();
+@@ -194,6 +196,7 @@
+   deskflow::gui::CoreProcess m_coreProcess;
+   WorkbenchDialog *m_workbench = nullptr;
+   ProductView *m_product = nullptr;
++  FileSharingShortcut m_fileSharingShortcut{this};
+   std::unique_ptr<deskskim::SessionMonitor> m_productSession;
+   QJsonObject m_workbenchSnapshot;
+   QTimer m_workbenchFreshness;
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -44,6 +44,7 @@
+ #include <QDesktopServices>
+ #include <QFileDialog>
+ #include <QInputDialog>
++#include <QKeySequenceEdit>
+ #include <QLocalServer>
+ #include <QLocalSocket>
+ #include <QMenu>
+@@ -183,6 +184,13 @@
+   });
+   m_product = new ProductView(*this);
+   setCentralWidget(m_product);
++  connect(&m_fileSharingShortcut, &QShortcut::activated, this, [this] {
++    auto *editor = m_product->findChild<QKeySequenceEdit *>(QStringLiteral("fileSharingShortcutEdit"));
++    if (!QApplication::activeModalWidget() && (!editor || !editor->hasFocus()))
++      openFileSharing();
++  });
++  if (m_fileSharingShortcut.setSequence(deskskim::product::fileSharingShortcut()) != FileSharingShortcut::Result::Applied)
++    qWarning() << "Could not register the file sharing shortcut";
+   auto rebuildView = [this] {
+     QTimer::singleShot(0, this, [this] {
+       const auto page = m_product->currentPage();
+@@ -824,30 +832,27 @@
+   trayMenu->insertSeparator(m_actionMinimize);
+   auto *workbench = trayMenu->addAction(tr("设备工作台…"), this, &MainWindow::openWorkbench);
+   trayMenu->insertAction(m_actionTrayQuit, workbench);
++  auto *files = trayMenu->addAction(tr("文件共享"), this, &MainWindow::openFileSharing);
++  files->setObjectName(QStringLiteral("trayFileSharing"));
++  trayMenu->insertAction(m_actionTrayQuit, files);
+   auto *stopAudio = trayMenu->addAction(tr("停止发送麦克风"), this, [this] { m_coreProcess.sendWorkbenchAction("off"); });
+   trayMenu->insertAction(m_actionTrayQuit, stopAudio);
+-  auto *returnPrimary = trayMenu->addAction(tr("返回主控"), this, [this] {
+-    m_coreProcess.sendWorkbenchAction("returnPrimary");
+-  });
+-  trayMenu->insertAction(m_actionTrayQuit, returnPrimary);
+-  connect(trayMenu, &QMenu::aboutToShow, this, [this, stopAudio, returnPrimary] {
++  connect(trayMenu, &QMenu::aboutToShow, this, [this, stopAudio] {
+     const bool controls = m_coreProcess.canControlWorkbench() && !m_workbenchSnapshot.isEmpty();
+     stopAudio->setEnabled(controls && m_workbenchSnapshot.value("microphoneMode").toString() != "unavailable");
+-    returnPrimary->setEnabled(controls);
+   });
+   auto *local = trayMenu->addAction(tr("本机授权"), this, [this] { if (m_product) { showAndActivate(); m_product->editDevicePermissions(); } });
+   auto *logs = trayMenu->addAction(tr("诊断与记录"), this, [this] { if (m_product) { showAndActivate(); m_product->showDiagnostics(); } });
+   trayMenu->insertAction(m_actionTrayQuit, local);
+   trayMenu->insertAction(m_actionTrayQuit, logs);
+-  connect(trayMenu, &QMenu::aboutToShow, this, [this, workbench, stopAudio, returnPrimary, local, logs] {
++  connect(trayMenu, &QMenu::aboutToShow, this, [this, workbench, files, stopAudio, local, logs] {
+     const bool host = coreMode() == CoreMode::Server;
+     workbench->setText(host ? tr("设备与布局") : tr("连接主控"));
+     stopAudio->setText(tr("停止发送麦克风"));
+-    returnPrimary->setText(tr("返回主控"));
++    files->setText(tr("文件共享"));
+     local->setText(tr("本机授权"));
+     logs->setText(tr("诊断与记录"));
+     stopAudio->setVisible(host);
+-    returnPrimary->setVisible(host);
+     local->setVisible(!host);
+     m_actionStartCore->setText(host ? tr("启动共享") : tr("连接主控"));
+     m_actionStopCore->setText(host ? tr("停止共享") : tr("断开连接"));
+@@ -861,11 +866,7 @@
+ 
+ void MainWindow::applyConfig()
+ {
+-  if (Settings::value(Settings::Gui::ShowVersionInTitle).toBool()) {
+-    setWindowTitle(QStringLiteral("%1 - %2").arg(kAppName, kDisplayVersion));
+-  } else {
+-    setWindowTitle(kAppName);
+-  }
++  setWindowTitle(kAppName);
+ 
+   if (const auto host = Settings::value(Settings::Client::RemoteHost).toString(); !host.isEmpty())
+     ui->lineHostname->setText(host);
+@@ -1295,6 +1296,14 @@
+   }
+ }
+ 
++void MainWindow::openFileSharing()
++{
++  if (!m_product)
++    return;
++  showAndActivate();
++  m_product->showFiles();
++}
++
+ void MainWindow::openWorkbench()
+ {
+   if (m_product) {
+--- a/src/lib/gui/dialogs/SettingsDialog.h
++++ b/src/lib/gui/dialogs/SettingsDialog.h
+@@ -11,6 +11,7 @@
+ 
+ #include <memory>
+ 
++class FileSharingShortcut;
+ class SettingsDialogButtonBox;
+ class QFrame;
+ 
+@@ -23,12 +24,12 @@
+   Q_OBJECT
+ 
+ public:
+-  explicit SettingsDialog(QWidget *parent);
++  explicit SettingsDialog(QWidget *parent, FileSharingShortcut &fileSharingShortcut);
+   ~SettingsDialog() override;
+   QFrame *generalSettings() const;
+ 
+ Q_SIGNALS:
+-  void saved();
++  void saved(bool otherSettingsChanged);
+   void requestRemoveAllSettings();
+ 
+ protected:
+@@ -67,6 +68,7 @@
+    * @return true when any client settings in the gui do not match the stored settings values.
+    */
+   bool isModified() const;
++  bool otherSettingsModified() const;
+ 
+   /**
+    * @brief isDefault
+@@ -85,6 +87,7 @@
+    */
+   void setButtonBoxEnabledButtons() const;
+ 
++  FileSharingShortcut &m_fileSharingShortcut;
+   bool m_interfaceSetOnLoad = false;
+   std::unique_ptr<Ui::SettingsDialog> ui;
+   SettingsDialogButtonBox *m_buttonBox = nullptr;
+--- a/src/lib/gui/dialogs/SettingsDialog.cpp
++++ b/src/lib/gui/dialogs/SettingsDialog.cpp
+@@ -14,6 +14,7 @@
+ #include "common/Settings.h"
+ #include "gui/TlsUtility.h"
+ #include "gui/core/NetworkMonitor.h"
++#include "gui/product/FileSharingShortcut.h"
+ #include "gui/product/ProductSettings.h"
+ #include "gui/product/ProductStartup.h"
+ #include "gui/widgets/SettingsDialogButtonBox.h"
+@@ -26,13 +27,16 @@
+ using namespace deskflow::gui;
+ namespace product = deskskim::product;
+ 
+-SettingsDialog::SettingsDialog(QWidget *parent)
++SettingsDialog::SettingsDialog(QWidget *parent, FileSharingShortcut &fileSharingShortcut)
+     : QWidget(parent),
++      m_fileSharingShortcut(fileSharingShortcut),
+       ui{std::make_unique<Ui::SettingsDialog>()},
+       m_buttonBox{new SettingsDialogButtonBox(this, true)}
+ {
+ 
+   ui->setupUi(this);
++  ui->fileSharingShortcutEdit->setMaximumSequenceLength(1);
++  ui->fileSharingShortcutEdit->setClearButtonEnabled(true);
+   ui->comboCloseBehavior->setItemData(0, false);
+   ui->comboCloseBehavior->setItemData(1, true);
+   ui->cbAutoUpdate->hide();
+@@ -121,7 +125,7 @@
+   connect(ui->cbElevateDaemon, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbAutoUpdate, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbGuiDebug, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+-  connect(ui->cbShowVersion, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
++  connect(ui->fileSharingShortcutEdit, &QKeySequenceEdit::keySequenceChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbRequireClientCert, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->groupLogToFile, &QGroupBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->groupService, &QGroupBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+@@ -222,11 +226,36 @@
+ 
+ void SettingsDialog::save()
+ {
++  const bool otherSettingsChanged = otherSettingsModified();
++  const auto previousShortcut = product::fileSharingShortcut();
++  const auto shortcut = ui->fileSharingShortcutEdit->keySequence();
++  const bool shortcutChanged = shortcut != previousShortcut;
++  if (shortcutChanged) {
++    const auto result = m_fileSharingShortcut.setSequence(shortcut);
++    if (result != FileSharingShortcut::Result::Applied) {
++      const auto message = result == FileSharingShortcut::Result::Unavailable
++          ? tr("The file sharing shortcut is already in use. Choose a different shortcut.")
++          : tr("Use Ctrl, Alt, or the system modifier with a supported key.");
++      QMessageBox::warning(this, tr("Could not save settings"), message);
++      return;
++    }
++  }
++
+   const bool launchAtLogin = ui->cbLaunchAtLogin->isChecked();
+   if (launchAtLogin != product::launchesAtLogin() && !product::setLaunchAtLogin(launchAtLogin)) {
++    if (shortcutChanged)
++      m_fileSharingShortcut.setSequence(previousShortcut);
+     QMessageBox::warning(this, tr("Could not save settings"), tr("Could not update DeskSkim's login startup entry."));
+     return;
+   }
++  if (shortcutChanged)
++    Settings::setValue(product::kFileSharingShortcut, shortcut.toString(QKeySequence::PortableText));
++  if (!otherSettingsChanged) {
++    loadFromConfig();
++    Q_EMIT saved(false);
++    return;
++  }
++
+   Settings::setValue(product::kStartSharingWithApp, ui->cbStartSharingWithApp->isChecked());
+   Settings::setValue(Settings::Core::Port, ui->sbPort->value());
+   Settings::setValue(Settings::Core::Interface, ui->comboInterface->currentData());
+@@ -248,7 +277,6 @@
+   if (shareClipboard)
+     Settings::setValue(Settings::Security::ExtensionChannel, true);
+   Settings::setValue(Settings::Log::GuiDebug, ui->cbGuiDebug->isChecked());
+-  Settings::setValue(Settings::Gui::ShowVersionInTitle, ui->cbShowVersion->isChecked());
+   Settings::setValue(Settings::Core::EnableEnterCommand, ui->cbRunEnterCommand->isChecked());
+   Settings::setValue(Settings::Core::EnableExitCommand, ui->cbRunExitCommand->isChecked());
+   Settings::setValue(Settings::Core::ComputerEnterCommand, ui->lineCommandEnter->text());
+@@ -262,7 +290,7 @@
+   Settings::setValue(Settings::Core::ProcessMode, mode);
+ 
+   loadFromConfig();
+-  Q_EMIT saved();
++  Q_EMIT saved(true);
+ }
+ 
+ void SettingsDialog::loadFromConfig()
+@@ -279,7 +307,7 @@
+   ui->cbElevateDaemon->setChecked(Settings::value(Settings::Daemon::Elevate).toBool());
+   ui->cbAutoUpdate->setChecked(Settings::value(Settings::Gui::AutoUpdateCheck).toBool());
+   ui->cbGuiDebug->setChecked(Settings::value(Settings::Log::GuiDebug).toBool());
+-  ui->cbShowVersion->setChecked(Settings::value(Settings::Gui::ShowVersionInTitle).toBool());
++  ui->fileSharingShortcutEdit->setKeySequence(product::fileSharingShortcut());
+   ui->cbRunEnterCommand->setChecked(Settings::value(Settings::Core::EnableEnterCommand).toBool());
+   ui->cbRunExitCommand->setChecked(Settings::value(Settings::Core::EnableExitCommand).toBool());
+   ui->lineCommandEnter->setText(Settings::value(Settings::Core::ComputerEnterCommand).toString());
+@@ -384,7 +412,7 @@
+   ui->comboInterface->setEnabled(writable);
+   ui->comboLogLevel->setEnabled(writable);
+   ui->groupLogToFile->setEnabled(writable);
+-  ui->cbShowVersion->setEnabled(writable);
++  ui->fileSharingShortcutEdit->setEnabled(writable);
+   ui->cbGuiDebug->setEnabled(writable);
+   ui->rbAutoHide->setEnabled(writable);
+   ui->rbShowOnStart->setEnabled(writable);
+@@ -429,6 +457,11 @@
+ 
+ bool SettingsDialog::isModified() const
+ {
++  return ui->fileSharingShortcutEdit->keySequence() != product::fileSharingShortcut() || otherSettingsModified();
++}
++
++bool SettingsDialog::otherSettingsModified() const
++{
+   const auto processMode = Settings::value(Settings::Core::ProcessMode).value<Settings::ProcessMode>();
+   const bool ignoreInterface = !m_interfaceSetOnLoad && (ui->comboInterface->currentIndex() == 0);
+ 
+@@ -445,7 +478,6 @@
+       (ui->cbElevateDaemon->isChecked() != Settings::value(Settings::Daemon::Elevate).toBool()) ||
+       (ui->cbAutoUpdate->isChecked() != Settings::value(Settings::Gui::AutoUpdateCheck).toBool()) ||
+       (ui->cbGuiDebug->isChecked() != Settings::value(Settings::Log::GuiDebug).toBool()) ||
+-      (ui->cbShowVersion->isChecked() != Settings::value(Settings::Gui::ShowVersionInTitle).toBool()) ||
+       (ui->groupService->isChecked() != (processMode == Settings::ProcessMode::Service)) ||
+       (ui->lineTlsCertPath->text() != Settings::value(Settings::Security::Certificate).toString()) ||
+       (ui->comboTlsKeyLength->currentText() != Settings::value(Settings::Security::KeySize).toString()) ||
+@@ -480,7 +512,7 @@
+       (ui->cbElevateDaemon->isChecked() == Settings::defaultValue(Settings::Daemon::Elevate).toBool()) &&
+       (ui->cbAutoUpdate->isChecked() == Settings::defaultValue(Settings::Gui::AutoUpdateCheck).toBool()) &&
+       (ui->cbGuiDebug->isChecked() == Settings::defaultValue(Settings::Log::GuiDebug).toBool()) &&
+-      (ui->cbShowVersion->isChecked() == Settings::defaultValue(Settings::Gui::ShowVersionInTitle).toBool()) &&
++      (ui->fileSharingShortcutEdit->keySequence() == product::defaultFileSharingShortcut()) &&
+       (ui->groupService->isChecked() == (processMode == Settings::ProcessMode::Service)) &&
+       (ui->comboInterface->currentIndex() == 0) &&
+       (ui->lineTlsCertPath->text() == Settings::defaultValue(Settings::Security::Certificate).toString()) &&
+@@ -509,7 +541,7 @@
+   ui->cbElevateDaemon->setChecked(Settings::defaultValue(Settings::Daemon::Elevate).toBool());
+   ui->cbAutoUpdate->setChecked(Settings::defaultValue(Settings::Gui::AutoUpdateCheck).toBool());
+   ui->cbGuiDebug->setChecked(Settings::defaultValue(Settings::Log::GuiDebug).toBool());
+-  ui->cbShowVersion->setChecked(Settings::defaultValue(Settings::Gui::ShowVersionInTitle).toBool());
++  ui->fileSharingShortcutEdit->setKeySequence(product::defaultFileSharingShortcut());
+   ui->cbRunEnterCommand->setChecked(Settings::defaultValue(Settings::Core::EnableEnterCommand).toBool());
+   ui->cbRunExitCommand->setChecked(Settings::defaultValue(Settings::Core::EnableExitCommand).toBool());
+   ui->lineCommandEnter->setText(Settings::defaultValue(Settings::Core::ComputerEnterCommand).toString());
+--- a/src/lib/gui/dialogs/SettingsDialog.ui
++++ b/src/lib/gui/dialogs/SettingsDialog.ui
+@@ -291,37 +291,31 @@
+        </widget>
+        </item>
+        <item>
+-       <layout class="QHBoxLayout" name="cbShowVersionLayout" stretch="1,0">
+-        <item>
+-         <widget class="QLabel" name="cbShowVersionLabel">
+-         <property name="text">
+-          <string>Include version in the window title</string>
+-         </property>
+-          <property name="buddy">
+-           <cstring>cbShowVersion</cstring>
+-          </property>
+-          <property name="settingsLabel" stdset="0">
+-           <bool>true</bool>
+-          </property>
+-          <property name="wordWrap">
+-           <bool>true</bool>
+-          </property>
+-          <property name="alignment">
+-           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+-          </property>
+-         </widget>
+-        </item>
+-        <item>
+-         <widget class="QCheckBox" name="cbShowVersion">
+-          <property name="settingsSwitch" stdset="0">
+-           <bool>true</bool>
+-          </property>
+-          <property name="accessibleName">
+-           <string>Include version in the window title</string>
+-          </property>
+-        </widget>
+-       </item>
+-      </layout>
++        <layout class="QHBoxLayout" name="fileSharingShortcutLayout" stretch="1,0">
++         <item>
++          <widget class="QLabel" name="fileSharingShortcutLabel">
++           <property name="text">
++            <string>File sharing window shortcut</string>
++           </property>
++           <property name="buddy">
++            <cstring>fileSharingShortcutEdit</cstring>
++           </property>
++           <property name="settingsLabel" stdset="0">
++            <bool>true</bool>
++           </property>
++           <property name="wordWrap">
++            <bool>true</bool>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QKeySequenceEdit" name="fileSharingShortcutEdit">
++           <property name="accessibleName">
++            <string>File sharing window shortcut</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
+       </item>
+      </layout>
+      </widget>
+--- a/translations/deskskim_zh_CN.ts
++++ b/translations/deskskim_zh_CN.ts
+@@ -1296,8 +1296,16 @@
+         <translation>自动</translation>
+     </message>
+     <message>
+-        <source>Include version in the window title</source>
+-        <translation>标题栏显示版本</translation>
++        <source>File sharing window shortcut</source>
++        <translation>文件共享窗口快捷键</translation>
++    </message>
++    <message>
++        <source>The file sharing shortcut is already in use. Choose a different shortcut.</source>
++        <translation>文件共享快捷键已被占用，请更换快捷键。</translation>
++    </message>
++    <message>
++        <source>Use Ctrl, Alt, or the system modifier with a supported key.</source>
++        <translation>请使用 Ctrl、Alt 或系统修饰键加一个支持的按键。</translation>
+     </message>
+     <message>
+         <source>Log to file</source>

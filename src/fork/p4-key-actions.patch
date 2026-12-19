@@ -1,0 +1,373 @@
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -10,6 +10,8 @@
+
+ #include "net/SecurityLevel.h"
+ #include "server/Config.h"
++
++#include "net/KeyAction.h"
+
+ #include <QDeadlineTimer>
+ #include <QUuid>
+@@ -67,6 +69,8 @@
+   void setServer(Server *server);
+   void startCapture();
+   void lockGroup();
++  quint32 keyCapabilities(const QUuid &session) const;
++  void sendKeyAction(deskskim::KeyAction action, const QUuid &session);
+   void adjustMicrophone(InputFilter::MicrophoneAction::Mode mode);
+   void cancelCapture();
+   bool capturingArea() const { return m_capture != nullptr; }
+@@ -141,6 +145,7 @@
+     std::optional<deskskim::AudioStream> audio;
+     bool audioSuspended = false;
+     bool lock = false;
++    quint32 keyCapabilities = 0;
+   };
+   std::map<SecureSocket *, Extension> m_extensions;
+   EventQueueTimer *m_lockTimer = nullptr;
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -305,8 +305,10 @@
+
+   auto status = ext::Status::Invalid;
+   if (request.startsWith(deskskim::lockChannelMagic)) {
++    const auto capabilities = ext::capabilities(request, true);
+     if (request[4] == ext::ProtocolMajor && request[5] == ext::ProtocolMinor &&
+-        ext::capabilities(request, true) == 0 && ext::payloadLimit(request, true) == 0) {
++        !(capabilities & ~deskskim::keyActionCapabilitiesMask) && ext::payloadLimit(request, true) == 0) {
++      channel.keyCapabilities = capabilities;
+       channel.generation = m_server->claimLock(socket->verifiedPeer().data, request.last(ext::TokenSize));
+       channel.lock = !channel.generation.isNull();
+       status = channel.lock ? ext::Status::Accepted : ext::Status::Unauthorized;
+@@ -486,6 +488,29 @@
+   }
+ }
+
++quint32 ClientListener::keyCapabilities(const QUuid &session) const
++{
++  for (const auto &[socket, channel] : m_extensions) {
++    if (channel.lock && channel.generation == session && m_server->hasInputGeneration(session))
++      return channel.keyCapabilities;
++  }
++  return 0;
++}
++
++void ClientListener::sendKeyAction(deskskim::KeyAction action, const QUuid &session)
++{
++  using namespace deskskim;
++  const auto capability = action == KeyAction::ImeToggle ? keyActionIme : keyActionVoice;
++  for (const auto &[socket, channel] : m_extensions) {
++    if (channel.lock && channel.generation == session && (channel.keyCapabilities & capability) &&
++        m_server->hasInputGeneration(session) && socket->outputPending() < 4 * lockMessageBytes) {
++      const auto bytes = encodeKeyAction(action, QDateTime::currentMSecsSinceEpoch());
++      socket->write(bytes.constData(), bytes.size());
++      break;
++    }
++  }
++}
++
+ void ClientListener::lockGroup()
+ {
+   if (m_lockBatch)
+@@ -493,8 +518,8 @@
+   auto peers = m_server->lockTargets();
+   for (auto &peer : peers) {
+     for (const auto &[socket, channel] : m_extensions) {
+-      if (channel.lock && channel.generation == peer.inputSession &&
+-          m_server->hasInputGeneration(channel.generation) && socket->outputPending() < deskskim::lockMessageBytes) {
++      if (channel.lock && (!channel.keyCapabilities || (channel.keyCapabilities & deskskim::keyActionLock)) &&
++          channel.generation == peer.inputSession && m_server->hasInputGeneration(channel.generation) && socket->outputPending() < deskskim::lockMessageBytes) {
+         peer.available = true;
+         break;
+       }
+--- a/src/lib/base/EventTypes.h
++++ b/src/lib/base/EventTypes.h
+@@ -153,6 +153,7 @@
+   ServerCaptureRegion,
+   ServerAdjustMicrophone,
+   ServerLockGroup,
++  ServerToggleIme,
+
+   /// This event is sent when the computer has been switched to a client.
+   ServerComputerSwitched,
+--- a/src/lib/server/InputFilter.h
++++ b/src/lib/server/InputFilter.h
+@@ -139,6 +139,18 @@
+     IEventQueue *m_events;
+   };
+
++  class ToggleImeAction : public Action
++  {
++  public:
++    explicit ToggleImeAction(IEventQueue *events) : m_events(events) {}
++    Action *clone() const override { return new ToggleImeAction(*this); }
++    std::string format() const override { return "imeToggle"; }
++    void perform(const Event &event) override;
++
++  private:
++    IEventQueue *m_events;
++  };
++
+   class LockGroupAction : public Action
+   {
+   public:
+--- a/src/lib/server/InputFilter.cpp
++++ b/src/lib/server/InputFilter.cpp
+@@ -203,6 +203,12 @@
+ void InputFilter::CaptureRegionAction::perform(const Event &event)
+ {
+   m_events->addEvent(Event(EventTypes::ServerCaptureRegion, event.getTarget(), nullptr,
++                           Event::EventFlags::DeliverImmediately));
++}
++
++void InputFilter::ToggleImeAction::perform(const Event &event)
++{
++  m_events->addEvent(Event(EventTypes::ServerToggleIme, event.getTarget(), nullptr,
+                            Event::EventFlags::DeliverImmediately));
+ }
+
+--- a/src/lib/server/Config.cpp
++++ b/src/lib/server/Config.cpp
+@@ -885,6 +885,12 @@
+     action = new InputFilter::CaptureRegionAction(m_events);
+   }
+
++  else if (name == "imeToggle") {
++    if (!args.empty())
++      throw ServerConfigReadException(s, "syntax for action: imeToggle");
++    action = new InputFilter::ToggleImeAction(m_events);
++  }
++
+   else if (name == "lockGroup") {
+     if (!args.empty())
+       throw ServerConfigReadException(s, "syntax for action: lockGroup");
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -17,6 +17,7 @@
+ #include "deskflow/MouseTypes.h"
+ #include "server/Config.h"
+ #include "server/InputSessions.h"
++#include "net/KeyAction.h"
+
+ #include <climits>
+ #include <map>
+@@ -360,6 +361,9 @@
+   // event processing
+   void onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum);
+   void onScreensaver(bool activated);
++  deskskim::KeyActionTarget keyActionTarget(BaseClientProxy *client) const;
++  void dispatchKeyActions(const std::vector<deskskim::KeyActionEvent> &events);
++  bool handleKeyGesture(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &language, bool down);
+   void onKeyDown(KeyID, KeyModifierMask, KeyButton, const std::string &, const char *computers);
+   void onKeyUp(KeyID, KeyModifierMask, KeyButton, const char *computers);
+   void onKeyRepeat(KeyID, KeyModifierMask, int32_t, KeyButton, const std::string &);
+@@ -407,6 +411,18 @@
+   // Order suggested by clang
+
+   // the Primary Computer Client
++  struct GestureKey
++  {
++    KeyModifierMask mask = 0;
++    KeyButton button = 0;
++    std::string language;
++  };
++
++  deskskim::KeyActionRouter m_keyActions;
++  GestureKey m_capsKey;
++  GestureKey m_rightControlKey;
++  EventQueueTimer *m_keyActionTimer = nullptr;
++  bool m_leftControlDown = false;
+   PrimaryClient *m_primaryClient = nullptr;
+
+   // the client with focus
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -120,6 +120,21 @@
+     if (m_clientListener)
+       m_clientListener->startCapture();
+   });
++  m_events->addHandler(EventTypes::ServerToggleIme, m_inputFilter, [this](const auto &) {
++    if (m_active == m_primaryClient) {
++      if ((deskskim::enabledKeyActions() & deskskim::keyActionIme) &&
++          !deskskim::applyDesktopKeyAction(deskskim::KeyAction::ImeToggle))
++        LOG_WARN("DeskSkim local IME switch unavailable");
++    } else if (m_clientListener) {
++      m_clientListener->sendKeyAction(deskskim::KeyAction::ImeToggle, activeInputGeneration());
++    }
++  });
++  if (qEnvironmentVariableIntValue("DESKSKIM_KEY_GESTURES") == 1) {
++    m_keyActionTimer = m_events->newTimer(0.025, nullptr);
++    m_events->addHandler(EventTypes::Timer, m_keyActionTimer, [this](const auto &) {
++      dispatchKeyActions(m_keyActions.tick(keyActionTarget(m_active), std::chrono::steady_clock::now()));
++    });
++  }
+   m_events->addHandler(EventTypes::ServerLockGroup, m_inputFilter, [this](const auto &) {
+     if (m_clientListener)
+       m_clientListener->lockGroup();
+@@ -188,6 +203,12 @@
+   m_events->removeHandler(ServerCaptureRegion, m_inputFilter);
+   m_events->removeHandler(ServerAdjustMicrophone, m_inputFilter);
+   m_events->removeHandler(ServerLockGroup, m_inputFilter);
++  m_events->removeHandler(ServerToggleIme, m_inputFilter);
++  if (m_keyActionTimer) {
++    dispatchKeyActions(m_keyActions.focusChanged({}));
++    m_events->removeHandlers(m_keyActionTimer);
++    m_events->deleteTimer(m_keyActionTimer);
++  }
+   m_events->removeHandler(Timer, this);
+   stopSwitch();
+
+@@ -548,6 +569,7 @@
+     }
+ #endif
+
++    dispatchKeyActions(m_keyActions.focusChanged(keyActionTarget(dst)));
+     // cut over
+     m_active = dst;
+
+@@ -1611,8 +1633,74 @@
+   }
+ }
+
++deskskim::KeyActionTarget Server::keyActionTarget(BaseClientProxy *client) const
++{
++  const auto session = m_inputSessions.generation(client);
++  const auto capabilities = m_clientListener && !session.isNull() ? m_clientListener->keyCapabilities(session) : 0;
++  return {session, client == m_primaryClient, bool(capabilities & deskskim::keyActionIme),
++          bool(capabilities & deskskim::keyActionVoice)};
++}
++
++void Server::dispatchKeyActions(const std::vector<deskskim::KeyActionEvent> &events)
++{
++  using deskskim::KeyAction;
++  for (const auto &event : events) {
++    if (event.action >= KeyAction::ImeToggle) {
++      if (m_clientListener)
++        m_clientListener->sendKeyAction(event.action, event.target.session);
++      continue;
++    }
++    const bool caps = event.action == KeyAction::CapsDown || event.action == KeyAction::CapsUp;
++    const auto &key = caps ? m_capsKey : m_rightControlKey;
++    const auto id = caps ? kKeyCapsLock : kKeyControl_R;
++    for (const auto &[name, client] : m_clients) {
++      if (m_inputSessions.generation(client) != event.target.session || event.target.session.isNull())
++        continue;
++      if (event.action == KeyAction::CapsDown || event.action == KeyAction::ControlDown)
++        client->keyDown(id, key.mask, key.button, key.language);
++      else
++        client->keyUp(id, key.mask, key.button);
++      break;
++    }
++  }
++}
++
++bool Server::handleKeyGesture(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &language, bool down)
++{
++  using namespace deskskim;
++  if (id == kKeyControl_L)
++    m_leftControlDown = down;
++  const auto focus = keyActionTarget(m_active);
++  constexpr KeyModifierMask held = KeyModifierShift | KeyModifierControl | KeyModifierAlt | KeyModifierMeta |
++                                   KeyModifierSuper | KeyModifierAltGr;
++  KeyActionResult result;
++  if (id == kKeyCapsLock) {
++    if (down && !m_keyActions.hasCapsPress())
++      m_capsKey = {mask, button, language};
++    if (down && m_keyActions.hasRightControlPress())
++      dispatchKeyActions(m_keyActions.ordinaryKeyDown(focus));
++    result = down ? m_keyActions.capsDown(focus, mask & held) : m_keyActions.capsUp(focus);
++  } else if (id == kKeyControl_R) {
++    if (down && !m_keyActions.hasRightControlPress())
++      m_rightControlKey = {mask, button, language};
++    if (down && m_keyActions.hasCapsPress())
++      dispatchKeyActions(m_keyActions.ordinaryKeyDown(focus));
++    const auto now = std::chrono::steady_clock::now();
++    const bool combination = (mask & (held & ~KeyModifierControl)) || m_leftControlDown;
++    result = down ? m_keyActions.rightControlDown(focus, combination, now)
++                  : m_keyActions.rightControlUp(focus, now);
++  } else if (down) {
++    dispatchKeyActions(m_keyActions.ordinaryKeyDown(focus));
++  }
++  dispatchKeyActions(result.events);
++  return result.consume;
++}
++
+ void Server::onKeyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang, const char *computers)
+ {
++  if (m_keyActionTimer && !m_keyboardBroadcasting && IKeyState::KeyInfo::isDefault(computers) &&
++      handleKeyGesture(id, mask, button, lang, true))
++    return;
+   LOG_VERBOSE("onKeyDown id=%d mask=0x%04x button=0x%04x lang=%s", id, mask, button, lang.c_str());
+   assert(m_active != nullptr);
+
+@@ -1636,6 +1724,9 @@
+
+ void Server::onKeyUp(KeyID id, KeyModifierMask mask, KeyButton button, const char *computers)
+ {
++  if (m_keyActionTimer && IKeyState::KeyInfo::isDefault(computers) &&
++      handleKeyGesture(id, mask, button, {}, false))
++    return;
+   LOG_VERBOSE("onKeyUp id=%d mask=0x%04x button=0x%04x", id, mask, button);
+   assert(m_active != nullptr);
+
+@@ -1666,6 +1757,9 @@
+   assert(m_active != nullptr);
+
+   // relay
++  if ((id == kKeyCapsLock && m_keyActions.hasCapsPress()) ||
++      (id == kKeyControl_R && m_keyActions.hasRightControlPress()))
++    return;
+   m_active->keyRepeat(id, mask, count, button, lang);
+ }
+
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -12,6 +12,7 @@
+ #include "desktopcapture.h"
+ #include "helper.h"
+ #include "lock_client.h"
++#include "net/KeyAction.h"
+
+ #include "arch/Arch.h"
+ #include "base/IEventQueue.h"
+@@ -515,7 +516,8 @@
+   if (!input || input->inputAssociationToken().isEmpty())
+     return;
+
+-  if (qEnvironmentVariableIntValue("DESKSKIM_ENABLE_REMOTE_LOCK") == 1 && input->verifiedPeer().isValid()) {
++  if ((qEnvironmentVariableIntValue("DESKSKIM_ENABLE_REMOTE_LOCK") == 1 || deskskim::enabledKeyActions()) &&
++      input->verifiedPeer().isValid()) {
+     m_lockClient = std::make_unique<deskskim::LockClient>();
+     m_lockClient->start(QString::fromStdString(m_serverAddress.getHostname()), m_serverAddress.getPort(),
+                         Settings::value(Settings::Security::Certificate).toString(), input->verifiedPeer().data,
+--- a/src/lib/common/Action.h
++++ b/src/lib/common/Action.h
+@@ -50,6 +50,7 @@
+     mousebutton,
+     captureRegion,
+     lockGroup,
++    imeToggle,
+   };
+   enum class SwitchDirection
+   {
+@@ -129,7 +130,8 @@
+       QStringLiteral("mouseUp"),
+       QStringLiteral("mousebutton"),
+       QStringLiteral("captureRegion"),
+-      QStringLiteral("lockGroup")
++      QStringLiteral("lockGroup"),
++      QStringLiteral("imeToggle")
+   };
+
+   inline static const QStringList m_switchDirectionNames{
+--- a/src/lib/gui/dialogs/ActionDialog.cpp
++++ b/src/lib/gui/dialogs/ActionDialog.cpp
+@@ -27,6 +27,7 @@
+     ui->comboActionType->setItemData(i, i);
+   ui->comboActionType->addItem(tr("Capture a region on the focused device"), static_cast<int>(Action::Type::captureRegion));
+   ui->comboActionType->addItem(tr("Lock all paired desktops"), static_cast<int>(Action::Type::lockGroup));
++  ui->comboActionType->addItem(tr("Switch Chinese and English input"), static_cast<int>(Action::Type::imeToggle));
+   connect(ui->keySequenceWidget, &KeySequenceWidget::keySequenceChanged, this, &ActionDialog::keySequenceChanged);
+   connect(
+       ui->comboActionType, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &ActionDialog::actionTypeChanged

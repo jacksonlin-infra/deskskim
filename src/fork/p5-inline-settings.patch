@@ -1,0 +1,869 @@
+diff --git a/translations/deskskim_zh_CN.ts b/translations/deskskim_zh_CN.ts
+--- a/translations/deskskim_zh_CN.ts
++++ b/translations/deskskim_zh_CN.ts
+@@ -1156,6 +1156,14 @@
+         <translation>需要客户端证书</translation>
+     </message>
+     <message>
++        <source>Clipboard and capture</source>
++        <translation>剪贴板与区域截图</translation>
++    </message>
++    <message>
++        <source>Share text and images with paired DeskSkim devices. Use Print to select a region on the focused device.</source>
++        <translation>与已配对的 DeskSkim 设备共享文字和图片。按 Print 在焦点设备上选择截图区域。</translation>
++    </message>
++    <message>
+         <source>&amp;Advanced</source>
+         <translation>高级(&amp;A)</translation>
+     </message>
+diff --git a/src/lib/gui/dialogs/ServerConfigDialog.cpp b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+--- a/src/lib/gui/dialogs/ServerConfigDialog.cpp
++++ b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+@@ -26,22 +26,38 @@
+ #include <QStyle>
+ #include <QFileDialog>
+ #include <QMessageBox>
++#include <QTabBar>
+ 
+ using enum ComputerConfig::SwitchCorner;
+ 
+-ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config)
++ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config, Mode mode)
+     : QDialog(parent, Qt::WindowTitleHint | Qt::WindowSystemMenuHint),
+       ui{std::make_unique<Ui::ServerConfigDialog>()},
++      m_mode(mode),
+       m_columns{Settings::value(Settings::Server::GridWidth).toInt()},
+       m_rows{Settings::value(Settings::Server::GridHeight).toInt()},
+       m_originalServerConfig(config),
+-      m_originalServerConfigIsExternal(config.useExternalConfig()),
+-      m_originalServerConfigUsesExternalFile(config.configFile()),
+       m_serverConfig(config),
+       m_computerSetupModel(m_serverConfig.computers(), m_columns, m_rows),
+-      m_buttonBox{new SettingsDialogButtonBox(this)}
++      m_buttonBox{new SettingsDialogButtonBox(this, mode == Mode::InlineAdvanced)}
+ {
+   ui->setupUi(this);
++  ui->btnBrowseConfigFile->setIcon(QIcon::fromTheme(QIcon::ThemeIcon::DocumentOpen));
++  if (!deskflow::platform::isWindows())
++    ui->cbWin32KeepForeground->hide();
++  layout()->addWidget(m_buttonBox);
++  if (m_mode == Mode::InlineAdvanced) {
++    setParent(parent, Qt::Widget);
++    layout()->setContentsMargins(0, 0, 0, 0);
++    ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabComputers), false);
++    ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabHotkeys), false);
++    ui->tabWidget->setCurrentWidget(ui->tabAdvanced);
++    ui->tabWidget->tabBar()->hide();
++    ui->verticalLayout_2->insertWidget(0, ui->groupSwitch);
++    loadGeneralSettings();
++    initConnections();
++    return;
++  }
+   ui->tabWidget->setCurrentIndex(0);
+   layout()->setContentsMargins(16, 14, 16, 14);
+   layout()->setSpacing(10);
+@@ -49,7 +65,6 @@
+   ui->tabComputers->layout()->setSpacing(8);
+   ProductView::styleLayoutGrid(*ui->computerSetupView);
+   ui->computerSetupView->setAccessibleName(ui->tabWidget->tabText(0));
+-  layout()->addWidget(m_buttonBox);
+ 
+   auto *screenTools = new QHBoxLayout;
+   const struct {
+@@ -85,10 +100,6 @@
+   setupTool(*ui->lblNewComputer, QIcon::fromTheme("video-display", style()->standardIcon(QStyle::SP_ComputerIcon)));
+   ui->lblNewComputer->setEnabled(!model().isFull());
+   ui->label_2->setObjectName(QStringLiteral("description"));
+-  ui->btnBrowseConfigFile->setIcon(QIcon::fromTheme(QIcon::ThemeIcon::DocumentOpen));
+-
+-  if (!deskflow::platform::isWindows())
+-    ui->cbWin32KeepForeground->setVisible(false);
+   initConnections();
+ }
+ 
+@@ -111,6 +122,12 @@
+       return;
+     }
+   }
++  if (m_mode == Mode::InlineAdvanced) {
++    saveGeneralSettings();
++    setButtonBoxEnabledButtons();
++    Q_EMIT saved();
++    return;
++  }
+   if (!ui->groupExternalConfig->isChecked() && m_serverConfig.computers() != m_originalServerConfig.computers() &&
+       !m_serverConfig.allScreensReachable()) {
+     QMessageBox::warning(this, tr("Screen layout"), tr("Give every screen a path to the primary device and a unique name."));
+@@ -119,6 +136,24 @@
+   // now that the dialog has been accepted, copy the new server config to the
+   // original one, which is a reference to the one in MainWindow.
+   setOriginalServerConfig(serverConfig());
++  saveGeneralSettings();
++
++  QStringList computerNames;
++  const auto computerList = m_computerSetupModel.m_computers;
++  for (const auto &computer : computerList) {
++    const auto &computerName = computer.name();
++    if (computerName.isEmpty())
++      continue;
++    computerNames.append(QStringLiteral("computer_%1").arg(computerName));
++    Settings::setValue(Settings::Computer::Aliases.arg(computerName), computer.aliases());
++    Settings::setValue(Settings::Computer::Name.arg(computerName), computerName);
++  }
++  Settings::removeUnknownComputers(computerNames);
++  QDialog::accept();
++}
++
++void ServerConfigDialog::saveGeneralSettings()
++{
+   if (Settings::value(Settings::Server::EnableClipboard).toBool() != m_enableClipboard) {
+     Settings::setValue(Settings::Server::XdpRestoreToken, QString());
+     Settings::setValue(Settings::Server::XdpClipboardRetried, false);
+@@ -138,26 +173,12 @@
+   Settings::setValue(Settings::Server::Win32KeepForeground, m_win32keepForeground);
+   Settings::setValue(Settings::Server::ExternalConfig, ui->groupExternalConfig->isChecked());
+   Settings::setValue(Settings::Server::ExternalConfigFile, ui->lineConfigFile->text());
+-
+-  QStringList computerNames;
+-  const auto computerList = m_computerSetupModel.m_computers;
+-  for (const auto &computer : computerList) {
+-    const auto &computerName = computer.name();
+-    if (computerName.isEmpty())
+-      continue;
+-    computerNames.append(QStringLiteral("computer_%1").arg(computerName));
+-    Settings::setValue(Settings::Computer::Aliases.arg(computerName), computer.aliases());
+-    Settings::setValue(Settings::Computer::Name.arg(computerName), computerName);
+-  }
+-  Settings::removeUnknownComputers(computerNames);
+-  QDialog::accept();
+-}
+-
+-void ServerConfigDialog::cancel()
+-{
+-  serverConfig().setUseExternalConfig(m_originalServerConfigIsExternal);
+-  serverConfig().setConfigFile(m_originalServerConfigUsesExternalFile);
+-  QDialog::reject();
++}
++
++void ServerConfigDialog::reject()
++{
++  if (m_mode == Mode::Dialog)
++    QDialog::reject();
+ }
+ 
+ void ServerConfigDialog::showHotkeys()
+@@ -165,13 +186,6 @@
+   ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabComputers), false);
+   ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabAdvanced), false);
+   ui->tabWidget->setCurrentWidget(ui->tabHotkeys);
+-}
+-
+-void ServerConfigDialog::showAdvanced()
+-{
+-  ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabComputers), false);
+-  ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabHotkeys), false);
+-  ui->tabWidget->setCurrentWidget(ui->tabAdvanced);
+ }
+ 
+ bool ServerConfigDialog::isNewHotkey(const Hotkey &hotkey, int originalRow)
+@@ -449,14 +463,13 @@
+ 
+   if (!fileName.isEmpty()) {
+     ui->lineConfigFile->setText(fileName);
+-    setServerConfig();
+     return true;
+   }
+ 
+   return false;
+ }
+ 
+-void ServerConfigDialog::loadFromConfig()
++void ServerConfigDialog::loadGeneralSettings()
+ {
+   m_protocol = Settings::networkProtocol();
+   m_enableHeartbeat = Settings::value(Settings::Server::EnableHeartbeat).toBool();
+@@ -476,6 +489,12 @@
+   ui->groupExternalConfig->setChecked(serverConfig().useExternalConfig());
+ 
+   refreshControls();
++  updateControls();
++}
++
++void ServerConfigDialog::loadFromConfig()
++{
++  loadGeneralSettings();
+ 
+   ui->listHotkeys->clear();
+   for (const Hotkey &hotkey : std::as_const(serverConfig().hotkeys()))
+@@ -500,9 +519,11 @@
+ 
+ void ServerConfigDialog::resetFromSettings()
+ {
++  if (m_mode == Mode::InlineAdvanced) {
++    loadGeneralSettings();
++    return;
++  }
+   m_serverConfig = m_originalServerConfig;
+-  m_serverConfig.setConfigFile(m_originalServerConfigUsesExternalFile);
+-  m_serverConfig.setUseExternalConfig(m_originalServerConfigIsExternal);
+   loadFromConfig();
+   if (ui->tabWidget->currentWidget() == ui->tabComputers) {
+     ui->computerSetupView->reset();
+@@ -537,7 +558,7 @@
+ void ServerConfigDialog::initConnections() const
+ {
+   connect(m_buttonBox, &SettingsDialogButtonBox::accepted, this, &ServerConfigDialog::save);
+-  connect(m_buttonBox, &SettingsDialogButtonBox::rejected, this, &ServerConfigDialog::cancel);
++  connect(m_buttonBox, &SettingsDialogButtonBox::rejected, this, &ServerConfigDialog::reject);
+   connect(m_buttonBox, &SettingsDialogButtonBox::reset, this, &ServerConfigDialog::resetFromSettings);
+   connect(m_buttonBox, &SettingsDialogButtonBox::restoreDefault, this, &ServerConfigDialog::restoreFromDefaults);
+   connect(ui->tabWidget, &QTabWidget::currentChanged, this, &ServerConfigDialog::setButtonBoxEnabledButtons);
+@@ -575,7 +596,7 @@
+   connect(ui->cbEnableClipboard, &QCheckBox::toggled, this, &ServerConfigDialog::toggleClipboard);
+   connect(ui->btnBrowseConfigFile, &QPushButton::clicked, this, &ServerConfigDialog::browseConfigFile);
+   connect(ui->groupExternalConfig, &QGroupBox::toggled, this, &ServerConfigDialog::toggleExternalConfig);
+-  connect(ui->lineConfigFile, &QLineEdit::textChanged, this, &ServerConfigDialog::setServerConfig);
++  connect(ui->lineConfigFile, &QLineEdit::textChanged, this, &ServerConfigDialog::setButtonBoxEnabledButtons);
+ 
+   connect(
+       ui->sbClipboardSizeLimit, QOverload<int>::of(&QSpinBox::valueChanged), this,
+@@ -635,16 +656,6 @@
+   updateControls();
+ }
+ 
+-void ServerConfigDialog::setServerConfig()
+-{
+-  const auto configFile = ui->lineConfigFile->text();
+-  if (!QFile::exists(configFile)) {
+-    m_buttonBox->enableSave(false);
+-    return;
+-  }
+-  setButtonBoxEnabledButtons();
+-}
+-
+ bool ServerConfigDialog::addComputer(const QString &clientName, bool doSilent)
+ {
+   bool isAccepted = false;
+@@ -662,8 +673,8 @@
+ 
+ bool ServerConfigDialog::isGeneralConfigModified() const
+ {
+-  return m_originalServerConfigIsExternal != Settings::value(Settings::Server::ExternalConfig).toBool() ||
+-         m_originalServerConfigUsesExternalFile != Settings::value(Settings::Server::ExternalConfigFile).toString() ||
++  return ui->groupExternalConfig->isChecked() != Settings::value(Settings::Server::ExternalConfig).toBool() ||
++         ui->lineConfigFile->text() != Settings::value(Settings::Server::ExternalConfigFile).toString() ||
+          m_protocol != Settings::networkProtocol() ||
+          m_enableClipboard != Settings::value(Settings::Server::EnableClipboard).toBool() ||
+          m_clipboardSize != Settings::value(Settings::Server::ClipboardSize).toUInt() ||
+@@ -701,7 +712,10 @@
+ void ServerConfigDialog::setButtonBoxEnabledButtons() const
+ {
+   const bool writable = Settings::isWritable();
+-  m_buttonBox->enableSave(writable && (isGeneralConfigModified() || !(m_originalServerConfig == m_serverConfig)));
+-  m_buttonBox->enableReset(writable && (isGeneralConfigModified() || !(m_originalServerConfig == m_serverConfig)));
+-  m_buttonBox->enableRestoreDefaults(writable && !isGeneralConfigDefault() && ui->tabWidget->currentIndex() == 2);
+-}
++  const bool modified = isGeneralConfigModified() ||
++                        (m_mode == Mode::Dialog && !(m_originalServerConfig == m_serverConfig));
++  m_buttonBox->enableSave(writable && modified);
++  m_buttonBox->enableReset(writable && modified);
++  m_buttonBox->enableRestoreDefaults(writable && !isGeneralConfigDefault() &&
++                                    ui->tabWidget->currentWidget() == ui->tabAdvanced);
++}
+diff --git a/src/lib/gui/dialogs/ServerConfigDialog.h b/src/lib/gui/dialogs/ServerConfigDialog.h
+--- a/src/lib/gui/dialogs/ServerConfigDialog.h
++++ b/src/lib/gui/dialogs/ServerConfigDialog.h
+@@ -26,17 +26,22 @@
+   Q_OBJECT
+ 
+ public:
+-  ServerConfigDialog(QWidget *parent, ServerConfig &config);
++  enum class Mode { Dialog, InlineAdvanced };
++
++  ServerConfigDialog(QWidget *parent, ServerConfig &config, Mode mode = Mode::Dialog);
+   ~ServerConfigDialog() override;
+   bool addClient(const QString &clientName);
+   void showHotkeys();
+-  void showAdvanced();
+   void message(const QString &message)
+   {
+     m_message = message;
+   }
+ 
++Q_SIGNALS:
++  void saved();
++
+ protected:
++  void reject() override;
+   void onComputerRemoved();
+   void addClient();
+   bool addComputer(const QString &clientName, bool doSilent);
+@@ -89,18 +94,19 @@
+ private:
+   bool isNewHotkey(const Hotkey &hotkey, int originalRow = -1);
+   void save();
+-  void cancel();
++  void saveGeneralSettings();
+   void loadFromConfig();
++  void loadGeneralSettings();
+   void resetFromSettings();
+   void refreshControls();
+   void initConnections() const;
+   void updateControls() const;
+   void restoreFromDefaults();
+-  void setServerConfig();
+   bool isGeneralConfigModified() const;
+   bool isGeneralConfigDefault() const;
+   void setButtonBoxEnabledButtons() const;
+   std::unique_ptr<Ui::ServerConfigDialog> ui;
++  const Mode m_mode;
+   QString m_message = "";
+   int m_columns;
+   int m_rows;
+@@ -115,11 +121,9 @@
+   bool m_relativeMouseMoves;
+   bool m_enableSwitchDelay;
+   bool m_enableSwitchDoubleTap;
+-  bool m_originalServerConfigIsExternal;
+   bool m_win32keepForeground;
+   bool m_disableLockToComputer;
+   bool m_defaultLockToComputerState;
+-  QString m_originalServerConfigUsesExternalFile;
+   ServerConfig m_serverConfig;
+   ComputerSetupModel m_computerSetupModel;
+   SettingsDialogButtonBox *m_buttonBox = nullptr;
+diff --git a/src/lib/gui/dialogs/SettingsDialog.cpp b/src/lib/gui/dialogs/SettingsDialog.cpp
+--- a/src/lib/gui/dialogs/SettingsDialog.cpp
++++ b/src/lib/gui/dialogs/SettingsDialog.cpp
+@@ -11,7 +11,6 @@
+ #include "common/PlatformInfo.h"
+ #include "ui_SettingsDialog.h"
+ 
+-#include "common/I18N.h"
+ #include "common/Settings.h"
+ #include "gui/TlsUtility.h"
+ #include "gui/core/NetworkMonitor.h"
+@@ -24,27 +23,22 @@
+ 
+ using namespace deskflow::gui;
+ 
+-SettingsDialog::SettingsDialog(QWidget *parent, const ServerConfig &serverConfig)
+-    : QDialog(parent),
++SettingsDialog::SettingsDialog(QWidget *parent)
++    : QWidget(parent),
+       ui{std::make_unique<Ui::SettingsDialog>()},
+-      m_serverConfig(serverConfig),
+-      m_buttonBox{new SettingsDialogButtonBox(this)}
++      m_buttonBox{new SettingsDialogButtonBox(this, true)}
+ {
+ 
+   ui->setupUi(this);
+   ui->cbAutoUpdate->hide();
+   ui->formLayout_2->setRowVisible(ui->widget, false);
++  layout()->setContentsMargins(0, 0, 0, 0);
+   layout()->addWidget(m_buttonBox);
+   ui->tabWidget->setCurrentIndex(0);
+ 
+   // these are enabled by the control next to them
+   ui->lineCommandEnter->setEnabled(false);
+   ui->lineCommandExit->setEnabled(false);
+-
+-  // set up the language combo
+-  I18N::reDetectLanguages();
+-  ui->comboLanguage->addItems(I18N::detectedLanguages());
+-  ui->comboLanguage->setCurrentText(I18N::toNativeName(I18N::currentLanguage()));
+ 
+   updateText();
+ 
+@@ -78,28 +72,22 @@
+   loadFromConfig();
+   logLevelChanged();
+ 
+-  adjustSize();
+-  QApplication::processEvents();
+-  setFixedHeight(height());
+-  setWindowFlags((windowFlags() | Qt::CustomizeWindowHint) & ~Qt::WindowMinMaxButtonsHint);
+-
+   setButtonBoxEnabledButtons();
+   initConnections();
+ }
+ 
+ void SettingsDialog::changeEvent(QEvent *e)
+ {
+-  QDialog::changeEvent(e);
++  QWidget::changeEvent(e);
+   if (e->type() == QEvent::LanguageChange) {
+     ui->retranslateUi(this);
+     updateText();
+   }
+ }
+ 
+-void SettingsDialog::initConnections() const
+-{
+-  connect(m_buttonBox, &SettingsDialogButtonBox::accepted, this, &SettingsDialog::accept);
+-  connect(m_buttonBox, &SettingsDialogButtonBox::rejected, this, &QDialog::reject);
++void SettingsDialog::initConnections()
++{
++  connect(m_buttonBox, &SettingsDialogButtonBox::accepted, this, &SettingsDialog::save);
+   connect(m_buttonBox, &SettingsDialogButtonBox::reset, this, &SettingsDialog::loadFromConfig);
+   connect(m_buttonBox, &SettingsDialogButtonBox::restoreDefault, this, &SettingsDialog::resetToDefault);
+ 
+@@ -112,15 +100,10 @@
+   connect(ui->groupService, &QGroupBox::toggled, this, &SettingsDialog::updateControls);
+   connect(ui->btnClearAllSettings, &QPushButton::clicked, this, &SettingsDialog::resetAllSettings);
+   connect(ui->btnTlsRegenCert, &QPushButton::clicked, this, &SettingsDialog::regenCertificates);
+-  connect(ui->comboTlsKeyLength, &QComboBox::currentIndexChanged, this, &SettingsDialog::updateRequestedKeySize);
+   connect(ui->btnTlsCertPath, &QPushButton::clicked, this, &SettingsDialog::browseCertificatePath);
+   connect(ui->btnBrowseLog, &QPushButton::clicked, this, &SettingsDialog::browseLogPath);
+   connect(ui->groupLogToFile, &QGroupBox::toggled, this, &SettingsDialog::setLogToFile);
+   connect(ui->comboLogLevel, &QComboBox::currentIndexChanged, this, &SettingsDialog::logLevelChanged);
+-  connect(ui->comboLanguage, &QComboBox::currentTextChanged, this, [](const QString &lang) {
+-    const auto shortName = I18N::nativeTo639Name(lang);
+-    I18N::setLanguage(shortName);
+-  });
+ 
+   // Connect modifiable controls
+   connect(ui->rbIconMono, &QRadioButton::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+@@ -128,7 +111,6 @@
+   connect(ui->comboLogLevel, &QComboBox::currentIndexChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->comboInterface, &QComboBox::currentIndexChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->comboTlsKeyLength, &QComboBox::currentIndexChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+-  connect(ui->comboLanguage, &QComboBox::currentIndexChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->rbAutoHide, &QRadioButton::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbPreventSleep, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->rbCloseToTray, &QRadioButton::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+@@ -147,10 +129,17 @@
+   connect(ui->lineCommandEnter, &QLineEdit::textChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->lineCommandExit, &QLineEdit::textChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(Settings::instance(), &Settings::settingsWritableChanged, this, &SettingsDialog::updateControls);
++  connect(Settings::instance(), &Settings::settingsChanged, this, [this](const QString &key) {
++    if (key == Settings::Core::CoreMode)
++      updateTlsControlsEnabled();
++    if (key == Settings::Security::ClipboardChannel)
++      ui->cbAuthenticatedClipboard->setChecked(Settings::value(key).toBool());
++  });
+ }
+ 
+ void SettingsDialog::regenCertificates()
+ {
++  updateRequestedKeySize();
+   if (TlsUtility::generateCertificate()) {
+     QMessageBox::information(this, tr("TLS Certificate Regenerated"), tr("TLS certificate regenerated successfully."));
+     const auto certificate = Settings::value(Settings::Security::Certificate).toString();
+@@ -222,7 +211,7 @@
+   }
+ }
+ 
+-void SettingsDialog::accept()
++void SettingsDialog::save()
+ {
+   Settings::setValue(Settings::Core::Port, ui->sbPort->value());
+   Settings::setValue(Settings::Core::Interface, ui->comboInterface->currentData());
+@@ -233,8 +222,8 @@
+   Settings::setValue(Settings::Gui::Autohide, ui->rbAutoHide->isChecked());
+   Settings::setValue(Settings::Gui::AutoUpdateCheck, ui->cbAutoUpdate->isChecked());
+   Settings::setValue(Settings::Core::PreventSleep, ui->cbPreventSleep->isChecked());
++  Settings::setValue(Settings::Security::KeySize, ui->comboTlsKeyLength->currentText().toInt());
+   Settings::setValue(Settings::Security::Certificate, ui->lineTlsCertPath->text());
+-  Settings::setValue(Settings::Security::KeySize, ui->comboTlsKeyLength->currentText().toInt());
+   Settings::setValue(Settings::Security::TlsEnabled, ui->groupSecurity->isChecked());
+   Settings::setValue(Settings::Gui::CloseToTray, ui->rbCloseToTray->isChecked());
+   Settings::setValue(Settings::Gui::SymbolicTrayIcon, ui->rbIconMono->isChecked());
+@@ -244,7 +233,6 @@
+   Settings::setValue(Settings::Security::ClipboardChannel, shareClipboard);
+   if (shareClipboard)
+     Settings::setValue(Settings::Security::ExtensionChannel, true);
+-  Settings::setValue(Settings::Core::Language, I18N::nativeTo639Name(ui->comboLanguage->currentText()));
+   Settings::setValue(Settings::Log::GuiDebug, ui->cbGuiDebug->isChecked());
+   Settings::setValue(Settings::Gui::ShowVersionInTitle, ui->cbShowVersion->isChecked());
+   Settings::setValue(Settings::Core::EnableEnterCommand, ui->cbRunEnterCommand->isChecked());
+@@ -259,7 +247,8 @@
+     mode = Settings::ProcessMode::Desktop;
+   Settings::setValue(Settings::Core::ProcessMode, mode);
+ 
+-  QDialog::accept();
++  loadFromConfig();
++  Q_EMIT saved();
+ }
+ 
+ void SettingsDialog::loadFromConfig()
+@@ -314,6 +303,7 @@
+   qDebug() << "load from config done";
+ 
+   updateControls();
++  setButtonBoxEnabledButtons();
+ }
+ 
+ void SettingsDialog::updateTlsControls()
+@@ -384,7 +374,6 @@
+   ui->comboInterface->setEnabled(writable);
+   ui->comboLogLevel->setEnabled(writable);
+   ui->groupLogToFile->setEnabled(writable);
+-  ui->comboLanguage->setEnabled(writable);
+   ui->cbShowVersion->setEnabled(writable);
+   ui->cbGuiDebug->setEnabled(writable);
+   ui->rbIconColorful->setEnabled(writable);
+@@ -456,8 +445,7 @@
+       (ui->cbRunEnterCommand->isChecked() != Settings::value(Settings::Core::EnableEnterCommand).toBool()) ||
+       (ui->cbRunExitCommand->isChecked() != Settings::value(Settings::Core::EnableExitCommand).toBool()) ||
+       (ui->lineCommandEnter->text() != Settings::value(Settings::Core::ComputerEnterCommand).toString()) ||
+-      (ui->lineCommandExit->text() != Settings::value(Settings::Core::ComputerExitCommand).toString()) ||
+-      (I18N::nativeTo639Name(ui->comboLanguage->currentText()) != Settings::value(Settings::Core::Language).toString());
++      (ui->lineCommandExit->text() != Settings::value(Settings::Core::ComputerExitCommand).toString());
+ 
+   if (!ignoreInterface)
+     modified = modified || ui->comboInterface->currentText() != Settings::value(Settings::Core::Interface).toString();
+@@ -493,8 +481,7 @@
+       (ui->lineCommandEnter->text() == Settings::defaultValue(Settings::Core::ComputerEnterCommand).toString()) &&
+       (ui->lineCommandExit->text() == Settings::defaultValue(Settings::Core::ComputerExitCommand).toString()) &&
+       (ui->cbRunEnterCommand->isChecked() == Settings::defaultValue(Settings::Core::EnableEnterCommand).toBool()) &&
+-      (ui->cbRunExitCommand->isChecked() == Settings::defaultValue(Settings::Core::EnableExitCommand).toBool()) &&
+-      (ui->comboLanguage->currentText() == "English")
++      (ui->cbRunExitCommand->isChecked() == Settings::defaultValue(Settings::Core::EnableExitCommand).toBool())
+   );
+ }
+ 
+diff --git a/src/lib/gui/dialogs/SettingsDialog.h b/src/lib/gui/dialogs/SettingsDialog.h
+--- a/src/lib/gui/dialogs/SettingsDialog.h
++++ b/src/lib/gui/dialogs/SettingsDialog.h
+@@ -7,9 +7,9 @@
+  */
+ 
+ #pragma once
+-#include <QDialog>
++#include <QWidget>
+ 
+-#include "gui/config/ServerConfig.h"
++#include <memory>
+ 
+ class SettingsDialogButtonBox;
+ 
+@@ -17,28 +17,28 @@
+ class SettingsDialog;
+ }
+ 
+-class SettingsDialog : public QDialog
++class SettingsDialog : public QWidget
+ {
+   Q_OBJECT
+ 
+ public:
+-  void extracted();
+-  SettingsDialog(QWidget *parent, const ServerConfig &serverConfig);
++  explicit SettingsDialog(QWidget *parent);
+   ~SettingsDialog() override;
+ 
+ Q_SIGNALS:
++  void saved();
+   void requestRemoveAllSettings();
+ 
+ protected:
+   void changeEvent(QEvent *e) override;
+ 
+ private:
+-  void initConnections() const;
++  void initConnections();
+   void regenCertificates();
+   void browseCertificatePath();
+   void browseLogPath();
+   void setLogToFile(bool logToFile);
+-  void accept() override;
++  void save();
+   bool isClientMode() const;
+   void updateTlsControls();
+   void updateTlsControlsEnabled();
+@@ -85,6 +85,5 @@
+ 
+   bool m_interfaceSetOnLoad = false;
+   std::unique_ptr<Ui::SettingsDialog> ui;
+-  const ServerConfig &m_serverConfig;
+   SettingsDialogButtonBox *m_buttonBox = nullptr;
+ };
+diff --git a/src/lib/gui/dialogs/SettingsDialog.ui b/src/lib/gui/dialogs/SettingsDialog.ui
+--- a/src/lib/gui/dialogs/SettingsDialog.ui
++++ b/src/lib/gui/dialogs/SettingsDialog.ui
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <ui version="4.0">
+  <class>SettingsDialog</class>
+- <widget class="QDialog" name="SettingsDialog">
++ <widget class="QWidget" name="SettingsDialog">
+   <property name="geometry">
+    <rect>
+     <x>0</x>
+@@ -9,18 +9,6 @@
+     <width>490</width>
+     <height>326</height>
+    </rect>
+-  </property>
+-  <property name="sizePolicy">
+-   <sizepolicy hsizetype="Maximum" vsizetype="Maximum">
+-    <horstretch>0</horstretch>
+-    <verstretch>0</verstretch>
+-   </sizepolicy>
+-  </property>
+-  <property name="windowTitle">
+-   <string>Preferences</string>
+-  </property>
+-  <property name="modal">
+-   <bool>true</bool>
+   </property>
+   <layout class="QVBoxLayout" name="verticalLayout_3">
+    <item>
+@@ -46,39 +34,6 @@
+         <number>12</number>
+        </property>
+        <item>
+-        <spacer name="verticalSpacer_6">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+-       <item>
+-        <layout class="QHBoxLayout" name="horizontalLayout_3">
+-         <item>
+-          <widget class="QLabel" name="lblLanguage">
+-           <property name="sizePolicy">
+-            <sizepolicy hsizetype="Maximum" vsizetype="Preferred">
+-             <horstretch>0</horstretch>
+-             <verstretch>0</verstretch>
+-            </sizepolicy>
+-           </property>
+-           <property name="text">
+-            <string>Language</string>
+-           </property>
+-          </widget>
+-         </item>
+-         <item>
+-          <widget class="QComboBox" name="comboLanguage"/>
+-         </item>
+-        </layout>
+-       </item>
+-       <item>
+         <widget class="QCheckBox" name="cbAutoUpdate">
+          <property name="text">
+           <string>Check for updates on startup</string>
+@@ -153,19 +108,6 @@
+         <number>12</number>
+        </property>
+        <item>
+-        <spacer name="verticalSpacer_7">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+-       <item>
+         <layout class="QFormLayout" name="formLayout_2">
+          <property name="labelAlignment">
+           <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+@@ -272,19 +214,6 @@
+         <number>12</number>
+        </property>
+        <item>
+-        <spacer name="verticalSpacer_8">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+-       <item>
+         <layout class="QHBoxLayout" name="horizontalLayout_4">
+          <item>
+           <widget class="QLabel" name="lblLogLevel">
+@@ -306,6 +235,9 @@
+        </item>
+        <item>
+         <widget class="QLabel" name="lblDebugWarning">
++         <property name="wordWrap">
++          <bool>true</bool>
++         </property>
+          <property name="text">
+           <string>Using a log level higher than Info may affect performance.</string>
+          </property>
+@@ -457,19 +389,6 @@
+         <number>12</number>
+        </property>
+        <item>
+-        <spacer name="verticalSpacer_9">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+-       <item>
+         <layout class="QHBoxLayout" name="horizontalLayout">
+          <item>
+           <widget class="QLabel" name="lblNetworkIp">
+@@ -718,7 +637,7 @@
+              <string>Share text and images with paired DeskSkim devices. Use Print to select a region on the focused device.</string>
+             </property>
+             <property name="text">
+-             <string>Authenticated clipboard and region capture</string>
++             <string>Clipboard and capture</string>
+             </property>
+            </widget>
+           </item>
+@@ -774,19 +693,6 @@
+         <number>12</number>
+        </property>
+        <item>
+-        <spacer name="verticalSpacer_10">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+-       <item>
+         <widget class="QGroupBox" name="groupService">
+          <property name="enabled">
+           <bool>true</bool>
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -25,7 +25,6 @@
+ #include "dialogs/FingerprintDialog.h"
+ #include "dialogs/HelpDialog.h"
+ #include "dialogs/ServerConfigDialog.h"
+-#include "dialogs/SettingsDialog.h"
+ #include "dialogs/WorkbenchDialog.h"
+ 
+ #include "common/PlatformInfo.h"
+@@ -328,9 +327,7 @@
+   connect(m_actionQuit, &QAction::triggered, this, &MainWindow::close);
+   connect(m_actionTrayQuit, &QAction::triggered, this, &MainWindow::close);
+   connect(m_actionRestore, &QAction::triggered, this, &MainWindow::showAndActivate);
+-  connect(m_actionSettings, &QAction::triggered, this, [this] {
+-    if (m_product) { showAndActivate(); m_product->showSettings(); } else openSettings();
+-  });
++  connect(m_actionSettings, &QAction::triggered, this, &MainWindow::openSettings);
+   connect(m_actionExtensionChannel, &QAction::toggled, this, [this](bool enabled) {
+     Settings::setValue(Settings::Security::ExtensionChannel, enabled);
+     if (m_coreProcess.isStarted())
+@@ -537,19 +534,9 @@
+ 
+ void MainWindow::openSettings()
+ {
+-  auto dialog = SettingsDialog(this, m_serverConfig);
+-
+-  connect(&dialog, &SettingsDialog::requestRemoveAllSettings, this, &MainWindow::clearSettings, Qt::UniqueConnection);
+-  if (dialog.exec() == QDialog::Accepted) {
+-    Settings::save();
+-    disconnect(&dialog, &SettingsDialog::requestRemoveAllSettings, nullptr, nullptr);
+-
+-    applyConfig();
+-    configureProductSession();
+-
+-    if (m_coreProcess.isStarted() && productStartAllowed()) {
+-      m_coreProcess.restart();
+-    }
++  if (m_product) {
++    showAndActivate();
++    m_product->showSettings();
+   }
+ }
+ 
+@@ -1362,12 +1349,15 @@
+ 
+ void MainWindow::showConfigureServer(const QString &message, bool shortcuts)
+ {
++  if (m_product && !shortcuts) {
++    showAndActivate();
++    m_product->showServerSettings();
++    return;
++  }
+   const auto previous = std::as_const(m_serverConfig).hotkeys();
+   ServerConfigDialog dialog((shortcuts && m_workbench) ? static_cast<QWidget *>(m_workbench) : this, serverConfig());
+   if (shortcuts)
+     dialog.showHotkeys();
+-  else if (m_product)
+-    dialog.showAdvanced();
+   m_serverConfigDialogVisible = true;
+   const auto result = dialog.exec();
+   m_serverConfigDialogVisible = false;
+diff --git a/src/lib/gui/widgets/SettingsDialogButtonBox.cpp b/src/lib/gui/widgets/SettingsDialogButtonBox.cpp
+--- a/src/lib/gui/widgets/SettingsDialogButtonBox.cpp
++++ b/src/lib/gui/widgets/SettingsDialogButtonBox.cpp
+@@ -14,15 +14,17 @@
+ #include <QLabel>
+ #include <QPushButton>
+ 
+-SettingsDialogButtonBox::SettingsDialogButtonBox(QWidget *parent)
++SettingsDialogButtonBox::SettingsDialogButtonBox(QWidget *parent, bool embedded)
+     : QWidget{parent},
++      m_embedded{embedded},
+       m_buttonBox{new QDialogButtonBox(this)},
+       m_lblText{new QLabel(this)},
+       m_lblIcon{new QLabel(this)}
+ {
+   m_lblIcon->setPixmap(QIcon::fromTheme(QIcon::ThemeIcon::DialogWarning).pixmap(24, 24));
+   m_buttonBox->addButton(QDialogButtonBox::Save)->setObjectName(QStringLiteral("primary"));
+-  m_buttonBox->addButton(QDialogButtonBox::Cancel);
++  if (!m_embedded)
++    m_buttonBox->addButton(QDialogButtonBox::Cancel);
+   m_buttonBox->addButton(QDialogButtonBox::Reset);
+   m_buttonBox->addButton(QDialogButtonBox::RestoreDefaults);
+   settingsWritableChanged(Settings::isWritable());
+@@ -75,8 +77,9 @@
+   m_lblText->setText(tr("Settings are read only"));
+   m_lblText->setToolTip(tr("%1 is not writable").arg(Settings::settingsFile()));
+ 
+-  m_buttonBox->button(QDialogButtonBox::Save)->setToolTip(tr("Close and save changes"));
+-  m_buttonBox->button(QDialogButtonBox::Cancel)->setToolTip(tr("Close and forget changes"));
++  m_buttonBox->button(QDialogButtonBox::Save)->setToolTip(m_embedded ? tr("Save") : tr("Close and save changes"));
++  if (auto *cancel = m_buttonBox->button(QDialogButtonBox::Cancel))
++    cancel->setToolTip(tr("Close and forget changes"));
+   m_buttonBox->button(QDialogButtonBox::Reset)->setToolTip(tr("Reset to stored values"));
+   m_buttonBox->button(QDialogButtonBox::RestoreDefaults)->setToolTip(tr("Reset to default values"));
+ }
+diff --git a/src/lib/gui/widgets/SettingsDialogButtonBox.h b/src/lib/gui/widgets/SettingsDialogButtonBox.h
+--- a/src/lib/gui/widgets/SettingsDialogButtonBox.h
++++ b/src/lib/gui/widgets/SettingsDialogButtonBox.h
+@@ -15,7 +15,7 @@
+ {
+   Q_OBJECT
+ public:
+-  explicit SettingsDialogButtonBox(QWidget *parent = nullptr);
++  explicit SettingsDialogButtonBox(QWidget *parent = nullptr, bool embedded = false);
+   void enableSave(bool enable) const;
+   void enableReset(bool enable) const;
+   void enableRestoreDefaults(bool enable) const;
+@@ -31,6 +31,7 @@
+ private:
+   void updateText();
+   void settingsWritableChanged(bool writable);
++  bool m_embedded;
+   QDialogButtonBox *m_buttonBox = nullptr;
+   QLabel *m_lblText = nullptr;
+   QLabel *m_lblIcon = nullptr;

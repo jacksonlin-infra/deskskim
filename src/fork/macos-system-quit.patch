@@ -1,0 +1,89 @@
+diff --git a/src/lib/gui/OSXHelpers.h b/src/lib/gui/OSXHelpers.h
+--- a/src/lib/gui/OSXHelpers.h
++++ b/src/lib/gui/OSXHelpers.h
+@@ -19,7 +19,9 @@
+ bool isOSXInterfaceStyleDark();
+ void forceAppActive();
+ void macOSNativeHide();
+-void installQuitHandler(std::function<bool()> shouldQuit);
++// shouldQuit decides Cmd+Q and the app menu's Quit (it may hide to the tray instead). A quit asked for by another
++// app (System Settings' "Quit & Reopen", the Dock's Quit, logout) always quits, after beforeQuit has saved state.
++void installQuitHandler(std::function<bool()> shouldQuit, std::function<void()> beforeQuit = {});
+ void installReopenHandler(std::function<void()> reopen);
+ // One native panel that takes files and folders together; apps count as single items.
+ QStringList chooseFilesAndFolders(const QString &message);
+diff --git a/src/lib/gui/OSXHelpers.mm b/src/lib/gui/OSXHelpers.mm
+--- a/src/lib/gui/OSXHelpers.mm
++++ b/src/lib/gui/OSXHelpers.mm
+@@ -15,6 +15,7 @@
+ #import <UserNotifications/UNNotificationTrigger.h>
+ #import <UserNotifications/UNUserNotificationCenter.h>
+ #import <objc/runtime.h>
++#import <unistd.h>
+ 
+ #import <QtGlobal>
+ 
+@@ -23,6 +24,7 @@
+ 
+ namespace {
+ std::function<bool()> s_shouldQuit;
++std::function<void()> s_beforeQuit;
+ IMP s_originalShouldTerminate = nullptr;
+ BOOL s_isSystemShuttingDown = NO;
+ std::function<void()> s_reopen;
+@@ -133,8 +135,27 @@
+   [[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyAccessory];
+ }
+ 
++// True while handling a Quit Apple event sent by another process, such as System Settings or the Dock.
++static bool quitRequestedByAnotherApp()
++{
++  NSAppleEventDescriptor *event = [[NSAppleEventManager sharedAppleEventManager] currentAppleEvent];
++  if (event == nil || event.eventClass != kCoreEventClass || event.eventID != kAEQuitApplication)
++    return false;
++  NSAppleEventDescriptor *sender = [event attributeDescriptorForKeyword:keySenderPIDAttr];
++  return sender == nil || sender.int32Value != getpid();
++}
++
+ static NSApplicationTerminateReply deskflow_applicationShouldTerminate(id self, SEL _cmd, NSApplication *sender)
+ {
++  // Answer another app's quit request with a real quit. Going through Qt would close the windows and exit through
++  // main(), but AppKit would then report the request as cancelled, and System Settings would not reopen the app.
++  // The core stops by itself once this process is gone.
++  if (s_isSystemShuttingDown || quitRequestedByAnotherApp()) {
++    if (s_beforeQuit)
++      s_beforeQuit();
++    return NSTerminateNow;
++  }
++
+   // Don't intercept a system shutdown (or logoff/restart)
+   if (!s_isSystemShuttingDown && s_shouldQuit && !s_shouldQuit()) {
+     return NSTerminateCancel;
+@@ -149,9 +170,10 @@
+   return NSTerminateNow;
+ }
+ 
+-void installQuitHandler(std::function<bool()> shouldQuit)
++void installQuitHandler(std::function<bool()> shouldQuit, std::function<void()> beforeQuit)
+ {
+   s_shouldQuit = std::move(shouldQuit);
++  s_beforeQuit = std::move(beforeQuit);
+ 
+   Class cls = [[NSApp delegate] class];
+   SEL selector = @selector(applicationShouldTerminate:);
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -238,7 +238,11 @@
+ 
+ #ifdef Q_OS_MACOS
+   // Route native quits (Cmd+Q / Apple menu Quit / Dock "Quit") to the usual close-to-tray decision instead.
+-  installQuitHandler([this] { return !maybeHideToTray(); });
++  installQuitHandler([this] { return !maybeHideToTray(); }, [this] {
++    Settings::setValue(Settings::Gui::WindowGeometry, geometry());
++    m_coreProcess.cleanup();
++    Settings::save();
++  });
+   // Closing to the tray hides the whole app, so a Dock click has to bring the window back explicitly.
+   installReopenHandler([this] {
+     if (m_actionRestore->isVisible() || isMinimized() || !isVisible()) {

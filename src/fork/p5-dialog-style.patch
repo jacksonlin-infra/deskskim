@@ -1,0 +1,82 @@
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -141,6 +141,7 @@
+   QLocalServer::removeServer(m_guiSocketName);
+   m_guiDupeChecker->listen(m_guiSocketName);
+ 
++  setStyleSheet(ProductView::styleSheetForWindow());
+   createMenuBar();
+   setupControls();
+   updateText();
+diff --git a/src/lib/gui/dialogs/ServerConfigDialog.cpp b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+--- a/src/lib/gui/dialogs/ServerConfigDialog.cpp
++++ b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+@@ -18,6 +18,7 @@
+ #include "dialogs/ComputerSettingsDialog.h"
+ #include "dialogs/HotkeyDialog.h"
+ #include "gui/core/CoreProcess.h"
++#include "gui/product/ProductView.h"
+ #include "gui/widgets/SettingsDialogButtonBox.h"
+ 
+ #include <QDialogButtonBox>
+@@ -26,6 +27,7 @@
+ #include <QHBoxLayout>
+ #include <QVBoxLayout>
+ #include <QTimer>
++#include <QStyle>
+ #include <QFileDialog>
+ #include <QMessageBox>
+ 
+@@ -46,6 +47,12 @@
+ {
+   ui->setupUi(this);
+   ui->tabWidget->setCurrentIndex(0);
++  layout()->setContentsMargins(16, 14, 16, 14);
++  layout()->setSpacing(10);
++  ui->tabComputers->layout()->setContentsMargins(12, 12, 12, 12);
++  ui->tabComputers->layout()->setSpacing(8);
++  ProductView::styleLayoutGrid(*ui->computerSetupView);
++  ui->computerSetupView->setAccessibleName(ui->tabWidget->tabText(0));
+   layout()->addWidget(m_buttonBox);
+ 
+   auto *screenTools = new QHBoxLayout;
+@@ -75,9 +82,17 @@
+ 
+   loadFromConfig();
+ 
+-  ui->lblRemoveComputer->setPixmap(QIcon::fromTheme("user-trash").pixmap(QSize(64, 64)));
++  const auto setupTool = [](QLabel &tool, const QIcon &icon) {
++    tool.setFrameStyle(QFrame::NoFrame);
++    tool.setAlignment(Qt::AlignCenter);
++    tool.setFixedSize(42, 42);
++    tool.setPixmap(icon.pixmap(QSize(24, 24)));
++    tool.setAccessibleName(tool.toolTip());
++  };
++  setupTool(*ui->lblRemoveComputer, QIcon::fromTheme("user-trash", style()->standardIcon(QStyle::SP_TrashIcon)));
++  setupTool(*ui->lblNewComputer, QIcon::fromTheme("video-display", style()->standardIcon(QStyle::SP_ComputerIcon)));
+   ui->lblNewComputer->setEnabled(!model().isFull());
+-  ui->lblNewComputer->setPixmap(QIcon::fromTheme("video-display").pixmap(QSize(64, 64)));
++  ui->label_2->setObjectName(QStringLiteral("description"));
+   ui->btnBrowseConfigFile->setIcon(QIcon::fromTheme(QIcon::ThemeIcon::DocumentOpen));
+ 
+   if (!deskflow::platform::isWindows())
+diff --git a/src/lib/gui/widgets/SettingsDialogButtonBox.cpp b/src/lib/gui/widgets/SettingsDialogButtonBox.cpp
+--- a/src/lib/gui/widgets/SettingsDialogButtonBox.cpp
++++ b/src/lib/gui/widgets/SettingsDialogButtonBox.cpp
+@@ -21,13 +21,14 @@
+       m_lblIcon{new QLabel(this)}
+ {
+   m_lblIcon->setPixmap(QIcon::fromTheme(QIcon::ThemeIcon::DialogWarning).pixmap(24, 24));
+-  m_buttonBox->addButton(QDialogButtonBox::Save);
++  m_buttonBox->addButton(QDialogButtonBox::Save)->setObjectName(QStringLiteral("primary"));
+   m_buttonBox->addButton(QDialogButtonBox::Cancel);
+   m_buttonBox->addButton(QDialogButtonBox::Reset);
+   m_buttonBox->addButton(QDialogButtonBox::RestoreDefaults);
+   settingsWritableChanged(Settings::isWritable());
+ 
+   auto layout = new QHBoxLayout(this);
++  layout->setContentsMargins(0, 0, 0, 0);
+   layout->addWidget(m_lblIcon);
+   layout->addWidget(m_lblText);
+   layout->addWidget(m_buttonBox);

@@ -1,0 +1,8 @@
+add_library(deskskim-actions STATIC lock.cpp lock_client.cpp lock_platform.cpp key_actions.cpp key_platform.cpp workbench.cpp)
+target_include_directories(deskskim-actions PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src/lib)
+target_link_libraries(deskskim-actions PUBLIC Qt6::Core Qt6::Network)
+if(WIN32)
+  target_link_libraries(deskskim-actions PRIVATE wtsapi32 user32 imm32)
+elseif(APPLE)
+  target_link_libraries(deskskim-actions PRIVATE "-framework CoreGraphics" "-framework CoreFoundation" "-framework Carbon" "-framework IOKit")
+endif()

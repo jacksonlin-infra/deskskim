@@ -1,0 +1,43 @@
+diff --git a/src/lib/gui/OSXHelpers.h b/src/lib/gui/OSXHelpers.h
+--- a/src/lib/gui/OSXHelpers.h
++++ b/src/lib/gui/OSXHelpers.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <QString>
++#include <QStringList>
+ 
+ #include <functional>
+ 
+@@ -20,3 +21,5 @@
+ void macOSNativeHide();
+ void installQuitHandler(std::function<bool()> shouldQuit);
+ void installReopenHandler(std::function<void()> reopen);
++// One native panel that takes files and folders together; apps count as single items.
++QStringList chooseFilesAndFolders(const QString &message);
+diff --git a/src/lib/gui/OSXHelpers.mm b/src/lib/gui/OSXHelpers.mm
+--- a/src/lib/gui/OSXHelpers.mm
++++ b/src/lib/gui/OSXHelpers.mm
+@@ -197,3 +197,22 @@
+   else
+     class_addMethod(cls, selector, (IMP)deskskim_applicationShouldHandleReopen, "c@:@c");
+ }
++
++QStringList chooseFilesAndFolders(const QString &message)
++{
++  @autoreleasepool {
++    NSOpenPanel *panel = [NSOpenPanel openPanel];
++    panel.canChooseFiles = YES;
++    panel.canChooseDirectories = YES;
++    panel.allowsMultipleSelection = YES;
++    panel.treatsFilePackagesAsDirectories = NO;
++    panel.resolvesAliases = YES;
++    panel.message = message.toNSString();
++    QStringList paths;
++    if ([panel runModal] == NSModalResponseOK) {
++      for (NSURL *url in panel.URLs)
++        paths.append(QString::fromNSString(url.path));
++    }
++    return paths;
++  }
++}

@@ -1,0 +1,37 @@
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -558,7 +558,12 @@
+   if (m_clipboardSocket) {
+     if (!m_clipboardSocket->read(
+           [this] { return m_desktopClipboard->stamp(); },
+-          [this](const auto &offer) { return m_clipboardFocus && offer.focusEpoch == m_clipboardEpoch; },
++          [this](const auto &offer) {
++            if (!m_clipboardFocus || offer.focusEpoch != m_clipboardEpoch || !m_desktopClipboard->readyToReceive())
++              return false;
++            m_desktopClipboard->invalidatePublication();
++            return true;
++          },
+           [this](auto item, auto stamp) { m_desktopClipboard->publish(std::move(item), stamp); },
+           [this](auto focus) {
+             if (focus.generation != m_extensionGeneration || focus.epoch <= m_clipboardEpoch)
+diff --git a/src/lib/server/ClientListener.cpp b/src/lib/server/ClientListener.cpp
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -304,6 +304,7 @@
+
+ void ClientListener::cancelClipboardExcept(const QUuid &source)
+ {
++  m_desktopClipboard->invalidatePublication();
+   for (const auto &[socket, channel] : m_extensions) {
+     if (!channel.clipboard)
+       continue;
+@@ -362,7 +363,7 @@
+     cancelClipboardExcept({});
+     m_clipboardRelay->commit({}, std::move(*item));
+   }
+-  if (!enabled)
++  if (!enabled || (active.isNull() && !m_desktopClipboard->readyToReceive()))
+     return;
+   if (auto item = m_clipboardRelay->delivery()) {
+     if (active.isNull()) {

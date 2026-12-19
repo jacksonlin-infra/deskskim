@@ -1,0 +1,938 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5b17043..017674f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -39,48 +39,11 @@ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_EXTENSIONS OFF)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+-# Fallback for when git can not be found
+-set(DESKFLOW_VERSION_MAJOR 1)
+-set(DESKFLOW_VERSION_MINOR 27)
++set(DESKFLOW_VERSION_MAJOR 0)
++set(DESKFLOW_VERSION_MINOR 2)
+-set(DESKFLOW_VERSION_PATCH 0)
++set(DESKFLOW_VERSION_PATCH 1)
+ set(DESKFLOW_VERSION_TWEAK 0)
+ 
+-# Get the version from git if it's a git repository
+-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
+-  find_package(Git)
+-  if(GIT_FOUND)
+-    execute_process(
+-      COMMAND ${GIT_EXECUTABLE} rev-parse --short=8 HEAD
+-      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+-      OUTPUT_VARIABLE GIT_SHA_SHORT
+-      ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE
+-    )
+-    execute_process(
+-      COMMAND ${GIT_EXECUTABLE} describe --long --match v* --always
+-      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+-      OUTPUT_VARIABLE GITREV
+-      ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE
+-    )
+-    string(FIND "${GITREV}" "v" isRev)
+-    if(NOT ${isRev} EQUAL -1)
+-      string(REGEX MATCH [0-9]+ MAJOR ${GITREV})
+-      string(REGEX MATCH \\.[0-9]+ MINOR ${GITREV})
+-      string(REPLACE "." "" MINOR "${MINOR}")
+-      string(REGEX MATCH [0-9]+\- PATCH ${GITREV})
+-      string(REPLACE "-" "" PATCH "${PATCH}")
+-      string(REGEX MATCH \-[0-9]+\- TWEAK ${GITREV})
+-      string(REPLACE "-" "" TWEAK "${TWEAK}")
+-      set(DESKFLOW_VERSION_MAJOR ${MAJOR})
+-      set(DESKFLOW_VERSION_MINOR ${MINOR})
+-      set(DESKFLOW_VERSION_PATCH ${PATCH})
+-      set(DESKFLOW_VERSION_TWEAK ${TWEAK})
+-    else()
+-      set(DESKFLOW_VERSION_TWEAK "9999")
+-    endif()
+-    unset(GITREV)
+-  endif()
+-endif()
+-
+ #generate vcpkg file if needed
+ if(WIN32)
+     if(VCPKG_QT)
+@@ -91,19 +54,25 @@ endif()
+ 
+ #Define our project
+ project(
+-  deskflow
++  deskskim
+   VERSION "${DESKFLOW_VERSION_MAJOR}.${DESKFLOW_VERSION_MINOR}.${DESKFLOW_VERSION_PATCH}.${DESKFLOW_VERSION_TWEAK}"
+   DESCRIPTION "Keyboard and mouse sharing utility"
+-  HOMEPAGE_URL "https://deskflow.org"
++  HOMEPAGE_URL "https://github.com/jacksonlin-infra/deskskim"
+   LANGUAGES C CXX
+ )
+ 
++if(APPLE)
++  enable_language(OBJC OBJCXX)
++  set(CMAKE_OBJCXX_STANDARD 20)
++  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
++endif()
++
+ # Define Additional "PROJECT" vars for packaging and metadata
+-set(CMAKE_PROJECT_PROPER_NAME "Deskflow")
++set(CMAKE_PROJECT_PROPER_NAME "DeskSkim")
+ set(CMAKE_PROJECT_VENDOR "${CMAKE_PROJECT_PROPER_NAME} Devs")
+-set(CMAKE_PROJECT_COPYRIGHT "(C) 2024-2026 ${CMAKE_PROJECT_VENDOR}")
+-set(CMAKE_PROJECT_CONTACT "${CMAKE_PROJECT_PROPER_NAME} <maintainers@deskflow.org>")
+-set(CMAKE_PROJECT_REV_FQDN "org.deskflow.deskflow")
++set(CMAKE_PROJECT_COPYRIGHT "(C) 2024-2026 Deskflow Developers")
++set(CMAKE_PROJECT_CONTACT "${CMAKE_PROJECT_VENDOR}")
++set(CMAKE_PROJECT_REV_FQDN "io.github.jacksonlin-infra.deskskim")
+ 
+ #Unset the vars used in the project call
+ unset(DESKFLOW_VERSION_MAJOR)
+diff --git a/cmake/vcpkg.json.in b/cmake/vcpkg.json.in
+index 465012d..a4acca7 100644
+--- a/cmake/vcpkg.json.in
++++ b/cmake/vcpkg.json.in
+@@ -1,7 +1,7 @@
+ {
+   "$comment": "Generated file do not hand edit",
+   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+-  "name": "deskflow",
++  "name": "deskskim",
+   "version": "@DESKFLOW_VERSION_MAJOR@.@DESKFLOW_VERSION_MINOR@.@DESKFLOW_VERSION_PATCH@.@DESKFLOW_VERSION_TWEAK@",
+   "builtin-baseline": "d5ec528843d29e3a52d745a64b469f810b2cedbf",
+   "dependencies": [
+diff --git a/src/apps/deskflow-core/CMakeLists.txt b/src/apps/deskflow-core/CMakeLists.txt
+index 145dd39..4cb2c76 100644
+--- a/src/apps/deskflow-core/CMakeLists.txt
++++ b/src/apps/deskflow-core/CMakeLists.txt
+@@ -6,7 +6,7 @@
+ set(target ${CMAKE_PROJECT_NAME}-core)
+ 
+ add_executable(${target}
+-  "${target}.cpp"
++  deskflow-core.cpp
+   CoreArgs.h
+   CoreArgParser.h
+   CoreArgParser.cpp
+@@ -19,7 +19,7 @@ if(WIN32)
+   configure_file(${CMAKE_SOURCE_DIR}/src/apps/res/windows.rc.in ${target}.rc)
+ 
+   target_sources(${target} PRIVATE
+-    ${target}.exe.manifest
++    deskflow-core.exe.manifest
+     ${CMAKE_SOURCE_DIR}/src/apps/res/deskflow.ico
+     ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc
+   )
+diff --git a/src/apps/deskflow-daemon/CMakeLists.txt b/src/apps/deskflow-daemon/CMakeLists.txt
+index 69cfea4..3c25634 100644
+--- a/src/apps/deskflow-daemon/CMakeLists.txt
++++ b/src/apps/deskflow-daemon/CMakeLists.txt
+@@ -14,7 +14,7 @@ if(WIN32)
+ 
+   add_executable(
+     ${target} WIN32
+-    ${target}.cpp
++    deskflow-daemon.cpp
+     DaemonApp.cpp
+     DaemonApp.h
+     ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc)
+diff --git a/src/apps/deskflow-gui/CMakeLists.txt b/src/apps/deskflow-gui/CMakeLists.txt
+index b2c3cbb..6f5cf1e 100644
+--- a/src/apps/deskflow-gui/CMakeLists.txt
++++ b/src/apps/deskflow-gui/CMakeLists.txt
+@@ -3,9 +3,9 @@
+ # SPDX-License-Identifier: MIT
+ 
+ if(APPLE)
+-  set(target Deskflow)
++  set(target ${CMAKE_PROJECT_PROPER_NAME})
+ else()
+-  set(target deskflow)
++  set(target ${CMAKE_PROJECT_NAME})
+ endif()
+ 
+ set(CMAKE_INCLUDE_CURRENT_DIR ON)
+@@ -34,3 +34,3 @@ elseif(BUILD_OSX_BUNDLE)
+-  set(platform_extra ../res/Deskflow.icns)
++  set(platform_extra ../res/${BUNDLE_ICON_FILE})
+   set_source_files_properties(${platform_extra} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+ endif()
+diff --git a/src/apps/res/deskflow.plist.in b/src/apps/res/deskflow.plist.in
+--- a/src/apps/res/deskflow.plist.in
++++ b/src/apps/res/deskflow.plist.in
+@@ -20,4 +20,6 @@
+   <key>CFBundleName</key>
+   <string>@BUNDLE_BUNDLE_NAME@</string>
++	<key>CFBundleDisplayName</key>
++	<string>@BUNDLE_DISPLAY_NAME@</string>
+   <key>CFBundlePackageType</key>
+   <string>APPL</string>
+diff --git a/src/apps/deskflow-gui/deskflow-gui.cpp b/src/apps/deskflow-gui/deskflow-gui.cpp
+index 79af05e..dd98b7f 100644
+--- a/src/apps/deskflow-gui/deskflow-gui.cpp
++++ b/src/apps/deskflow-gui/deskflow-gui.cpp
+@@ -23,11 +23,6 @@
+ #include <QMessageBox>
+ #include <QSharedMemory>
+ 
+-#if defined(Q_OS_MACOS)
+-#include <Carbon/Carbon.h>
+-#include <cstdlib>
+-#endif
+-
+ #if defined(Q_OS_UNIX) && defined(QT_DEBUG)
+ #include <QLoggingCategory>
+ #endif
+@@ -38,10 +33,6 @@
+ 
+ using namespace deskflow::gui;
+ 
+-#if defined(Q_OS_MACOS)
+-bool checkMacAssistiveDevices();
+-#endif
+-
+ const static auto kHeader = QStringLiteral("%1: %2\n").arg(kAppName, kDisplayVersion);
+ 
+ int main(int argc, char *argv[])
+@@ -129,22 +120,6 @@ int main(int argc, char *argv[])
+   qInstallMessageHandler(deskflow::gui::messages::messageHandler);
+   qInfo("%s v%s", kAppName, kDisplayVersion);
+ 
+-#if defined(Q_OS_MACOS)
+-
+-  if (app.applicationDirPath().startsWith("/Volumes/")) {
+-    QString msgBody = QStringLiteral(
+-        "Please drag %1 to the Applications folder, "
+-        "and open it from there."
+-    );
+-    QMessageBox::information(nullptr, kAppName, msgBody.arg(kAppName));
+-    return 1;
+-  }
+-
+-  if (!checkMacAssistiveDevices()) {
+-    return 1;
+-  }
+-#endif
+-
+   // --no-reset
+   if (parser.isSet(resetOption)) {
+     diagnostic::clearSettings(false);
+@@ -155,26 +130,3 @@ int main(int argc, char *argv[])
+ 
+   return QApplication::exec();
+ }
+-
+-#if defined(Q_OS_MACOS)
+-bool checkMacAssistiveDevices()
+-{
+-  // new in mavericks, applications are trusted individually
+-  // with use of the accessibility api. this call will show a
+-  // prompt which can show the security/privacy/accessibility
+-  // tab, with a list of allowed applications. deskflow should
+-  // show up there automatically, but will be unchecked.
+-
+-  if (AXIsProcessTrusted()) {
+-    return true;
+-  }
+-
+-  const void *keys[] = {kAXTrustedCheckOptionPrompt};
+-  const void *trueValue[] = {kCFBooleanTrue};
+-  CFDictionaryRef options = CFDictionaryCreate(nullptr, keys, trueValue, 1, nullptr, nullptr);
+-
+-  bool result = AXIsProcessTrustedWithOptions(options);
+-  CFRelease(options);
+-  return result;
+-}
+-#endif
+diff --git a/src/apps/res/deskflow.plist.in b/src/apps/res/deskflow.plist.in
+index c95e4d4..154fc90 100644
+--- a/src/apps/res/deskflow.plist.in
++++ b/src/apps/res/deskflow.plist.in
+@@ -41,7 +41,7 @@
+ 
+ 	<!-- Local Lan Entitlements -->
+ 	<key>NSLocalNetworkUsageDescription</key>
+-	<string>This app uses local network permissions for communication between a Deskflow server and clients.</string>
++	<string>This app uses local network permissions for communication between a DeskSkim server and clients.</string>
+ 	<key>com.apple.security.networking.local</key>
+ 	<true/>
+ 
+diff --git a/src/apps/res/deskflow.qrc b/src/apps/res/deskflow.qrc
+index 59d4880..49ec1f4 100644
+--- a/src/apps/res/deskflow.qrc
++++ b/src/apps/res/deskflow.qrc
+@@ -68,8 +68,8 @@
+         <file>icons/deskflow-dark/actions/32/help-about.svg</file>
+         <file>icons/deskflow-dark/actions/32/view-refresh.svg</file>
+         <file>icons/deskflow-dark/actions/32/system-search.svg</file>
+-        <file>icons/deskflow-dark/apps/64/org.deskflow.deskflow.svg</file>
+-        <file>icons/deskflow-dark/apps/64/org.deskflow.deskflow-symbolic.svg</file>
++        <file alias="icons/deskflow-dark/apps/64/io.github.jacksonlin-infra.deskskim.svg">icons/deskflow-dark/apps/64/org.deskflow.deskflow.svg</file>
++        <file alias="icons/deskflow-dark/apps/64/io.github.jacksonlin-infra.deskskim-symbolic.svg">icons/deskflow-dark/apps/64/org.deskflow.deskflow-symbolic.svg</file>
+         <file>icons/deskflow-dark/devices/64/video-display.svg</file>
+         <file>icons/deskflow-dark/places/64/user-trash.svg</file>
+         <file>icons/deskflow-dark/status/32/software-updates-release.svg</file>
+@@ -152,8 +152,8 @@
+         <file>icons/deskflow-light/actions/32/help-about.svg</file>
+         <file>icons/deskflow-light/actions/32/view-refresh.svg</file>
+         <file>icons/deskflow-light/actions/32/system-search.svg</file>
+-        <file>icons/deskflow-light/apps/64/org.deskflow.deskflow.svg</file>
+-        <file>icons/deskflow-light/apps/64/org.deskflow.deskflow-symbolic.svg</file>
++        <file alias="icons/deskflow-light/apps/64/io.github.jacksonlin-infra.deskskim.svg">icons/deskflow-light/apps/64/org.deskflow.deskflow.svg</file>
++        <file alias="icons/deskflow-light/apps/64/io.github.jacksonlin-infra.deskskim-symbolic.svg">icons/deskflow-light/apps/64/org.deskflow.deskflow-symbolic.svg</file>
+         <file>icons/deskflow-light/devices/64/video-display.svg</file>
+         <file>icons/deskflow-light/status/32/software-updates-release.svg</file>
+         <file>icons/deskflow-light/status/64/dialog-error.svg</file>
+diff --git a/src/lib/arch/win32/ArchDaemonWindows.cpp b/src/lib/arch/win32/ArchDaemonWindows.cpp
+index d747b67..4891ca5 100644
+--- a/src/lib/arch/win32/ArchDaemonWindows.cpp
++++ b/src/lib/arch/win32/ArchDaemonWindows.cpp
+@@ -22,7 +22,7 @@ ArchDaemonWindows *ArchDaemonWindows::s_daemon = nullptr;
+ 
+ ArchDaemonWindows::ArchDaemonWindows() : m_daemonThreadID(0)
+ {
+-  m_quitMessage = RegisterWindowMessage(L"DeskflowDaemonExit");
++  m_quitMessage = RegisterWindowMessage(L"DeskSkimDaemonExit");
+ }
+ 
+ int ArchDaemonWindows::runDaemon(RunFunc runFunc)
+diff --git a/src/lib/common/Settings.cpp b/src/lib/common/Settings.cpp
+index 67afc21..1fab3d8 100644
+--- a/src/lib/common/Settings.cpp
++++ b/src/lib/common/Settings.cpp
+@@ -341,15 +341,10 @@ QVariant Settings::defaultValue(const QString &key)
+     return QStringLiteral("%1/%2-server.conf").arg(Settings::settingsPath(), kAppId);
+ 
+   if (key == Core::Port)
+-    return 24800;
++    return 24881;
+ 
+-  if (key == Core::ProcessMode) {
+-#ifdef Q_OS_WIN
+-    if (!Settings::isPortableMode())
+-      return Settings::ProcessMode::Service;
+-#endif
++  if (key == Core::ProcessMode)
+     return Settings::ProcessMode::Desktop;
+-  }
+ 
+   if (key == Daemon::LogFile)
+     return QStringLiteral("%1/%2-daemon.log").arg(Settings::settingsPath(), kAppId);
+@@ -433,11 +428,6 @@ QString Settings::settingsFile()
+ 
+ QString Settings::settingsPath()
+ {
+-#ifdef Q_OS_WIN
+-  if (!isPortableMode())
+-    return SystemDir;
+-#endif
+-
+   return QFileInfo(instance()->m_settings->fileName()).absolutePath();
+ }
+ 
+diff --git a/src/lib/common/UrlConstants.h b/src/lib/common/UrlConstants.h
+index 95c8770..749e673 100644
+--- a/src/lib/common/UrlConstants.h
++++ b/src/lib/common/UrlConstants.h
+@@ -11,14 +11,14 @@
+ // important: this is used for settings paths on some platforms,
+ // and must not be a url. qt automatically converts this to reverse domain
+ // notation (rdn), e.g. org.deskflow
+-const auto kOrgDomain = QStringLiteral("deskflow.org");
++const auto kOrgDomain = QStringLiteral("jacksonlin-infra.github.io");
+ 
+ const auto kUrlSourceQuery = QStringLiteral("source=gui");
+-const auto kUrlApp = QStringLiteral("https://%1").arg(kOrgDomain);
++const auto kUrlApp = QStringLiteral("https://deskflow.org");
+ const auto kUrlHelp = QStringLiteral("%1/help?%2").arg(kUrlApp, kUrlSourceQuery);
+ const auto kUrlDownload = QStringLiteral("%1/download?%2").arg(kUrlApp, kUrlSourceQuery);
+ const auto kUrlWiki = QStringLiteral("%1/wiki?%2").arg(kUrlApp, kUrlSourceQuery);
+-const auto kUrlUpdateCheck = QStringLiteral("https://api.%1/version").arg(kOrgDomain);
++const auto kUrlUpdateCheck = QString{};
+ 
+ #if defined(Q_OS_LINUX)
+ const auto kUrlGnomeTrayFix = QStringLiteral("https://extensions.gnome.org/extension/615/appindicator-support/");
+diff --git a/src/lib/common/VersionInfo.h.in b/src/lib/common/VersionInfo.h.in
+index 2cdca4d..4ca4fd4 100644
+--- a/src/lib/common/VersionInfo.h.in
++++ b/src/lib/common/VersionInfo.h.in
+@@ -8,7 +8,5 @@
+ #pragma once
+ 
+ const auto kVersion = "@CMAKE_PROJECT_VERSION@";
+-const auto kVersionGitSha = "@GIT_SHA_SHORT@";
+-const auto kDisplayVersion = @CMAKE_PROJECT_VERSION_TWEAK@
+-                           ? "@CMAKE_PROJECT_VERSION@ (@GIT_SHA_SHORT@)"
+-                           : "@CMAKE_PROJECT_VERSION_MAJOR@.@CMAKE_PROJECT_VERSION_MINOR@.@CMAKE_PROJECT_VERSION_PATCH@";
++const auto kVersionGitSha = "upstream 081f6478";
++const auto kDisplayVersion = "@CMAKE_PROJECT_VERSION_MAJOR@.@CMAKE_PROJECT_VERSION_MINOR@.@CMAKE_PROJECT_VERSION_PATCH@";
+diff --git a/src/lib/deskflow/ClientApp.cpp b/src/lib/deskflow/ClientApp.cpp
+index 1d3c7e0..500c2ac 100644
+--- a/src/lib/deskflow/ClientApp.cpp
++++ b/src/lib/deskflow/ClientApp.cpp
+@@ -94,8 +94,8 @@ void ClientApp::parseArgs()
+ const char *ClientApp::daemonName() const
+ {
+   if (deskflow::platform::isWindows())
+-    return "Deskflow Client";
+-  return "deskflow-client";
++    return "DeskSkim Client";
++  return "deskskim-client";
+ }
+ 
+ deskflow::Computer *ClientApp::createComputer()
+diff --git a/src/lib/deskflow/ProtocolTypes.h b/src/lib/deskflow/ProtocolTypes.h
+index 5a5255b..c64f592 100644
+--- a/src/lib/deskflow/ProtocolTypes.h
++++ b/src/lib/deskflow/ProtocolTypes.h
+@@ -55,7 +55,7 @@ static const int16_t kProtocolMinorVersion = 8;
+  *
+  * @since Protocol version 1.0
+  */
+-static const uint16_t kDefaultPort = 24800;
++static const uint16_t kDefaultPort = 24881;
+ 
+ /**
+  * @brief Maximum length for client greeting message
+diff --git a/src/lib/deskflow/ServerApp.cpp b/src/lib/deskflow/ServerApp.cpp
+index 4b1e73c..1725eaa 100644
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -592,8 +592,8 @@ int ServerApp::start()
+ const char *ServerApp::daemonName() const
+ {
+   if (deskflow::platform::isWindows())
+-    return "Deskflow Server";
+-  return "deskflow-server";
++    return "DeskSkim Server";
++  return "deskskim-server";
+ }
+ 
+ void ServerApp::startNode()
+diff --git a/src/lib/gui/ComputerSetupModel.cpp b/src/lib/gui/ComputerSetupModel.cpp
+index 8844956..26dfe70 100644
+--- a/src/lib/gui/ComputerSetupModel.cpp
++++ b/src/lib/gui/ComputerSetupModel.cpp
+@@ -15,7 +15,7 @@
+ #include <QIcon>
+ #include <QMimeData>
+ 
+-const QString ComputerSetupModel::m_MimeType = "application/x-deskflow-computer";
++const QString ComputerSetupModel::m_MimeType = "application/x-deskskim-computer";
+ 
+ ComputerSetupModel::ComputerSetupModel(ComputerList &computers, int numColumns, int numRows)
+     : QAbstractTableModel(nullptr),
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+index 2f50f65..53c3b61 100644
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -279,11 +279,7 @@ void MainWindow::connectSlots()
+   connect(&m_coreProcess, &CoreProcess::peerFingerprint, this, &MainWindow::handlePeerFingerprint);
+   connect(&m_coreProcess, &CoreProcess::missingKeyboardLayouts, this, &MainWindow::handleMissingKeyboardLayouts);
+ 
+-  if (Settings::value(Settings::Gui::AutoStartCore).toBool()) {
+-    connect(ui->btnToggleCore, &QPushButton::clicked, m_actionStopCore, &QAction::trigger, Qt::UniqueConnection);
+-  } else {
+-    connect(ui->btnToggleCore, &QPushButton::clicked, m_actionStartCore, &QAction::trigger, Qt::UniqueConnection);
+-  }
++  connect(ui->btnToggleCore, &QPushButton::clicked, m_actionStartCore, &QAction::trigger, Qt::UniqueConnection);
+ 
+   connect(ui->btnRestartCore, &QPushButton::clicked, this, &MainWindow::resetCore);
+ 
+@@ -622,13 +618,7 @@ void MainWindow::serverConnectionConfigureClient(const QString &clientName)
+ 
+ void MainWindow::open()
+ {
+-  if (!Settings::value(Settings::Gui::Autohide).toBool())
+-    showAndActivate();
+-  else if (deskflow::platform::isMac())
+-    // macOS to call hide after this function ends
+-    QTimer::singleShot(1, this, &MainWindow::hide);
+-  else
+-    hide();
++  showAndActivate();
+ 
+   // if a critical error was shown just before the main window (i.e. on app
+   // load), it will be hidden behind the main window. therefore we need to raise
+@@ -639,22 +629,6 @@ void MainWindow::open()
+   // hacky and fragile, so maybe there's a better approach.
+   const auto kCriticalDialogDelay = 100;
+   QTimer::singleShot(kCriticalDialogDelay, this, &messages::raiseCriticalDialog);
+-
+-  if (!Settings::value(Settings::Gui::AutoUpdateCheck).isValid()) {
+-    Settings::setValue(Settings::Gui::AutoUpdateCheck, messages::showUpdateCheckOption(this));
+-  }
+-
+-  if (Settings::value(Settings::Gui::AutoUpdateCheck).toBool()) {
+-    m_versionChecker.checkLatest();
+-  } else {
+-    qDebug() << "skipping check for new version, disabled";
+-  }
+-
+-  if (Settings::value(Settings::Gui::AutoStartCore).toBool()) {
+-    if (ui->rbModeClient->isChecked() && ui->lineHostname->text().isEmpty())
+-      return;
+-    startCore();
+-  }
+ }
+ 
+ void MainWindow::createMenuBar()
+@@ -731,14 +705,14 @@ void MainWindow::saveSettings() const
+ 
+ void MainWindow::setTrayIcon()
+ {
+-  static const auto fallbackPath = QStringLiteral(":/icons/%1-%2/apps/64/%3");
++  static const auto fallbackPath = QStringLiteral(":/icons/deskflow-%1/apps/64/%2.svg");
+ 
+   QString themeIcon = kRevFqdnName;
+   if (!Settings::value(Settings::Gui::SymbolicTrayIcon).toBool()) {
+     if (deskflow::platform::isMac())
+       m_trayIcon->setIcon(QIcon::fromTheme(themeIcon));
+     else
+-      m_trayIcon->setIcon(QIcon(fallbackPath.arg(kAppId, QStringLiteral("dark"), themeIcon)));
++      m_trayIcon->setIcon(QIcon(fallbackPath.arg(QStringLiteral("dark"), themeIcon)));
+     return;
+   }
+ 
+@@ -751,11 +725,11 @@ void MainWindow::setTrayIcon()
+     );
+     const QString theme = settings.value(QStringLiteral("SystemUsesLightTheme"), 1).toBool() ? QStringLiteral("light")
+                                                                                              : QStringLiteral("dark");
+-    m_trayIcon->setIcon(QIcon(fallbackPath.arg(kAppId, theme, themeIcon)));
++    m_trayIcon->setIcon(QIcon(fallbackPath.arg(theme, themeIcon)));
+     return;
+   }
+ 
+-  auto icon = QIcon::fromTheme(themeIcon, QIcon(fallbackPath.arg(kAppId, iconMode(), themeIcon)));
++  auto icon = QIcon::fromTheme(themeIcon, QIcon(fallbackPath.arg(iconMode(), themeIcon)));
+   icon.setIsMask(true);
+   m_trayIcon->setIcon(icon);
+ }
+@@ -911,7 +885,6 @@ void MainWindow::closeEvent(QCloseEvent *event)
+ 
+   if (m_saveOnExit) {
+     Settings::setValue(Settings::Gui::WindowGeometry, geometry());
+-    Settings::setValue(Settings::Gui::AutoStartCore, m_coreProcess.isStarted());
+   }
+   qDebug() << "quitting application";
+ 
+@@ -949,8 +922,6 @@ void MainWindow::coreProcessStateChanged(ProcessState state)
+   using enum ProcessState;
+   updateStatus();
+   if (state == Started) {
+-    qDebug() << "recording that core has started";
+-    Settings::setValue(Settings::Gui::AutoStartCore, true);
+     if (m_coreProcess.mode() == CoreMode::Server &&
+         !Settings::value(Settings::Gui::ShownServerFirstStartMessage).toBool()) {
+       qDebug() << "starting core server for first time";
+diff --git a/src/lib/gui/MainWindow.h b/src/lib/gui/MainWindow.h
+index bd35e57..b48ca78 100644
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -163,7 +163,7 @@ private:
+ 
+   void serverClientsChanged(const QStringList &clients);
+ 
+-  inline static const auto m_guiSocketName = QStringLiteral("deskflow-gui");
++  inline static const auto m_guiSocketName = QStringLiteral("deskskim-gui");
+   inline static const auto m_nameRegEx = QRegularExpression(QStringLiteral("^[\\w\\-_\\.]{0,255}$"));
+ 
+   VersionChecker m_versionChecker;
+diff --git a/src/lib/gui/OSXHelpers.h b/src/lib/gui/OSXHelpers.h
+index 9cc119f..c3ee2f2 100644
+--- a/src/lib/gui/OSXHelpers.h
++++ b/src/lib/gui/OSXHelpers.h
+@@ -10,6 +10,7 @@
+ 
+ #include <functional>
+ 
++bool requestOSXAccessibilityPermission();
+ void requestOSXNotificationPermission();
+ bool isOSXDevelopmentBuild();
+ bool showOSXNotification(const QString &title, const QString &body);
+diff --git a/src/lib/gui/OSXHelpers.mm b/src/lib/gui/OSXHelpers.mm
+index 6c523c6..9ed84d1 100644
+--- a/src/lib/gui/OSXHelpers.mm
++++ b/src/lib/gui/OSXHelpers.mm
+@@ -6,6 +6,7 @@
+ 
+ #import "OSXHelpers.h"
+ 
++#import <ApplicationServices/ApplicationServices.h>
+ #import <Cocoa/Cocoa.h>
+ #import <CoreData/CoreData.h>
+ #import <Foundation/Foundation.h>
+@@ -26,6 +27,12 @@ IMP s_originalShouldTerminate = nullptr;
+ BOOL s_isSystemShuttingDown = NO;
+ } // namespace
+ 
++bool requestOSXAccessibilityPermission()
++{
++  NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES};
++  return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
++}
++
+ void requestOSXNotificationPermission()
+ {
+ #if OSX_DEPLOYMENT_TARGET >= 1014
+@@ -50,7 +57,7 @@ void requestOSXNotificationPermission()
+ bool isOSXDevelopmentBuild()
+ {
+   std::string bundleURL = [[[NSBundle mainBundle] bundleURL].absoluteString UTF8String];
+-  return (bundleURL.find("Applications/Deskflow.app") == std::string::npos);
++  return (bundleURL.find("Applications/DeskSkim.app") == std::string::npos);
+ }
+ 
+ bool showOSXNotification(const QString &title, const QString &body)
+diff --git a/src/lib/gui/StyleUtils.h b/src/lib/gui/StyleUtils.h
+index b9d7c3b..a52c055 100644
+--- a/src/lib/gui/StyleUtils.h
++++ b/src/lib/gui/StyleUtils.h
+@@ -42,8 +42,8 @@ inline QString iconMode()
+ inline void updateIconTheme()
+ {
+   // Sets the fallback icon path and fallback theme
+-  const auto themeName = QStringLiteral("%1-%2").arg(kAppId, iconMode());
+-  if (QIcon::themeName().isEmpty() || QIcon::themeName().startsWith(kAppId))
++  const auto themeName = QStringLiteral("deskflow-%1").arg(iconMode());
++  if (QIcon::themeName().isEmpty() || QIcon::themeName().startsWith(QStringLiteral("deskflow-")))
+     QIcon::setThemeName(themeName);
+   else
+     QIcon::setFallbackThemeName(themeName);
+diff --git a/src/lib/gui/core/CoreProcess.cpp b/src/lib/gui/core/CoreProcess.cpp
+index 7dcb059..e09fe0e 100644
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -386,6 +386,13 @@ void CoreProcess::start(std::optional<ProcessMode> processModeOption)
+     return;
+   }
+ 
++#ifdef Q_OS_MACOS
++  if (!requestOSXAccessibilityPermission()) {
++    qWarning("Grant Accessibility access to DeskSkim, then choose Start again.");
++    return;
++  }
++#endif
++
+   QMutexLocker locker(&m_processMutex);
+ 
+   const auto currentMode = Settings::value(Settings::Core::ProcessMode).value<ProcessMode>();
+@@ -500,6 +507,13 @@ void CoreProcess::start(std::optional<ProcessMode> processModeOption)
+ 
+ void CoreProcess::stop(std::optional<ProcessMode> processModeOption)
+ {
++#ifdef Q_OS_MACOS
++  if (!requestOSXAccessibilityPermission()) {
++    qWarning("Grant Accessibility access to DeskSkim, then choose Start again.");
++    return;
++  }
++#endif
++
+   QMutexLocker locker(&m_processMutex);
+ 
+   const auto currentMode = Settings::value(Settings::Core::ProcessMode).value<ProcessMode>();
+diff --git a/src/lib/gui/dialogs/AboutDialog.ui b/src/lib/gui/dialogs/AboutDialog.ui
+index 1738233..340ce77 100644
+--- a/src/lib/gui/dialogs/AboutDialog.ui
++++ b/src/lib/gui/dialogs/AboutDialog.ui
+@@ -20,7 +20,7 @@
+    </sizepolicy>
+   </property>
+   <property name="windowTitle">
+-   <string>About Deskflow</string>
++   <string>About DeskSkim</string>
+   </property>
+   <property name="windowIcon">
+    <iconset theme="help-about"/>
+@@ -105,7 +105,7 @@ p, li { white-space: pre-wrap; }
+          </font>
+         </property>
+         <property name="text">
+-         <string notr="true">Deskflow</string>
++         <string notr="true">DeskSkim</string>
+         </property>
+         <property name="scaledContents">
+          <bool>false</bool>
+diff --git a/src/lib/gui/dialogs/SettingsDialog.cpp b/src/lib/gui/dialogs/SettingsDialog.cpp
+index aa6f9ef..ccc114f 100644
+--- a/src/lib/gui/dialogs/SettingsDialog.cpp
++++ b/src/lib/gui/dialogs/SettingsDialog.cpp
+@@ -32,6 +32,8 @@ SettingsDialog::SettingsDialog(QWidget *parent, const ServerConfig &serverConfig
+ {
+ 
+   ui->setupUi(this);
++  ui->cbAutoUpdate->hide();
++  ui->formLayout_2->setRowVisible(ui->widget, false);
+   layout()->addWidget(m_buttonBox);
+   ui->tabWidget->setCurrentIndex(0);
+ 
+diff --git a/src/lib/gui/dialogs/SettingsDialog.ui b/src/lib/gui/dialogs/SettingsDialog.ui
+index 3c177bb..42a383d 100644
+--- a/src/lib/gui/dialogs/SettingsDialog.ui
++++ b/src/lib/gui/dialogs/SettingsDialog.ui
+@@ -547,7 +547,7 @@
+             <number>65535</number>
+            </property>
+            <property name="value">
+-            <number>24800</number>
++            <number>24881</number>
+            </property>
+           </widget>
+          </item>
+diff --git a/src/lib/net/SecureUtils.cpp b/src/lib/net/SecureUtils.cpp
+index 31436d8..4cc2a2a 100644
+--- a/src/lib/net/SecureUtils.cpp
++++ b/src/lib/net/SecureUtils.cpp
+@@ -88,7 +88,7 @@ void generatePemSelfSignedCert(const QString &path, int keyLength)
+   if (!name) {
+     throw std::runtime_error("could not allocate subject name");
+   }
+-  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("Deskflow"), -1, -1, 0);
++  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("DeskSkim"), -1, -1, 0);
+   X509_set_subject_name(cert, name);
+   X509_set_issuer_name(cert, name);
+   X509_NAME_free(name);
+diff --git a/src/lib/platform/MSWindowsClipboard.cpp b/src/lib/platform/MSWindowsClipboard.cpp
+index 9e4b9a5..bdcffd4 100644
+--- a/src/lib/platform/MSWindowsClipboard.cpp
++++ b/src/lib/platform/MSWindowsClipboard.cpp
+@@ -209,7 +209,7 @@ bool MSWindowsClipboard::isOwnedByDeskflow()
+ {
+   // create ownership format if we haven't yet
+   if (s_ownershipFormat == 0) {
+-    s_ownershipFormat = RegisterClipboardFormat(TEXT("Deskflow Ownership"));
++    s_ownershipFormat = RegisterClipboardFormat(TEXT("DeskSkim Ownership"));
+   }
+   return (IsClipboardFormatAvailable(getOwnershipFormat()) != 0);
+ }
+@@ -218,7 +218,7 @@ UINT MSWindowsClipboard::getOwnershipFormat()
+ {
+   // create ownership format if we haven't yet
+   if (s_ownershipFormat == 0) {
+-    s_ownershipFormat = RegisterClipboardFormat(TEXT("Deskflow Ownership"));
++    s_ownershipFormat = RegisterClipboardFormat(TEXT("DeskSkim Ownership"));
+   }
+ 
+   // return the format
+diff --git a/src/lib/platform/MSWindowsDesks.cpp b/src/lib/platform/MSWindowsDesks.cpp
+index dad2c38..2eb06b9 100644
+--- a/src/lib/platform/MSWindowsDesks.cpp
++++ b/src/lib/platform/MSWindowsDesks.cpp
+@@ -392,7 +392,7 @@ ATOM MSWindowsDesks::createDeskWindowClass(bool isPrimary) const
+   classInfo.hCursor = m_cursor;
+   classInfo.hbrBackground = nullptr;
+   classInfo.lpszMenuName = nullptr;
+-  classInfo.lpszClassName = L"DeskflowDesk";
++  classInfo.lpszClassName = L"DeskSkimDesk";
+   classInfo.hIconSm = nullptr;
+   return RegisterClassEx(&classInfo);
+ }
+@@ -661,7 +661,7 @@ void MSWindowsDesks::deskThread(const void *vdesk)
+ 
+     // create a window.  we use this window to hide the cursor.
+     try {
+-      desk->m_window = createWindow(m_deskClass, L"DeskflowDesk");
++      desk->m_window = createWindow(m_deskClass, L"DeskSkimDesk");
+       LOG_DEBUG("desk %ls window is 0x%08x", desk->m_name.c_str(), desk->m_window);
+     } catch (...) {
+       // ignore
+diff --git a/src/lib/platform/MSWindowsWatchdog.cpp b/src/lib/platform/MSWindowsWatchdog.cpp
+index 083370b..9fc7a7e 100644
+--- a/src/lib/platform/MSWindowsWatchdog.cpp
++++ b/src/lib/platform/MSWindowsWatchdog.cpp
+@@ -37,9 +37,7 @@ HANDLE openProcessForKill(const PROCESSENTRY32 &entry)
+   if (entry.th32ProcessID == 0)
+     return nullptr;
+ 
+-  if (_wcsicmp(entry.szExeFile, L"deskflow-client.exe") != 0 && //
+-      _wcsicmp(entry.szExeFile, L"deskflow-server.exe") != 0 && //
+-      _wcsicmp(entry.szExeFile, L"deskflow-core.exe") != 0) {
++  if (_wcsicmp(entry.szExeFile, L"deskskim-core.exe") != 0) {
+     return nullptr;
+   }
+ 
+diff --git a/src/lib/platform/OSXComputer.mm b/src/lib/platform/OSXComputer.mm
+index a09d3f4..d311d34 100644
+--- a/src/lib/platform/OSXComputer.mm
++++ b/src/lib/platform/OSXComputer.mm
+@@ -803,7 +803,7 @@ void OSXComputer::enter()
+     m_buttonState.reset();
+ 
+     const auto result = IOPMAssertionDeclareUserActivity(
+-        CFSTR("Deskflow client entry"), kIOPMUserActiveLocal, &m_userActivityAssertionID
++        CFSTR("DeskSkim client entry"), kIOPMUserActiveLocal, &m_userActivityAssertionID
+     );
+     if (result != kIOReturnSuccess) {
+       LOG_WARN("failed to declare user activity: %d", result);
+diff --git a/src/lib/platform/OSXPowerManager.cpp b/src/lib/platform/OSXPowerManager.cpp
+index b1f4ccb..adfa6d6 100644
+--- a/src/lib/platform/OSXPowerManager.cpp
++++ b/src/lib/platform/OSXPowerManager.cpp
+@@ -16,7 +16,7 @@ OSXPowerManager::~OSXPowerManager()
+ void OSXPowerManager::disableSleep()
+ {
+   if (!m_sleepPreventionAssertionID) {
+-    CFStringRef reasonForActivity = CFSTR("Deskflow application");
++    CFStringRef reasonForActivity = CFSTR("DeskSkim application");
+     IOReturn result = IOPMAssertionCreateWithName(
+         kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertionLevelOn, reasonForActivity, &m_sleepPreventionAssertionID
+     );
+diff --git a/src/lib/platform/PortalGlobalShortcuts.cpp b/src/lib/platform/PortalGlobalShortcuts.cpp
+index 327afca..6a534be 100644
+--- a/src/lib/platform/PortalGlobalShortcuts.cpp
++++ b/src/lib/platform/PortalGlobalShortcuts.cpp
+@@ -114,7 +114,7 @@ PortalGlobalShortcuts::Binding PortalGlobalShortcuts::makeBinding(const HotKey &
+   const std::string trigger = makePreferredTrigger(hotkey.key, hotkey.mask);
+   // This is not the prettiest way, but we currently have no direct access to the Hotkey object
+   // of lib/gui/Hotkey.cpp, so we cannot use Hotkey::text()
+-  binding.description = trigger.empty() ? "Deskflow hotkey #" + std::to_string(hotkey.id) : "Hotkey " + trigger;
++  binding.description = trigger.empty() ? "DeskSkim hotkey #" + std::to_string(hotkey.id) : "Hotkey " + trigger;
+   binding.preferredTrigger = trigger;
+ 
+   return binding;
+@@ -513,7 +513,7 @@ std::string PortalGlobalShortcuts::makePreferredTrigger(KeyID key, KeyModifierMa
+ std::string PortalGlobalShortcuts::makeShortcutId(KeyID key, KeyModifierMask mask)
+ {
+   char buffer[64];
+-  snprintf(buffer, sizeof(buffer), "deskflow-hotkey-%08x-%08x", mask, key);
++  snprintf(buffer, sizeof(buffer), "deskskim-hotkey-%08x-%08x", mask, key);
+   return buffer;
+ }
+ 
+diff --git a/src/lib/platform/XWindowsComputer.cpp b/src/lib/platform/XWindowsComputer.cpp
+--- a/src/lib/platform/XWindowsComputer.cpp
++++ b/src/lib/platform/XWindowsComputer.cpp
+@@ -65,6 +65,8 @@
+
+ static int xi_opcode;
+
++static constexpr long kWarpCleanupMask = PointerMotionMask | ButtonPressMask | ButtonReleaseMask | KeymapStateMask;
++
+ //
+ // XWindowsComputer
+ //
+@@ -320,7 +322,8 @@
+   // guaranteed to get the mouse leave event and to prevent the
+   // keyboard focus from changing under point-to-focus policies.
+   if (m_isPrimary) {
+-    warpCursor(m_xCenter, m_yCenter);
++    // Keys captured during the primary handoff belong to the new input target.
++    warpCursorAndDiscard(m_xCenter, m_yCenter, kWarpCleanupMask);
+   } else {
+     // WARN: not using fakeMouseMove() intentionally
+     // forcibly ignore any xinerama quirks, so that `xrandr --panning ... --tracking ...` works
+@@ -492,15 +495,15 @@
+
+ void XWindowsComputer::warpCursor(int32_t x, int32_t y)
+ {
+-  // warp mouse
++  warpCursorAndDiscard(x, y, kWarpCleanupMask | KeyPressMask | KeyReleaseMask);
++}
++
++void XWindowsComputer::warpCursorAndDiscard(int32_t x, int32_t y, long discardMask)
++{
+   warpCursorNoFlush(x, y);
+
+-  // remove all input events before and including warp
+   XEvent event;
+-  while (XCheckMaskEvent(
+-      m_display,
+-      PointerMotionMask | ButtonPressMask | ButtonReleaseMask | KeyPressMask | KeyReleaseMask | KeymapStateMask, &event
+-  )) {
++  while (XCheckMaskEvent(m_display, discardMask, &event)) {
+     // do nothing
+   }
+
+diff --git a/src/lib/platform/XWindowsComputer.h b/src/lib/platform/XWindowsComputer.h
+--- a/src/lib/platform/XWindowsComputer.h
++++ b/src/lib/platform/XWindowsComputer.h
+@@ -140,6 +140,7 @@
+   unsigned int mapButtonToX(ButtonID id) const;
+
+   void warpCursorNoFlush(int32_t x, int32_t y);
++  void warpCursorAndDiscard(int32_t x, int32_t y, long discardMask);
+
+   void refreshKeyboard(XEvent *);
+
+diff --git a/src/unittests/CMakeLists.txt b/src/unittests/CMakeLists.txt
+index 9354e8b..1fbc29e 100644
+--- a/src/unittests/CMakeLists.txt
++++ b/src/unittests/CMakeLists.txt
+@@ -75,9 +75,9 @@ endif()
+ get_property(PROJECT_TESTS GLOBAL PROPERTY ${CMAKE_PROJECT_NAME}_tests)
+ 
+ if(APPLE)
+-  set(guiApp Deskflow)
++  set(guiApp ${CMAKE_PROJECT_PROPER_NAME})
+ else()
+-  set(guiApp deskflow)
++  set(guiApp ${CMAKE_PROJECT_NAME})
+ endif()
+ 
+ option(SKIP_BUILD_TESTS "Skip build time test" OFF)
+diff --git a/src/unittests/common/I18NTests.cpp b/src/unittests/common/I18NTests.cpp
+index 7a38ac9..de46bb7 100644
+--- a/src/unittests/common/I18NTests.cpp
++++ b/src/unittests/common/I18NTests.cpp
+@@ -31,7 +31,7 @@ void I18NTests::initTestCase()
+ 
+   dir.mkdir(m_myTDir);
+   dir.setPath(srcTDir);
+-  for (const auto &file : dir.entryList({"deskflow_*.qm"}, QDir::Files, QDir::Name)) {
++  for (const auto &file : dir.entryList({"deskskim_*.qm"}, QDir::Files, QDir::Name)) {
+     QFile::copy(QStringLiteral("%1/%2").arg(srcTDir, file), QStringLiteral("%1/%2").arg(m_myTDir, file));
+     QVERIFY(QFile::exists(QStringLiteral("%1/%2").arg(m_myTDir, file)));
+   }
+@@ -104,7 +104,7 @@ void I18NTests::reDetectTest()
+   I18N::reDetectLanguages();
+   QCOMPARE(spy.count(), 0);
+ 
+-  QFile::remove(QStringLiteral("%1/deskflow_en.qm").arg(m_myTDir));
++  QFile::remove(QStringLiteral("%1/deskskim_en.qm").arg(m_myTDir));
+ 
+   I18N::reDetectLanguages();
+   QCOMPARE(spy.count(), 1);
+diff --git a/src/unittests/common/SettingsTests.h b/src/unittests/common/SettingsTests.h
+index 114f982..0ab703d 100644
+--- a/src/unittests/common/SettingsTests.h
++++ b/src/unittests/common/SettingsTests.h
+@@ -31,13 +31,7 @@ private:
+   inline static const QString m_settingsFile = QStringLiteral("%1/Deskflow.conf").arg(m_settingsPathTemp);
+   inline static const QString m_stateFile = QStringLiteral("%1/Deskflow.state").arg(m_settingsPathTemp);
+ 
+-// Gotcha: On Windows non-portable mode, additional config files such as TLS config are saved
+-// in 'Program Data' and are not stored in the same place as the settings file.
+-#ifdef Q_OS_WIN
+-  inline static const QString m_settingsPath = Settings::SystemDir;
+-#else
+   inline static const QString m_settingsPath = m_settingsPathTemp;
+-#endif
+ 
+   inline static const QString m_expectedTlsDir = QStringLiteral("%1/tls").arg(m_settingsPath);
+   inline static const QString m_expectedTlsServerDB = QStringLiteral("%1/trusted-servers").arg(m_expectedTlsDir);
+diff --git a/translations/deskflow_en.ts b/translations/deskskim_en.ts
+similarity index 100%
+rename from translations/deskflow_en.ts
+rename to translations/deskskim_en.ts
+diff --git a/translations/deskflow_es.ts b/translations/deskskim_es.ts
+similarity index 100%
+rename from translations/deskflow_es.ts
+rename to translations/deskskim_es.ts
+diff --git a/translations/deskflow_it.ts b/translations/deskskim_it.ts
+similarity index 100%
+rename from translations/deskflow_it.ts
+rename to translations/deskskim_it.ts
+diff --git a/translations/deskflow_ja.ts b/translations/deskskim_ja.ts
+similarity index 100%
+rename from translations/deskflow_ja.ts
+rename to translations/deskskim_ja.ts
+diff --git a/translations/deskflow_ko.ts b/translations/deskskim_ko.ts
+similarity index 100%
+rename from translations/deskflow_ko.ts
+rename to translations/deskskim_ko.ts
+diff --git a/translations/deskflow_ru.ts b/translations/deskskim_ru.ts
+similarity index 100%
+rename from translations/deskflow_ru.ts
+rename to translations/deskskim_ru.ts
+diff --git a/translations/deskflow_zh_CN.ts b/translations/deskskim_zh_CN.ts
+similarity index 100%
+rename from translations/deskflow_zh_CN.ts
+rename to translations/deskskim_zh_CN.ts

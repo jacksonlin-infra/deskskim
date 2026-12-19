@@ -1,0 +1,162 @@
+diff --git a/src/lib/common/Action.h b/src/lib/common/Action.h
+--- a/src/lib/common/Action.h
++++ b/src/lib/common/Action.h
+@@ -48,6 +48,7 @@
+     mouseDown,
+     mouseUp,
+     mousebutton,
++    captureRegion,
+   };
+   enum class SwitchDirection
+   {
+@@ -125,7 +126,8 @@
+       QStringLiteral("restartServer"),
+       QStringLiteral("mouseDown"),
+       QStringLiteral("mouseUp"),
+-      QStringLiteral("mousebutton")
++      QStringLiteral("mousebutton"),
++      QStringLiteral("captureRegion")
+   };
+
+   inline static const QStringList m_switchDirectionNames{
+diff --git a/src/lib/common/Settings.h b/src/lib/common/Settings.h
+--- a/src/lib/common/Settings.h
++++ b/src/lib/common/Settings.h
+@@ -343,7 +343,8 @@
+
+   // When checking the default values this list contains the ones that default to false.
+   inline static const QStringList m_defaultFalseValues = {
+-      Gui::Autohide
++      Security::ClipboardChannel
++    , Gui::Autohide
+     , Gui::AutoStartCore
+     , Gui::ShownFirstConnectedMessage
+     , Gui::ShownServerFirstStartMessage
+diff --git a/src/lib/gui/config/ServerConfig.cpp b/src/lib/gui/config/ServerConfig.cpp
+--- a/src/lib/gui/config/ServerConfig.cpp
++++ b/src/lib/gui/config/ServerConfig.cpp
+@@ -176,8 +176,16 @@
+
+   outStream << "section: options" << Qt::endl;
+
+-  for (const Hotkey &hotkey : config.hotkeys())
++  bool usesPrint = false;
++  bool hasCapture = false;
++  for (const Hotkey &hotkey : config.hotkeys()) {
+     outStream << hotkey;
++    usesPrint |= hotkey.keySequence().toString() == QStringLiteral("Print");
++    for (const auto &action : hotkey.actions())
++      hasCapture |= action.type() == static_cast<int>(Action::Type::captureRegion);
++  }
++  if (Settings::value(Settings::Security::ClipboardChannel).toBool() && !usesPrint && !hasCapture)
++    outStream << "\tkeystroke(Print) = captureRegion" << Qt::endl;
+
+   outStream << "end" << Qt::endl << Qt::endl;
+
+diff --git a/src/lib/gui/dialogs/ActionDialog.cpp b/src/lib/gui/dialogs/ActionDialog.cpp
+--- a/src/lib/gui/dialogs/ActionDialog.cpp
++++ b/src/lib/gui/dialogs/ActionDialog.cpp
+@@ -23,6 +23,9 @@
+       m_action(action)
+ {
+   ui->setupUi(this);
++  for (int i = 0; i < ui->comboActionType->count(); ++i)
++    ui->comboActionType->setItemData(i, i);
++  ui->comboActionType->addItem(tr("Capture a region on the focused device"), static_cast<int>(Action::Type::captureRegion));
+   connect(ui->keySequenceWidget, &KeySequenceWidget::keySequenceChanged, this, &ActionDialog::keySequenceChanged);
+   connect(
+       ui->comboActionType, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &ActionDialog::actionTypeChanged
+@@ -37,7 +40,7 @@
+   ui->comboSwitchInDirection->setCurrentIndex(m_action.switchDirection());
+   ui->comboLockCursorToComputer->setCurrentIndex(m_action.lockCursorMode());
+
+-  ui->comboActionType->setCurrentIndex(m_action.type());
++  ui->comboActionType->setCurrentIndex(ui->comboActionType->findData(m_action.type()));
+   ui->comboTriggerOn->setCurrentIndex(m_action.activeOnRelease());
+
+   for (const Computer &computer : config.computers()) {
+@@ -72,7 +75,7 @@
+     return;
+
+   m_action.setKeySequence(ui->keySequenceWidget->keySequence());
+-  m_action.setType(ui->comboActionType->currentIndex());
++  m_action.setType(ui->comboActionType->currentData().toInt());
+
+   m_action.clearComputers();
+
+diff --git a/src/lib/gui/dialogs/SettingsDialog.cpp b/src/lib/gui/dialogs/SettingsDialog.cpp
+--- a/src/lib/gui/dialogs/SettingsDialog.cpp
++++ b/src/lib/gui/dialogs/SettingsDialog.cpp
+@@ -107,6 +107,8 @@
+   connect(ui->cbRunExitCommand, &QCheckBox::toggled, ui->lineCommandExit, &QLineEdit::setEnabled);
+
+   connect(ui->groupSecurity, &QGroupBox::toggled, this, &SettingsDialog::updateTlsControlsEnabled);
++  connect(ui->cbRequireClientCert, &QCheckBox::toggled, this, &SettingsDialog::updateTlsControlsEnabled);
++  connect(ui->cbAuthenticatedClipboard, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->groupService, &QGroupBox::toggled, this, &SettingsDialog::updateControls);
+   connect(ui->btnClearAllSettings, &QPushButton::clicked, this, &SettingsDialog::resetAllSettings);
+   connect(ui->btnTlsRegenCert, &QPushButton::clicked, this, &SettingsDialog::regenCertificates);
+@@ -237,6 +239,11 @@
+   Settings::setValue(Settings::Gui::CloseToTray, ui->rbCloseToTray->isChecked());
+   Settings::setValue(Settings::Gui::SymbolicTrayIcon, ui->rbIconMono->isChecked());
+   Settings::setValue(Settings::Security::CheckPeers, ui->cbRequireClientCert->isChecked());
++  const bool shareClipboard = ui->groupSecurity->isChecked() && ui->cbRequireClientCert->isChecked() &&
++                              ui->cbAuthenticatedClipboard->isChecked();
++  Settings::setValue(Settings::Security::ClipboardChannel, shareClipboard);
++  if (shareClipboard)
++    Settings::setValue(Settings::Security::ExtensionChannel, true);
+   Settings::setValue(Settings::Core::Language, I18N::nativeTo639Name(ui->comboLanguage->currentText()));
+   Settings::setValue(Settings::Log::GuiDebug, ui->cbGuiDebug->isChecked());
+   Settings::setValue(Settings::Gui::ShowVersionInTitle, ui->cbShowVersion->isChecked());
+@@ -320,6 +327,7 @@
+
+   ui->lineTlsCertPath->setText(certificate);
+   ui->cbRequireClientCert->setChecked(Settings::value(Settings::Security::CheckPeers).toBool());
++  ui->cbAuthenticatedClipboard->setChecked(Settings::value(Settings::Security::ClipboardChannel).toBool());
+   ui->groupSecurity->setChecked(TlsUtility::isEnabled());
+
+   ui->groupSecurity->setEnabled(Settings::isWritable());
+@@ -338,6 +346,7 @@
+   ui->lblTlsCert->setEnabled(enabled);
+   ui->widgetTlsCert->setEnabled(enabled);
+   ui->btnTlsRegenCert->setEnabled(enabled);
++  ui->cbAuthenticatedClipboard->setEnabled(enabled && ui->cbRequireClientCert->isChecked());
+   ui->cbRequireClientCert->setEnabled(enabled && !isClientMode());
+ }
+
+@@ -441,6 +450,7 @@
+       (ui->lineTlsCertPath->text() != Settings::value(Settings::Security::Certificate).toString()) ||
+       (ui->comboTlsKeyLength->currentText() != Settings::value(Settings::Security::KeySize).toString()) ||
+       (ui->groupSecurity->isChecked() != Settings::value(Settings::Security::TlsEnabled).toBool()) ||
++      (ui->cbAuthenticatedClipboard->isChecked() != Settings::value(Settings::Security::ClipboardChannel).toBool()) ||
+       (ui->cbRequireClientCert->isChecked() != Settings::value(Settings::Security::CheckPeers).toBool()) ||
+       (ui->cbRunEnterCommand->isChecked() != Settings::value(Settings::Core::EnableEnterCommand).toBool()) ||
+       (ui->cbRunExitCommand->isChecked() != Settings::value(Settings::Core::EnableExitCommand).toBool()) ||
+@@ -477,6 +487,7 @@
+       (ui->lineTlsCertPath->text() == Settings::defaultValue(Settings::Security::Certificate).toString()) &&
+       (ui->comboTlsKeyLength->currentText() == Settings::defaultValue(Settings::Security::KeySize).toString()) &&
+       (ui->groupSecurity->isChecked() == Settings::defaultValue(Settings::Security::TlsEnabled).toBool()) &&
++      (ui->cbAuthenticatedClipboard->isChecked() == Settings::defaultValue(Settings::Security::ClipboardChannel).toBool()) &&
+       (ui->cbRequireClientCert->isChecked() == Settings::defaultValue(Settings::Security::CheckPeers).toBool()) &&
+       (ui->lineCommandEnter->text() == Settings::defaultValue(Settings::Core::ComputerEnterCommand).toString()) &&
+       (ui->lineCommandExit->text() == Settings::defaultValue(Settings::Core::ComputerExitCommand).toString()) &&
+diff --git a/src/lib/gui/dialogs/SettingsDialog.ui b/src/lib/gui/dialogs/SettingsDialog.ui
+--- a/src/lib/gui/dialogs/SettingsDialog.ui
++++ b/src/lib/gui/dialogs/SettingsDialog.ui
+@@ -713,6 +713,16 @@
+            </widget>
+           </item>
+           <item>
++           <widget class="QCheckBox" name="cbAuthenticatedClipboard">
++            <property name="toolTip">
++             <string>Share text and images with paired DeskSkim devices. Use Print to select a region on the focused device.</string>
++            </property>
++            <property name="text">
++             <string>Authenticated clipboard and region capture</string>
++            </property>
++           </widget>
++          </item>
++          <item>
+            <spacer name="verticalSpacer_2">
+             <property name="orientation">
+              <enum>Qt::Orientation::Vertical</enum>

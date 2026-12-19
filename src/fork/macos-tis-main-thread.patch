@@ -1,0 +1,538 @@
+diff --git a/src/apps/deskflow-core/deskflow-core.cpp b/src/apps/deskflow-core/deskflow-core.cpp
+index 82f59c5..d116929 100644
+--- a/src/apps/deskflow-core/deskflow-core.cpp
++++ b/src/apps/deskflow-core/deskflow-core.cpp
+@@ -19,6 +19,8 @@
+ 
+ #if defined(Q_OS_WIN)
+ #include "arch/win32/ArchMiscWindows.h"
++#elif defined(Q_OS_MACOS)
++#include "platform/OSXAutoTypes.h"
+ #endif
+ 
+ #include <QApplication>
+@@ -153,9 +155,17 @@ int main(int argc, char **argv)
+ 
+   QThread coreThread;
+   QObject::connect(&coreThread, &QThread::finished, &app, &QApplication::quit);
++#ifdef Q_OS_MACOS
++  // AppKit uses Text Input Sources on this thread, so the core's own TIS calls run here too.
++  deskflow::platform::openTisMainLoop();
++#endif
+   coreApp->run(coreThread);
+ 
+   int exitCode = QApplication::exec();
++#ifdef Q_OS_MACOS
++  // From here this thread only waits, so the core threads may make their TIS calls themselves.
++  deskflow::platform::closeTisMainLoop();
++#endif
+   coreThread.wait();
+ 
+   if (exitCode == s_exitSuccess) {
+diff --git a/src/apps/deskskim-actions/key_platform.cpp b/src/apps/deskskim-actions/key_platform.cpp
+index 80a40aa..1745aa2 100644
+--- a/src/apps/deskskim-actions/key_platform.cpp
++++ b/src/apps/deskskim-actions/key_platform.cpp
+@@ -17,6 +17,7 @@
+ #include <QCoreApplication>
+ #include <QTimer>
+ #include <os/log.h>
++#include "platform/OSXAutoTypes.h"
+ #elif defined(Q_OS_LINUX)
+ #include <QDir>
+ #include <QProcess>
+@@ -56,7 +57,7 @@ bool selectEnabledInputSource(CFStringRef id)
+   return selected;
+ }
+ 
+-bool selectInputSource()
++bool switchInputSource()
+ {
+   const auto current = TISCopyCurrentKeyboardInputSource();
+   if (!current)
+@@ -79,6 +80,13 @@ bool selectInputSource()
+          selectEnabledInputSource(pinyin) || selectEnabledInputSource(doubaoPinyin);
+ }
+ 
++bool selectInputSource()
++{
++  bool selected = false;
++  deskflow::platform::runTis([&selected] { selected = switchInputSource(); });
++  return selected;
++}
++
+ bool controlEdge(bool down)
+ {
+   auto flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+diff --git a/src/lib/deskflow/unix/AppUtilUnix.cpp b/src/lib/deskflow/unix/AppUtilUnix.cpp
+index 61acf5e..1dc4499 100644
+--- a/src/lib/deskflow/unix/AppUtilUnix.cpp
++++ b/src/lib/deskflow/unix/AppUtilUnix.cpp
+@@ -48,18 +48,16 @@ std::vector<std::string> AppUtilUnix::getKeyboardLayoutList()
+       CFDictionaryCreate(nullptr, (const void **)keys, (const void **)values, 1, nullptr, nullptr), CFRelease
+   );
+   AutoCFArray kbds(nullptr, CFRelease);
+-  {
+-    std::lock_guard<std::mutex> lock(g_tisMutex);
++  std::vector<CFArrayRef> languageLists;
++  deskflow::platform::runTis([&] {
+     kbds = AutoCFArray(TISCreateInputSourceList(dict.get(), false), CFRelease);
+-  }
+-
+-  for (CFIndex i = 0; i < CFArrayGetCount(kbds.get()); ++i) {
+-    TISInputSourceRef keyboardLayout = (TISInputSourceRef)CFArrayGetValueAtIndex(kbds.get(), i);
+-    CFArrayRef layoutLanguages = nullptr;
+-    {
+-      std::lock_guard<std::mutex> lock(g_tisMutex);
+-      layoutLanguages = (CFArrayRef)TISGetInputSourceProperty(keyboardLayout, kTISPropertyInputSourceLanguages);
++    for (CFIndex i = 0; kbds && i < CFArrayGetCount(kbds.get()); ++i) {
++      auto keyboardLayout = (TISInputSourceRef)CFArrayGetValueAtIndex(kbds.get(), i);
++      languageLists.push_back((CFArrayRef)TISGetInputSourceProperty(keyboardLayout, kTISPropertyInputSourceLanguages));
+     }
++  });
++
++  for (CFArrayRef layoutLanguages : languageLists) {
+     char temporaryCString[128] = {0};
+     for (CFIndex index = 0; layoutLanguages && index < CFArrayGetCount(layoutLanguages); index++) {
+       auto languageCode = (CFStringRef)CFArrayGetValueAtIndex(layoutLanguages, index);
+@@ -140,12 +138,11 @@ std::string AppUtilUnix::getCurrentLanguageCode()
+ #elif defined(Q_OS_MACOS)
+   AutoTISInputSourceRef source(nullptr, CFRelease);
+   CFArrayRef layoutLanguages = nullptr;
+-  {
+-    std::lock_guard<std::mutex> lock(g_tisMutex);
++  deskflow::platform::runTis([&] {
+     source = AutoTISInputSourceRef(TISCopyCurrentKeyboardInputSource(), CFRelease);
+     if (source)
+       layoutLanguages = (CFArrayRef)TISGetInputSourceProperty(source.get(), kTISPropertyInputSourceLanguages);
+-  }
++  });
+   char temporaryCString[128] = {0};
+   for (CFIndex index = 0; layoutLanguages && index < CFArrayGetCount(layoutLanguages); index++) {
+     auto languageCode = (CFStringRef)CFArrayGetValueAtIndex(layoutLanguages, index);
+diff --git a/src/lib/platform/IOSXKeyResource.cpp b/src/lib/platform/IOSXKeyResource.cpp
+index 91fcbc2..b4dc340 100644
+--- a/src/lib/platform/IOSXKeyResource.cpp
++++ b/src/lib/platform/IOSXKeyResource.cpp
+@@ -104,12 +104,11 @@ KeyID IOSXKeyResource::getKeyID(uint8_t c)
+     // get current keyboard script
+     AutoTISInputSourceRef isref(nullptr, CFRelease);
+     CFArrayRef langs = nullptr;
+-    {
+-      std::lock_guard<std::mutex> lock(g_tisMutex);
++    deskflow::platform::runTis([&] {
+       isref = AutoTISInputSourceRef(TISCopyCurrentKeyboardInputSource(), CFRelease);
+       if (isref)
+         langs = (CFArrayRef)TISGetInputSourceProperty(isref.get(), kTISPropertyInputSourceLanguages);
+-    }
++    });
+     CFStringEncoding encoding = CFStringConvertIANACharSetNameToEncoding((CFStringRef)CFArrayGetValueAtIndex(langs, 0));
+     // convert to unicode
+     CFStringRef cfString = CFStringCreateWithCStringNoCopy(kCFAllocatorDefault, str, encoding, kCFAllocatorNull);
+diff --git a/src/lib/platform/OSXAutoTypes.h b/src/lib/platform/OSXAutoTypes.h
+index 32e462e..98412f7 100644
+--- a/src/lib/platform/OSXAutoTypes.h
++++ b/src/lib/platform/OSXAutoTypes.h
+@@ -6,12 +6,131 @@
+ #pragma once
+ 
+ #include <Carbon/Carbon.h>
++#include <QCoreApplication>
++#include <QMetaObject>
++#include <condition_variable>
++#include <exception>
+ #include <memory>
+ #include <mutex>
++#include <pthread.h>
+ 
+ using CFDeallocator = decltype(&CFRelease);
+ using AutoCFArray = std::unique_ptr<const __CFArray, CFDeallocator>;
+ using AutoCFDictionary = std::unique_ptr<const __CFDictionary, CFDeallocator>;
+ using AutoTISInputSourceRef = std::unique_ptr<__TISInputSource, CFDeallocator>;
+ 
+-inline std::mutex g_tisMutex;
++namespace deskflow::platform {
++
++// HIToolbox aborts the process when Text Input Sources are used by two threads at
++// once, and AppKit queries them on the main thread whenever the input source
++// changes and while an application finishes launching. While a process has opened
++// its main loop for these calls, every call made elsewhere runs on the main thread
++// and the caller waits. Callers fall back to running the call themselves when no
++// loop is open, for example in tests or after the main thread has left its loop
++// to wait for the worker threads, so waiting can never deadlock.
++struct TisState
++{
++  std::mutex mutex;
++  std::condition_variable changed;
++  bool mainLoopOpen = false;
++  std::recursive_mutex callMutex;
++};
++
++inline TisState &tisState()
++{
++  static TisState state;
++  return state;
++}
++
++// Call on the main thread just before it runs its event loop.
++inline void openTisMainLoop()
++{
++  auto &state = tisState();
++  std::lock_guard<std::mutex> lock(state.mutex);
++  state.mainLoopOpen = QCoreApplication::instance() != nullptr;
++}
++
++// Call on the main thread as soon as its event loop has returned and before it
++// waits for other threads.
++inline void closeTisMainLoop()
++{
++  auto &state = tisState();
++  {
++    std::lock_guard<std::mutex> lock(state.mutex);
++    state.mainLoopOpen = false;
++  }
++  state.changed.notify_all();
++}
++
++// Runs a call that uses Text Input Sources so that it can never overlap another
++// TIS call of this process, including the ones AppKit makes on the main thread.
++template <typename Call> void runTis(Call &&call)
++{
++  auto &state = tisState();
++  const auto runHere = [&state, &call] {
++    std::lock_guard<std::recursive_mutex> lock(state.callMutex);
++    call();
++  };
++
++  std::unique_lock<std::mutex> lock(state.mutex);
++  auto *app = QCoreApplication::instance();
++  if (!state.mainLoopOpen || !app || pthread_main_np() != 0) {
++    lock.unlock();
++    runHere();
++    return;
++  }
++
++  enum class Step
++  {
++    Queued,
++    Running,
++    Done,
++    Withdrawn
++  };
++  struct Job
++  {
++    Step step = Step::Queued;
++    std::exception_ptr error;
++  };
++  auto job = std::make_shared<Job>();
++  // The queued function only touches the caller's call after claiming the job, and
++  // the caller waits for a claimed job to finish, so the reference stays valid.
++  QMetaObject::invokeMethod(
++      app,
++      [job, &state, &runHere] {
++        {
++          std::lock_guard<std::mutex> jobLock(state.mutex);
++          if (job->step != Step::Queued)
++            return;
++          job->step = Step::Running;
++        }
++        try {
++          runHere();
++        } catch (...) {
++          job->error = std::current_exception();
++        }
++        {
++          std::lock_guard<std::mutex> jobLock(state.mutex);
++          job->step = Step::Done;
++        }
++        state.changed.notify_all();
++      },
++      Qt::QueuedConnection
++  );
++
++  state.changed.wait(lock, [&state, &job] {
++    return job->step == Step::Done || (job->step == Step::Queued && !state.mainLoopOpen);
++  });
++  if (job->step == Step::Done) {
++    if (job->error)
++      std::rethrow_exception(job->error);
++    return;
++  }
++  // The main thread left its loop before reaching the job, so no AppKit call can
++  // run any more; take the job back and run it here.
++  job->step = Step::Withdrawn;
++  lock.unlock();
++  runHere();
++}
++
++} // namespace deskflow::platform
+diff --git a/src/lib/platform/OSXKeyState.cpp b/src/lib/platform/OSXKeyState.cpp
+index c6817ba..bf544db 100644
+--- a/src/lib/platform/OSXKeyState.cpp
++++ b/src/lib/platform/OSXKeyState.cpp
+@@ -203,10 +203,9 @@ bool isModifier(uint8_t virtualKey)
+   return (modifiers.find(virtualKey) != modifiers.end());
+ }
+ 
++// Call only through deskflow::platform::runTis.
+ AutoTISInputSourceRef copyKeyboardLayoutForKeyTranslation()
+ {
+-  std::lock_guard<std::mutex> lock(g_tisMutex);
+-
+   AutoTISInputSourceRef keyboardLayout(TISCopyCurrentKeyboardLayoutInputSource(), CFRelease);
+   AutoTISInputSourceRef inputSource(TISCopyCurrentKeyboardInputSource(), CFRelease);
+ 
+@@ -345,13 +344,15 @@ KeyButton OSXKeyState::mapKeyFromEvent(KeyIDs &ids, KeyModifierMask *maskOut, CG
+   }
+ 
+   // get keyboard info
+-  AutoTISInputSourceRef currentKeyboardLayout = copyKeyboardLayoutForKeyTranslation();
++  AutoTISInputSourceRef currentKeyboardLayout(nullptr, CFRelease);
+   CFDataRef ref = nullptr;
+-  {
+-    std::lock_guard<std::mutex> lock(g_tisMutex);
++  uint32_t keyboardType = 0;
++  deskflow::platform::runTis([&] {
++    keyboardType = LMGetKbdType();
++    currentKeyboardLayout = copyKeyboardLayoutForKeyTranslation();
+     if (currentKeyboardLayout)
+       ref = (CFDataRef)TISGetInputSourceProperty(currentKeyboardLayout.get(), kTISPropertyUnicodeKeyLayoutData);
+-  }
++  });
+ 
+   if (!currentKeyboardLayout) {
+     return kKeyNone;
+@@ -392,7 +393,7 @@ KeyButton OSXKeyState::mapKeyFromEvent(KeyIDs &ids, KeyModifierMask *maskOut, CG
+     UniChar chars[2];
+     LOG_VERBOSE("modifiers: %08x", modifiers & 0xffu);
+     OSStatus status = UCKeyTranslate(
+-        layout, vkCode & 0xffu, action, (modifiers >> 8) & 0xffu, LMGetKbdType(), 0, &m_deadKeyState,
++        layout, vkCode & 0xffu, action, (modifiers >> 8) & 0xffu, keyboardType, 0, &m_deadKeyState,
+         sizeof(chars) / sizeof(chars[0]), &count, chars
+     );
+ 
+@@ -469,12 +470,11 @@ int32_t OSXKeyState::pollActiveGroup() const
+ {
+   AutoTISInputSourceRef keyboardLayout(nullptr, CFRelease);
+   CFDataRef id = nullptr;
+-  {
+-    std::lock_guard<std::mutex> lock(g_tisMutex);
++  deskflow::platform::runTis([&] {
+     keyboardLayout = AutoTISInputSourceRef(TISCopyCurrentKeyboardLayoutInputSource(), CFRelease);
+     if (keyboardLayout)
+       id = (CFDataRef)TISGetInputSourceProperty(keyboardLayout.get(), kTISPropertyInputSourceID);
+-  }
++  });
+ 
+   GroupMap::const_iterator i = m_groupMap.find(id);
+   if (i != m_groupMap.end()) {
+@@ -510,15 +510,15 @@ void OSXKeyState::getKeyMap(deskflow::KeyMap &keyMap)
+     for (int32_t g = 0; g < numGroups; ++g) {
+       TISInputSourceRef keyboardLayout = (TISInputSourceRef)CFArrayGetValueAtIndex(m_groups.get(), g);
+       CFDataRef id = nullptr;
+-      {
+-        std::lock_guard<std::mutex> lock(g_tisMutex);
++      deskflow::platform::runTis([&] {
+         id = (CFDataRef)TISGetInputSourceProperty(keyboardLayout, kTISPropertyInputSourceID);
+-      }
++      });
+       m_groupMap[id] = g;
+     }
+   }
+ 
+-  uint32_t keyboardType = LMGetKbdType();
++  uint32_t keyboardType = 0;
++  deskflow::platform::runTis([&keyboardType] { keyboardType = LMGetKbdType(); });
+   for (int32_t g = 0; g < numGroups; ++g) {
+     // add special keys
+     getKeyMapForSpecialKeys(keyMap, g);
+@@ -529,10 +529,9 @@ void OSXKeyState::getKeyMap(deskflow::KeyMap &keyMap)
+     // add regular keys from the layout's key data
+     TISInputSourceRef keyboardLayout = (TISInputSourceRef)CFArrayGetValueAtIndex(m_groups.get(), g);
+     CFDataRef resourceRef = nullptr;
+-    {
+-      std::lock_guard<std::mutex> lock(g_tisMutex);
++    deskflow::platform::runTis([&] {
+       resourceRef = (CFDataRef)TISGetInputSourceProperty(keyboardLayout, kTISPropertyUnicodeKeyLayoutData);
+-    }
++    });
+ 
+     layoutValid = resourceRef != nullptr;
+     if (layoutValid)
+@@ -870,10 +869,9 @@ bool OSXKeyState::getGroups(AutoCFArray &groups) const
+       CFDictionaryCreate(nullptr, (const void **)keys, (const void **)values, 1, nullptr, nullptr), CFRelease
+   );
+   AutoCFArray kbds(nullptr, CFRelease);
+-  {
+-    std::lock_guard<std::mutex> lock(g_tisMutex);
++  deskflow::platform::runTis([&] {
+     kbds = AutoCFArray(TISCreateInputSourceList(dict.get(), false), CFRelease);
+-  }
++  });
+ 
+   if (CFArrayGetCount(kbds.get()) > 0) {
+     groups = std::move(kbds);
+@@ -893,23 +891,21 @@ void OSXKeyState::setGroup(int32_t group)
+     return;
+   }
+   CFBooleanRef canBeSetted = nullptr;
+-  {
+-    std::lock_guard<std::mutex> lock(g_tisMutex);
++  deskflow::platform::runTis([&] {
+     AutoTISInputSourceRef source(TISCopyCurrentKeyboardInputSource(), CFRelease);
+     if (source)
+       canBeSetted = (CFBooleanRef)TISGetInputSourceProperty(source.get(), kTISPropertyInputSourceIsEnableCapable);
+-  }
++  });
+   if (!canBeSetted) {
+     LOG_WARN("needed keyboard layout is disabled for programmatically selection");
+     return;
+   }
+ 
+-  {
+-    std::lock_guard<std::mutex> lock(g_tisMutex);
++  deskflow::platform::runTis([&] {
+     if (TISSelectInputSource(keyboardLayout) != noErr) {
+       LOG_WARN("failed to set needed keyboard layout");
+     }
+-  }
++  });
+ 
+   LOG_VERBOSE("keyboard layout change to %d", group);
+ 
+diff --git a/src/unittests/platform/CMakeLists.txt b/src/unittests/platform/CMakeLists.txt
+index 35ed481..2800e2b 100644
+--- a/src/unittests/platform/CMakeLists.txt
++++ b/src/unittests/platform/CMakeLists.txt
+@@ -24,6 +24,13 @@ elseif(APPLE)
+     SOURCE OSXKeyStateTests.cpp
+     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/platform"
+   )
++  create_test(
++    NAME OSXTisCallTests
++    DEPENDS platform
++    LIBS base arch
++    SOURCE OSXTisCallTests.cpp
++    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/platform"
++  )
+ elseif(UNIX)
+   if(LIBEI_FOUND)
+     create_test(
+diff --git a/src/unittests/platform/OSXTisCallTests.cpp b/src/unittests/platform/OSXTisCallTests.cpp
+new file mode 100644
+index 0000000..0800458
+--- /dev/null
++++ b/src/unittests/platform/OSXTisCallTests.cpp
+@@ -0,0 +1,89 @@
++/*
++ * DeskSkim -- mouse and keyboard sharing utility
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++#include "OSXTisCallTests.h"
++
++#include "platform/OSXAutoTypes.h"
++
++#include <QTest>
++
++#include <atomic>
++#include <chrono>
++#include <thread>
++
++using deskflow::platform::closeTisMainLoop;
++using deskflow::platform::openTisMainLoop;
++using deskflow::platform::runTis;
++
++namespace {
++struct CallRecord
++{
++  std::atomic<int> calls = 0;
++  std::atomic<bool> onMainThread = false;
++  std::atomic<bool> returned = false;
++};
++
++std::thread callFromWorker(CallRecord &record)
++{
++  return std::thread([&record] {
++    runTis([&record] {
++      record.onMainThread = pthread_main_np() != 0;
++      ++record.calls;
++    });
++    record.returned = true;
++  });
++}
++} // namespace
++
++void OSXTisCallTests::runsOnCallerWithoutMainLoop()
++{
++  CallRecord record;
++  auto worker = callFromWorker(record);
++  worker.join();
++  QCOMPARE(record.calls.load(), 1);
++  QVERIFY(!record.onMainThread);
++}
++
++void OSXTisCallTests::workerCallRunsOnMainThread()
++{
++  openTisMainLoop();
++  CallRecord record;
++  auto worker = callFromWorker(record);
++  QTRY_VERIFY_WITH_TIMEOUT(record.returned, 5000);
++  worker.join();
++  closeTisMainLoop();
++  QCOMPARE(record.calls.load(), 1);
++  QVERIFY(record.onMainThread);
++}
++
++void OSXTisCallTests::mainThreadCallRunsInPlace()
++{
++  openTisMainLoop();
++  int calls = 0;
++  // A nested call must not wait for the loop it is running on.
++  runTis([&calls] { runTis([&calls] { ++calls; }); });
++  closeTisMainLoop();
++  QCOMPARE(calls, 1);
++}
++
++void OSXTisCallTests::closingLoopReturnsQueuedCallToCaller()
++{
++  openTisMainLoop();
++  CallRecord record;
++  auto worker = callFromWorker(record);
++  // Leave the main loop without serving the queued call, like the core after exec().
++  std::this_thread::sleep_for(std::chrono::milliseconds(100));
++  QVERIFY(!record.returned);
++  closeTisMainLoop();
++  worker.join();
++  QCOMPARE(record.calls.load(), 1);
++  QVERIFY(!record.onMainThread);
++
++  // The withdrawn job must not run again once events are processed.
++  QCoreApplication::processEvents();
++  QCoreApplication::sendPostedEvents();
++  QCOMPARE(record.calls.load(), 1);
++}
++
++QTEST_GUILESS_MAIN(OSXTisCallTests)
+diff --git a/src/unittests/platform/OSXTisCallTests.h b/src/unittests/platform/OSXTisCallTests.h
+new file mode 100644
+index 0000000..842884d
+--- /dev/null
++++ b/src/unittests/platform/OSXTisCallTests.h
+@@ -0,0 +1,17 @@
++/*
++ * DeskSkim -- mouse and keyboard sharing utility
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++#pragma once
++
++#include <QObject>
++
++class OSXTisCallTests : public QObject
++{
++  Q_OBJECT
++private Q_SLOTS:
++  void runsOnCallerWithoutMainLoop();
++  void workerCallRunsOnMainThread();
++  void mainThreadCallRunsInPlace();
++  void closingLoopReturnsQueuedCallToCaller();
++};

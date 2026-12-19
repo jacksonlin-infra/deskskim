@@ -1,0 +1,143 @@
+--- a/src/lib/net/TCPListenSocket.h
++++ b/src/lib/net/TCPListenSocket.h
+@@ -11,6 +11,7 @@
+ #include "net/IListenSocket.h"
+ 
+ #include <mutex>
++#include <utility>
+ 
+ class ISocketMultiplexerJob;
+ class IEventQueue;
+@@ -43,6 +44,7 @@
+ 
+ protected:
+   void setListeningJob();
++  std::pair<ArchSocket, std::string> acceptWithPeerAddress() const;
+ 
+   ArchSocket socket() const
+   {
+--- a/src/lib/net/TCPListenSocket.cpp
++++ b/src/lib/net/TCPListenSocket.cpp
+@@ -99,7 +99,14 @@
+ {
+   std::unique_ptr<IDataSocket> socket;
+   try {
+-    socket = std::make_unique<TCPSocket>(m_events, m_socketMultiplexer, ARCH->acceptSocket(m_socket, nullptr));
++    auto [accepted, peerAddress] = acceptWithPeerAddress();
++    if (!accepted) {
++      setListeningJob();
++      return nullptr;
++    }
++    auto client = std::make_unique<TCPSocket>(m_events, m_socketMultiplexer, accepted);
++    client->setPeerAddress(std::move(peerAddress));
++    socket = std::move(client);
+     setListeningJob();
+     return socket;
+   } catch (ArchNetworkException &) {
+@@ -113,6 +120,15 @@
+     }
+     throw ex;
+   }
++}
++
++std::pair<ArchSocket, std::string> TCPListenSocket::acceptWithPeerAddress() const
++{
++  ArchNetAddress address = nullptr;
++  const auto accepted = ARCH->acceptSocket(m_socket, &address);
++  const auto release = [](ArchNetAddress address) { ARCH->closeAddr(address); };
++  const std::unique_ptr<ArchNetAddressImpl, decltype(release)> ownedAddress(address, release);
++  return {accepted, address ? ARCH->addrToString(address) : std::string{}};
+ }
+ 
+ void TCPListenSocket::setListeningJob()
+--- a/src/lib/net/SecureListenSocket.cpp
++++ b/src/lib/net/SecureListenSocket.cpp
+@@ -32,9 +32,13 @@
+ {
+   std::unique_ptr<SecureSocket> secureSocket;
+   try {
+-    secureSocket = std::make_unique<SecureSocket>(
+-        events(), socketMultiplexer(), ARCH->acceptSocket(socket(), nullptr), m_securityLevel
+-    );
++    auto [accepted, peerAddress] = acceptWithPeerAddress();
++    if (!accepted) {
++      setListeningJob();
++      return nullptr;
++    }
++    secureSocket = std::make_unique<SecureSocket>(events(), socketMultiplexer(), accepted, m_securityLevel);
++    secureSocket->setPeerAddress(std::move(peerAddress));
+     secureSocket->initSsl(true);
+ 
+     setListeningJob();
+--- a/src/lib/net/TCPSocket.h
++++ b/src/lib/net/TCPSocket.h
+@@ -13,6 +13,8 @@
+ #include "mt/CondVar.h"
+ #include "mt/Mutex.h"
+ #include "net/IDataSocket.h"
++
++#include <utility>
+ 
+ class Mutex;
+ class Thread;
+@@ -59,6 +61,9 @@
+   void connect(const NetworkAddress &) override;
+ 
+   virtual ISocketMultiplexerJob *newJob();
++
++  void setPeerAddress(std::string address) { m_peerAddress = std::move(address); }
++  const std::string &peerAddress() const { return m_peerAddress; }
+ 
+ protected:
+   enum class JobResult
+@@ -140,6 +145,7 @@
+   ISocketMultiplexerJob *serviceConnecting(ISocketMultiplexerJob *, bool, bool, bool);
+   ISocketMultiplexerJob *serviceConnected(ISocketMultiplexerJob *, bool, bool, bool);
+ 
++  std::string m_peerAddress;
+   bool m_readable;
+   bool m_writable;
+   bool m_connected;
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -194,6 +194,7 @@
+   QUuid activeInputGeneration() const { return m_inputSessions.generation(m_active); }
+   bool primaryHasFocus() const;
+   QString primaryScreenName() const;
++  QString clientAddress(const QString &screen) const;
+   QString activeScreenName() const;
+   void setMicrophoneMode(InputFilter::MicrophoneAction::Mode mode);
+ 
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -431,6 +431,19 @@
+   return QString::fromStdString(getName(m_primaryClient));
+ }
+ 
++QString Server::clientAddress(const QString &screen) const
++{
++  const auto client = m_clients.find(screen.toStdString());
++  if (client == m_clients.end())
++    return {};
++  const auto *stream = client->second->getStream();
++  if (const auto *filter = dynamic_cast<const PacketStreamFilter *>(stream))
++    stream = filter->getStream();
++  if (const auto *socket = dynamic_cast<const TCPSocket *>(stream))
++    return QString::fromStdString(socket->peerAddress());
++  return {};
++}
++
+ QString Server::activeScreenName() const
+ {
+   return m_active ? QString::fromStdString(getName(m_active)) : QString{};
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -602,6 +602,8 @@
+     WorkbenchDevice device;
+     device.name = peer.name;
+     device.input = peer.online;
++    if (peer.online)
++      device.address = m_server->clientAddress(peer.name);
+     const auto &generation = peer.inputSession;
+     if (peer.online && !generation.isNull()) {
+       for (const auto &[socket, channel] : m_extensions) {

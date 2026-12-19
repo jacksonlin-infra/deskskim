@@ -1,0 +1,136 @@
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -16,6 +16,7 @@
+ #include "deskflow/KeyTypes.h"
+ #include "deskflow/MouseTypes.h"
+ #include "server/Config.h"
++#include "server/CursorShake.h"
+ #include "server/InputSessions.h"
+ #include "net/KeyAction.h"
+ 
+@@ -196,6 +197,7 @@
+   void setMicrophoneMode(InputFilter::MicrophoneAction::Mode mode);
+ 
+   void returnToPrimary();
++  void setCursorShakeEnabled(bool enabled);
+   void adoptClient(BaseClientProxy *client);
+ 
+   //! Disconnect clients
+@@ -375,6 +377,7 @@
+   bool onMouseMovePrimary(int32_t x, int32_t y);
+   void onMouseMoveSecondary(int32_t dx, int32_t dy);
+   void onMouseWheel(int32_t xDelta, int32_t yDelta);
++  bool returnOnCursorShake(int32_t dx, int32_t dy);
+ 
+   // add client to list and attach event handlers for client
+   bool addClient(BaseClientProxy *);
+@@ -422,6 +425,8 @@
+   };
+ 
+   deskskim::KeyActionRouter m_keyActions;
++  deskskim::CursorShake m_cursorShake;
++  bool m_cursorShakeEnabled = false;
+   GestureKey m_capsKey;
+   GestureKey m_rightControlKey;
+   EventQueueTimer *m_keyActionTimer = nullptr;
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -19,6 +19,7 @@
+ #include "deskflow/ProtocolTypes.h"
+ #include "deskflow/StreamChunker.h"
+ #include "deskflow/ipc/CoreIpc.h"
++#include "gui/product/ProductSettings.h"
+ #include "net/SecureSocket.h"
+ #include "net/TCPSocket.h"
+ #include "server/ClientListener.h"
+@@ -56,6 +57,7 @@
+ {
+   m_clipboardExtensionRequested = Settings::value(Settings::Security::ExtensionChannel).toBool() &&
+                                   Settings::value(Settings::Security::ClipboardChannel).toBool();
++  m_cursorShakeEnabled = deskskim::product::mouseShakeReturnEnabled();
+   // must have a primary client and it must have a canonical name
+   assert(m_primaryClient != nullptr);
+   assert(config.isComputer(primaryClient->getName()));
+@@ -299,6 +301,35 @@
+     jumpToComputer(m_primaryClient);
+ }
+ 
++void Server::setCursorShakeEnabled(bool enabled)
++{
++  m_cursorShakeEnabled = enabled;
++  m_cursorShake.reset();
++}
++
++bool Server::returnOnCursorShake(int32_t dx, int32_t dy)
++{
++  if (!m_cursorShakeEnabled || (dx == 0 && dy == 0))
++    return false;
++
++  if (m_activeSaver || isLockedToComputerServer() || m_primaryClient->isLockedToComputer() ||
++      (m_clientListener && m_clientListener->capturingArea())) {
++    m_cursorShake.reset();
++    return false;
++  }
++  if (!m_cursorShake.move(dx, dy, deskskim::CursorShake::Clock::now()))
++    return false;
++
++  int32_t x;
++  int32_t y;
++  m_primaryClient->getCursorCenter(x, y);
++  if (!primaryHasFocus())
++    m_active->setJumpCursorPos(m_x, m_y);
++  switchComputer(m_primaryClient, x, y, false);
++  LOG_INFO("returned cursor to the centre of the primary screen after a mouse shake");
++  return true;
++}
++
+ void Server::adoptClient(BaseClientProxy *client)
+ {
+   assert(client != nullptr);
+@@ -1813,6 +1844,8 @@
+   LOG_VERBOSE("onMouseDown id=%d", id);
+   assert(m_active != nullptr);
+ 
++  m_cursorShake.reset();
++
+   // relay
+   m_active->mouseDown(id);
+ }
+@@ -1835,6 +1868,8 @@
+     // stale event -- we're actually on a secondary computer
+     return false;
+   }
++  if (returnOnCursorShake(x - m_x, y - m_y))
++    return true;
+ 
+   // save last delta
+   m_xDelta2 = m_xDelta;
+@@ -1946,6 +1981,8 @@
+     // stale event -- we're actually on the primary computer
+     return;
+   }
++  if (returnOnCursorShake(dx, dy))
++    return;
+ 
+   // if doing relative motion on secondary computers and we're locked
+   // to the computer (which activates relative moves) then send a
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -117,7 +117,7 @@
+ {
+   const bool audioChoice = action.size() <= 1024 && (action.startsWith("source:") || action.startsWith("fixed:"));
+   if (!audioChoice && action != "returnPrimary" && action != "follow" && action != "fixed" && action != "pause" &&
+-      action != "off")
++      action != "off" && action != "mouseShakeOn" && action != "mouseShakeOff")
+     return;
+   auto *events = getEvents();
+   events->addEvent(Event(EventTypes::ServerAppWorkbenchAction, events->getSystemTarget(), new GuiActionRequest(action)));
+@@ -663,6 +663,8 @@
+     using Mode = InputFilter::MicrophoneAction::Mode;
+     if (action == "returnPrimary")
+       m_server->returnToPrimary();
++    else if (action == "mouseShakeOn" || action == "mouseShakeOff")
++      m_server->setCursorShakeEnabled(action == "mouseShakeOn");
+     else if (action == "follow")
+       m_server->setMicrophoneMode(Mode::Follow);
+     else if (action == "fixed")

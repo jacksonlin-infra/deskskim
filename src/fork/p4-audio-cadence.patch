@@ -1,0 +1,27 @@
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -473,7 +473,7 @@
+   const auto mode = paused ? AudioMode::Paused : fixed ? AudioMode::Fixed : AudioMode::FollowFocus;
+   sendAudioCommands(m_audioSender->select({m_captureActive, mode, peer, peer}, now));
+   if (m_syntheticAudio && m_captureActive)
+-    m_audioSender->captured(syntheticAudioFrame(m_audioSample), now);
++    m_audioSender->captureSynthetic(m_audioSample, now);
+ #ifdef Q_OS_WIN
+   if (m_audioCapture) {
+     m_audioCapture->enable(m_captureActive);
+@@ -481,9 +481,12 @@
+       m_audioSender->captured(std::move(packet.samples), packet.capturedAt);
+   }
+ #endif
+-  if (online && media->outputPending() < 2 * maximumAudioPacket) {
++  // A delayed wakeup can collect multiple WASAPI frames. Drain them in
++  // order without letting audio processing or socket backpressure stall input.
++  for (int sent = 0; online && sent < 4 && media->outputPending() < 2 * maximumAudioPacket; ++sent) {
+     const auto bytes = frameAudioPacket(m_audioSender->packet(now));
+-    if (!bytes.isEmpty())
+-      media->write(bytes.constData(), bytes.size());
++    if (bytes.isEmpty())
++      break;
++    media->write(bytes.constData(), bytes.size());
+   }
+ }

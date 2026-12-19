@@ -1,0 +1,908 @@
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -48,9 +48,16 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
+-//
++namespace {
++
++// The ordered voice action owns this button until its pulse or hold ends.
++constexpr KeyButton voiceButton = 0;
++constexpr double voicePulseSeconds = 0.060;
++constexpr double voiceLeaseSeconds = 0.900;
++
++}
++
+ // Client
+-//
+ 
+ Client::DisconnectRequest::DisconnectRequest(Kind kind, const char *message)
+     : m_kind(kind),
+@@ -233,6 +240,8 @@
+ void Client::enter(int32_t xAbs, int32_t yAbs, uint32_t, KeyModifierMask mask, bool)
+ {
+   m_active = true;
++  if (m_lockClient)
++    m_lockClient->setVoiceFocus(true);
+   if (m_relativeMouseMoves && m_hasRelativeRestorePosition) {
+     xAbs = m_relativeRestoreX;
+     yAbs = m_relativeRestoreY;
+@@ -248,6 +257,9 @@
+     saveRelativeRestorePosition();
+   }
+   m_active = false;
++  if (m_lockClient)
++    m_lockClient->setVoiceFocus(false);
++  stopOrderedVoice();
+ 
+   m_computer->leave();
+ 
+@@ -284,7 +296,47 @@
+ 
+ void Client::keyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang)
+ {
++  stopOrderedVoice();
+   m_computer->keyDown(id, mask, button, lang);
++}
++
++void Client::orderedVoiceAction(uint8_t code)
++{
++  using deskskim::KeyAction;
++  const auto action = static_cast<KeyAction>(code);
++  if (!m_orderedVoice || !m_active || action < KeyAction::VoiceTap || action > KeyAction::VoiceRenew)
++    return;
++  if (action == KeyAction::VoiceStop) {
++    stopOrderedVoice();
++    return;
++  }
++
++  if (action == KeyAction::VoiceRenew) {
++    if (!m_orderedVoiceTimer || m_orderedVoicePulse)
++      return;
++    m_events->removeHandlers(m_orderedVoiceTimer);
++    m_events->deleteTimer(m_orderedVoiceTimer);
++  } else {
++    stopOrderedVoice();
++    m_orderedVoicePulse = action == KeyAction::VoiceTap;
++    m_computer->keyDown(kKeyControl_R, KeyModifierControl, voiceButton, {});
++  }
++
++  m_orderedVoiceTimer = m_events->newOneShotTimer(
++      m_orderedVoicePulse ? voicePulseSeconds : voiceLeaseSeconds, nullptr
++  );
++  m_events->addHandler(EventTypes::Timer, m_orderedVoiceTimer, [this](const auto &) { stopOrderedVoice(); });
++}
++
++void Client::stopOrderedVoice()
++{
++  if (!m_orderedVoiceTimer)
++    return;
++  m_events->removeHandlers(m_orderedVoiceTimer);
++  m_events->deleteTimer(m_orderedVoiceTimer);
++  m_orderedVoiceTimer = nullptr;
++  m_orderedVoicePulse = false;
++  m_computer->keyUp(kKeyControl_R, 0, voiceButton);
+ }
+ 
+ void Client::keyRepeat(KeyID id, KeyModifierMask mask, int32_t count, KeyButton button, const std::string &lang)
+@@ -356,6 +408,8 @@
+       if (index != options.end()) {
+         m_maximumClipboardSize = *index;
+       }
++    } else if (id == kOptionOrderedVoice) {
++      m_serverSupportsOrderedVoice = *++index == 1;
+     } else if (id == kOptionRelativeMouseMoves) {
+       index++;
+       if (index != options.end()) {
+@@ -574,9 +628,12 @@
+   if ((qEnvironmentVariableIntValue("DESKSKIM_ENABLE_REMOTE_LOCK") == 1 || deskskim::enabledKeyActions()) &&
+       input->verifiedPeer().isValid()) {
+     m_lockClient = std::make_unique<deskskim::LockClient>();
++#if defined(Q_OS_MAC) || defined(Q_OS_WIN)
++    m_orderedVoice = m_serverSupportsOrderedVoice && (deskskim::enabledKeyActions() & deskskim::keyActionVoice);
++#endif
+     m_lockClient->start(QString::fromStdString(m_serverAddress.getHostname()), m_serverAddress.getPort(),
+                         Settings::value(Settings::Security::Certificate).toString(), input->verifiedPeer().data,
+-                        input->inputAssociationToken());
++                        input->inputAssociationToken(), m_orderedVoice, m_active);
+   }
+ #if defined(Q_OS_MACOS) || defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+   if (!qEnvironmentVariableIsEmpty("DESKSKIM_AUDIO_OUTPUT") && input->verifiedPeer().isValid()) {
+@@ -815,6 +872,10 @@
+ 
+ void Client::cleanupComputer()
+ {
++  stopOrderedVoice();
++  if (m_lockClient && m_active)
++    m_lockClient->setVoiceFocus(false);
++  m_active = false;
+   if (m_server != nullptr) {
+     if (m_ready) {
+       m_computer->disable();
+@@ -840,6 +901,8 @@
+ {
+   m_audioHelper.reset();
+   m_peer.reset();
++  m_orderedVoice = false;
++  m_serverSupportsOrderedVoice = false;
+   m_lockClient.reset();
+   closeExtension();
+   delete m_stream;
+--- a/src/lib/client/Client.h
++++ b/src/lib/client/Client.h
+@@ -190,6 +190,7 @@
+   void keyDown(KeyID, KeyModifierMask, KeyButton, const std::string &) override;
+   void keyRepeat(KeyID, KeyModifierMask, int32_t count, KeyButton, const std::string &lang) override;
+   void keyUp(KeyID, KeyModifierMask, KeyButton) override;
++  void orderedVoiceAction(uint8_t action);
+   void mouseDown(ButtonID) override;
+   void mouseUp(ButtonID) override;
+   void mouseMove(int32_t xAbs, int32_t yAbs) override;
+@@ -217,6 +218,7 @@
+   void cleanupConnecting();
+   void cleanupConnection();
+   void cleanupComputer();
++  void stopOrderedVoice();
+   void cleanupTimer();
+   void cleanupStream();
+   void handleConnected();
+@@ -261,6 +263,10 @@
+   ServerProxy *m_server = nullptr;
+   bool m_ready = false;
+   bool m_active = false;
++  bool m_serverSupportsOrderedVoice = false;
++  bool m_orderedVoice = false;
++  bool m_orderedVoicePulse = false;
++  EventQueueTimer *m_orderedVoiceTimer = nullptr;
+   bool m_suspended = false;
+   bool m_connectOnResume = false;
+   bool m_ownClipboard[kClipboardEnd];
+--- a/src/lib/client/ServerProxy.cpp
++++ b/src/lib/client/ServerProxy.cpp
+@@ -17,6 +17,7 @@
+ #include "deskflow/OptionTypes.h"
+ #include "deskflow/ProtocolTypes.h"
+ #include "deskflow/ProtocolUtil.h"
++#include "net/KeyAction.h"
+ #include "deskflow/StreamChunker.h"
+ #include "io/IStream.h"
+ 
+@@ -241,6 +242,13 @@
+ 
+   else if (memcmp(code, kMsgDKeyUp, 4) == 0) {
+     keyUp();
++  }
++
++  else if (memcmp(code, deskskim::orderedVoiceMessage, 4) == 0) {
++    uint8_t action = 0;
++    if (!ProtocolUtil::readf(m_stream, deskskim::orderedVoiceMessage + 4, &action))
++      return Unknown;
++    m_client->orderedVoiceAction(action);
+   }
+ 
+   else if (memcmp(code, kMsgDMouseDown, 4) == 0) {
+--- a/src/lib/deskflow/Computer.cpp
++++ b/src/lib/deskflow/Computer.cpp
+@@ -115,9 +115,11 @@
+ {
+   assert(m_enabled);
+ 
+-  if (!m_isPrimary && m_entered) {
+-    leave();
+-  } else if (m_isPrimary && !m_entered) {
++  if (!m_isPrimary) {
++    // Broadcast keys may have been injected when this computer had no focus.
++    if (!m_entered || !leave())
++      leaveSecondary();
++  } else if (!m_entered) {
+     enter(0);
+   }
+   m_computer->disable();
+--- a/src/lib/deskflow/KeyState.cpp
++++ b/src/lib/deskflow/KeyState.cpp
+@@ -745,6 +745,11 @@
+ 
+ void KeyState::updateKeyState()
+ {
++  // A keyboard/desktop refresh can occur while a remote key is held.
++  // Keep its mapping until we receive key-up or leave the computer.
++  if (std::ranges::any_of(m_serverKeys, [](KeyButton button) { return button != 0; }))
++    return;
++
+   // reset our state
+   memset(&m_keys, 0, sizeof(m_keys));
+   memset(&m_syntheticKeys, 0, sizeof(m_syntheticKeys));
+@@ -899,19 +904,23 @@
+ bool KeyState::fakeKeyUp(KeyButton serverID)
+ {
+   // if we haven't seen this button go down then ignore it
+-  KeyButton localID = m_serverKeys[serverID & kButtonMask];
++  serverID &= kButtonMask;
++  const KeyButton localID = m_serverKeys[serverID];
+   if (localID == 0) {
+     return false;
+   }
++
++  m_serverKeys[serverID] = 0;
++  if (m_syntheticKeys[localID] == 0)
++    return false;
++  --m_keys[localID];
++  // Several remote keys can map to one local button.
++  if (--m_syntheticKeys[localID] > 0)
++    return true;
+ 
+   // get the sequence of keys to simulate key release
+   Keystrokes keys;
+   keys.push_back(Keystroke(localID, false, false, m_keyClientData[localID]));
+-
+-  // note keys down
+-  --m_keys[localID];
+-  --m_syntheticKeys[localID];
+-  m_serverKeys[serverID] = 0;
+ 
+   // check if this is a modifier
+   auto i = m_activeModifiers.begin();
+@@ -945,7 +954,7 @@
+   for (KeyButton i = 0; i < IKeyState::s_numButtons; ++i) {
+     if (m_syntheticKeys[i] > 0) {
+       keys.push_back(Keystroke(i, false, false, m_keyClientData[i]));
+-      m_keys[i] = 0;
++      m_keys[i] -= m_syntheticKeys[i];
+       m_syntheticKeys[i] = 0;
+     }
+   }
+--- a/src/lib/deskflow/OptionTypes.h
++++ b/src/lib/deskflow/OptionTypes.h
+@@ -57,6 +57,7 @@
+ static const OptionID kOptionDisableLockToComputer = OPTION_CODE("DLTS");
+ static const OptionID kOptionClipboardSharing = OPTION_CODE("CLPS");
+ static const OptionID kOptionClipboardSharingSize = OPTION_CODE("CLSZ");
++static const OptionID kOptionOrderedVoice = OPTION_CODE("DSKV");
+ //@}
+ 
+ //! @name Computer switch corner masks
+--- a/src/lib/platform/MSWindowsComputer.cpp
++++ b/src/lib/platform/MSWindowsComputer.cpp
+@@ -1062,6 +1062,7 @@
+       fakeLocalKey(*find, false);
+       m_primaryKeyDownList.erase(find);
+       m_hook.setMode(kHOOK_RELAY_EVENTS);
++      m_keyState->sendKeyEvent(getEventTarget(), false, false, kKeyNone, pollActiveModifiers(), 1, button);
+       return true;
+     }
+   }
+@@ -1109,8 +1110,12 @@
+     return true;
+   }
+ 
+-  // ignore message if posted prior to last mark change
+-  if (!ignore()) {
++  // A down queued before a focus change cannot start a new remote press.
++  // A release still needs to retire the recorded physical button.
++  if (ignore()) {
++    if (!down)
++      m_keyState->sendKeyEvent(getEventTarget(), false, false, kKeyNone, state, 1, button);
++  } else {
+     // check for ctrl+alt+del.  we do not want to pass that to the
+     // client.  the user can use ctrl+alt+pause to emulate it.
+     UINT virtKey = ((wParam >> 16) & 0xffu);
+@@ -1142,10 +1147,10 @@
+       // that has no scan code, so its key-up matches the key-down on clients.
+       button = mappedButton;
+     }
+-    if (key != kKeyNone) {
+-      // do it
++    if (key != kKeyNone || !down) {
++      // Releases only need the original physical button, even if mapping fails.
+       m_keyState->sendKeyEvent(
+-          getEventTarget(), ((lParam & 0x80000000u) == 0), ((lParam & 0x40000000u) != 0), key, mask,
++          getEventTarget(), down, down && ((lParam & 0x40000000u) != 0), key, mask,
+           (int32_t)(lParam & 0xffff), button
+       );
+     } else {
+@@ -1583,7 +1588,7 @@
+ {
+   // record which keys we think are down
+   bool down[IKeyState::s_numButtons];
+-  bool sendFixes = (isPrimary() && !m_isOnComputer);
++  const bool sendFixes = isPrimary();
+   if (sendFixes) {
+     for (KeyButton i = 0; i < IKeyState::s_numButtons; ++i) {
+       down[i] = m_keyState->isKeyDown(i);
+@@ -1599,7 +1604,7 @@
+   PlatformComputer::updateKeyState();
+ 
+   // now see which keys we thought were down but now think are up.
+-  // send key releases for these keys to the active client.
++  // Deliver button-only releases so the server can clear pending gestures, too.
+   if (sendFixes) {
+     KeyModifierMask mask = pollActiveModifiers();
+     for (KeyButton i = 0; i < IKeyState::s_numButtons; ++i) {
+--- a/src/lib/platform/MSWindowsKeyState.cpp
++++ b/src/lib/platform/MSWindowsKeyState.cpp
+@@ -627,7 +627,7 @@
+ bool MSWindowsKeyState::testAutoRepeat(bool press, bool isRepeat, KeyButton button)
+ {
+   if (!isRepeat) {
+-    isRepeat = (press && m_lastDown != 0 && button == m_lastDown);
++    isRepeat = (press && m_lastDown != 0 && button == m_lastDown && isKeyDown(button));
+   }
+   if (press) {
+     m_lastDown = button;
+--- a/src/lib/platform/OSXComputer.mm
++++ b/src/lib/platform/OSXComputer.mm
+@@ -1090,10 +1090,8 @@
+ 
+   // Special handling to track state of modifiers
+   if (eventKind == kCGEventFlagsChanged) {
+-    // get old and new modifier state
+-    KeyModifierMask oldMask = getActiveModifiers();
+-    KeyModifierMask newMask = m_keyState->mapModifiersFromOSX(macMask);
+-    m_keyState->handleModifierKeys(getEventTarget(), oldMask, newMask);
++    const KeyModifierMask newMask = m_keyState->mapModifiersFromOSX(macMask);
++    m_keyState->handleModifierKeys(getEventTarget(), virtualKey, macMask);
+ 
+     // if the current set of modifiers exactly matches a modifiers-only
+     // hot key then generate a hot key down event.
+--- a/src/lib/platform/OSXKeyState.cpp
++++ b/src/lib/platform/OSXKeyState.cpp
+@@ -36,6 +36,27 @@
+ static const uint32_t s_brightnessDown = 145;
+ static const uint32_t s_missionControlVK = 160;
+ static const uint32_t s_launchpadVK = 131;
++
++struct SidedModifier
++{
++  uint32_t virtualKey;
++  uint32_t oppositeVirtualKey;
++  KeyID id;
++  CGEventFlags side;
++  CGEventFlags oppositeSide;
++  CGEventFlags mask;
++};
++
++static constexpr SidedModifier sidedModifiers[] = {
++    {s_shiftVK, s_shiftRightVK, kKeyShift_L, NX_DEVICELSHIFTKEYMASK, NX_DEVICERSHIFTKEYMASK, kCGEventFlagMaskShift},
++    {s_shiftRightVK, s_shiftVK, kKeyShift_R, NX_DEVICERSHIFTKEYMASK, NX_DEVICELSHIFTKEYMASK, kCGEventFlagMaskShift},
++    {s_controlVK, s_controlRightVK, kKeyControl_L, NX_DEVICELCTLKEYMASK, NX_DEVICERCTLKEYMASK, kCGEventFlagMaskControl},
++    {s_controlRightVK, s_controlVK, kKeyControl_R, NX_DEVICERCTLKEYMASK, NX_DEVICELCTLKEYMASK, kCGEventFlagMaskControl},
++    {s_altVK, s_altRightVK, kKeyAlt_L, NX_DEVICELALTKEYMASK, NX_DEVICERALTKEYMASK, kCGEventFlagMaskAlternate},
++    {s_altRightVK, s_altVK, kKeyAlt_R, NX_DEVICERALTKEYMASK, NX_DEVICELALTKEYMASK, kCGEventFlagMaskAlternate},
++    {s_superVK, s_superRightVK, kKeySuper_L, NX_DEVICELCMDKEYMASK, NX_DEVICERCMDKEYMASK, kCGEventFlagMaskCommand},
++    {s_superRightVK, s_superVK, kKeySuper_R, NX_DEVICERCMDKEYMASK, NX_DEVICELCMDKEYMASK, kCGEventFlagMaskCommand},
++};
+ 
+ static const uint32_t s_osxNumLock = 1 << 16;
+ 
+@@ -232,15 +253,6 @@
+ void OSXKeyState::init()
+ {
+   m_deadKeyState = 0;
+-  m_shiftPressed = false;
+-  m_controlPressed = false;
+-  m_altPressed = false;
+-  m_superPressed = false;
+-  m_capsPressed = false;
+-  m_shiftRightPressed = false;
+-  m_controlRightPressed = false;
+-  m_altRightPressed = false;
+-  m_superRightPressed = false;
+ 
+   // build virtual key map
+   for (size_t i = 0; i < sizeof(s_controlKeys) / sizeof(s_controlKeys[0]); ++i) {
+@@ -414,29 +426,12 @@
+ 
+ CGEventFlags OSXKeyState::getModifierStateAsOSXFlags() const
+ {
+-  CGEventFlags modifiers = 0;
+-
+-  if (m_shiftPressed) {
+-    modifiers |= kCGEventFlagMaskShift;
+-  }
+-
+-  if (m_controlPressed) {
+-    modifiers |= kCGEventFlagMaskControl;
+-  }
+-
+-  if (m_altPressed) {
+-    modifiers |= kCGEventFlagMaskAlternate;
+-  }
+-
+-  if (m_superPressed) {
+-    modifiers |= kCGEventFlagMaskCommand;
+-  }
+-
+-  if (m_capsPressed) {
+-    modifiers |= kCGEventFlagMaskAlphaShift;
+-  }
+-
+-  return modifiers;
++  CGEventFlags flags = m_capsPressed ? kCGEventFlagMaskAlphaShift : 0;
++  for (const auto &modifier : sidedModifiers) {
++    if (m_pressedModifierSides & modifier.side)
++      flags |= modifier.mask;
++  }
++  return flags;
+ }
+ 
+ KeyModifierMask OSXKeyState::pollActiveModifiers() const
+@@ -556,87 +551,26 @@
+   }
+ }
+ 
+-CGEventFlags OSXKeyState::getDeviceDependedFlags() const
+-{
+-  CGEventFlags modifiers = 0;
+-
+-  if (m_shiftPressed) {
+-    modifiers |= m_shiftRightPressed ? NX_DEVICERSHIFTKEYMASK : NX_DEVICELSHIFTKEYMASK;
+-  }
+-
+-  if (m_controlPressed) {
+-    modifiers |= m_controlRightPressed ? NX_DEVICERCTLKEYMASK : NX_DEVICELCTLKEYMASK;
+-  }
+-
+-  if (m_altPressed) {
+-    modifiers |= m_altRightPressed ? NX_DEVICERALTKEYMASK : NX_DEVICELALTKEYMASK;
+-  }
+-
+-  if (m_superPressed) {
+-    modifiers |= m_superRightPressed ? NX_DEVICERCMDKEYMASK : NX_DEVICELCMDKEYMASK;
+-  }
+-
+-  return modifiers;
+-}
+-
+ CGEventFlags OSXKeyState::getKeyboardEventFlags() const
+ {
+-  // set the event flags for special keys
+-  // http://tinyurl.com/pxl742y
+-  CGEventFlags modifiers = getModifierStateAsOSXFlags();
+-
+-  if (!m_capsPressed) {
+-    modifiers |= getDeviceDependedFlags();
+-  }
+-
+-  return modifiers;
++  return getModifierStateAsOSXFlags() | m_pressedModifierSides;
+ }
+ 
+ void OSXKeyState::setKeyboardModifiers(CGKeyCode virtualKey, bool keyDown)
+ {
+-  switch (virtualKey) {
+-  case s_shiftVK:
+-    m_shiftPressed = keyDown;
+-    if (keyDown)
+-      m_shiftRightPressed = false;
+-    break;
+-  case s_shiftRightVK:
+-    m_shiftPressed = keyDown;
+-    m_shiftRightPressed = keyDown;
+-    break;
+-  case s_controlVK:
+-    m_controlPressed = keyDown;
+-    if (keyDown)
+-      m_controlRightPressed = false;
+-    break;
+-  case s_controlRightVK:
+-    m_controlPressed = keyDown;
+-    m_controlRightPressed = keyDown;
+-    break;
+-  case s_altVK:
+-    m_altPressed = keyDown;
+-    if (keyDown)
+-      m_altRightPressed = false;
+-    break;
+-  case s_altRightVK:
+-    m_altPressed = keyDown;
+-    m_altRightPressed = keyDown;
+-    break;
+-  case s_superVK:
+-    m_superPressed = keyDown;
+-    if (keyDown)
+-      m_superRightPressed = false;
+-    break;
+-  case s_superRightVK:
+-    m_superPressed = keyDown;
+-    m_superRightPressed = keyDown;
+-    break;
+-  case s_capsLockVK:
++  if (virtualKey == s_capsLockVK) {
+     m_capsPressed = keyDown;
+-    break;
+-  default:
+-    LOG_VERBOSE("the key is not a modifier");
+-    break;
++    return;
++  }
++
++  for (const auto &modifier : sidedModifiers) {
++    if (modifier.virtualKey == virtualKey) {
++      if (keyDown)
++        m_pressedModifierSides |= modifier.side;
++      else
++        m_pressedModifierSides &= ~modifier.side;
++      return;
++    }
+   }
+ }
+ 
+@@ -667,6 +601,8 @@
+ {
+   CGEventRef event = CGEventCreateKeyboardEvent(nullptr, virtualKey, keyDown);
+   if (event) {
++    if (isModifier(virtualKey))
++      CGEventSetType(event, kCGEventFlagsChanged);
+     CGEventSetFlags(event, getKeyboardEventFlags());
+     CGEventPost(kCGHIDEventTap, event);
+     CFRelease(event);
+@@ -894,30 +830,28 @@
+   return true;
+ }
+ 
+-void OSXKeyState::handleModifierKeys(void *target, KeyModifierMask oldMask, KeyModifierMask newMask)
+-{
+-  // compute changed modifiers
+-  KeyModifierMask changed = (oldMask ^ newMask);
+-
+-  // synthesize changed modifier keys
+-  if ((changed & KeyModifierShift) != 0) {
+-    handleModifierKey(target, s_shiftVK, kKeyShift_L, (newMask & KeyModifierShift) != 0, newMask);
+-  }
+-  if ((changed & KeyModifierControl) != 0) {
+-    handleModifierKey(target, s_controlVK, kKeyControl_L, (newMask & KeyModifierControl) != 0, newMask);
+-  }
+-  if ((changed & KeyModifierAlt) != 0) {
+-    handleModifierKey(target, s_altVK, kKeyAlt_L, (newMask & KeyModifierAlt) != 0, newMask);
+-  }
+-  if ((changed & KeyModifierSuper) != 0) {
+-    handleModifierKey(target, s_superVK, kKeySuper_L, (newMask & KeyModifierSuper) != 0, newMask);
+-  }
++void OSXKeyState::handleModifierKeys(void *target, uint32_t virtualKey, CGEventFlags flags)
++{
++  const auto newMask = mapModifiersFromOSX(flags);
++  const auto changed = getActiveModifiers() ^ newMask;
++  for (const auto &modifier : sidedModifiers) {
++    if (modifier.virtualKey != virtualKey)
++      continue;
++    const bool hasSideFlags = flags & (modifier.side | modifier.oppositeSide);
++    const bool oppositeDown = isKeyDown(mapVirtualKeyToKeyButton(modifier.oppositeVirtualKey));
++    const bool down = hasSideFlags ? (flags & modifier.side) != 0 : (flags & modifier.mask) && !oppositeDown;
++    if (down != isKeyDown(mapVirtualKeyToKeyButton(virtualKey)))
++      handleModifierKey(target, virtualKey, modifier.id, down, newMask);
++    break;
++  }
++
+   if ((changed & KeyModifierCapsLock) != 0) {
+     handleModifierKey(target, s_capsLockVK, kKeyCapsLock, (newMask & KeyModifierCapsLock) != 0, newMask);
+   }
+   if ((changed & KeyModifierNumLock) != 0) {
+     handleModifierKey(target, s_numLockVK, kKeyNumLock, (newMask & KeyModifierNumLock) != 0, newMask);
+   }
++  onKey(0, false, newMask);
+ }
+ 
+ void OSXKeyState::handleModifierKey(void *target, uint32_t virtualKey, KeyID id, bool down, KeyModifierMask newMask)
+--- a/src/lib/platform/OSXKeyState.h
++++ b/src/lib/platform/OSXKeyState.h
+@@ -38,7 +38,7 @@
+   Determines which modifier keys have changed and updates the modifier
+   state and sends key events as appropriate.
+   */
+-  void handleModifierKeys(void *target, KeyModifierMask oldMask, KeyModifierMask newMask);
++  void handleModifierKeys(void *target, uint32_t virtualKey, CGEventFlags flags);
+ 
+   //@}
+   //! @name accessors
+@@ -134,7 +134,6 @@
+ 
+   // Get keyboard event flags accorfing to keyboard modifiers
+   CGEventFlags getKeyboardEventFlags() const;
+-  CGEventFlags getDeviceDependedFlags() const;
+ 
+   void setKeyboardModifiers(CGKeyCode virtualKey, bool keyDown);
+ 
+@@ -157,15 +156,6 @@
+   mutable uint32_t m_deadKeyState;
+   AutoCFArray m_groups{nullptr, CFRelease};
+   GroupMap m_groupMap;
+-  bool m_shiftPressed;
+-  bool m_controlPressed;
+-  bool m_altPressed;
+-  bool m_superPressed;
+-  bool m_capsPressed;
+-  // track whether the right-hand variant of a modifier is held so the
+-  // device-dependent event flags report the correct side.
+-  bool m_shiftRightPressed;
+-  bool m_controlRightPressed;
+-  bool m_altRightPressed;
+-  bool m_superRightPressed;
++  CGEventFlags m_pressedModifierSides = 0;
++  bool m_capsPressed = false;
+ };
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -332,7 +332,9 @@
+   if (request.startsWith(deskskim::lockChannelMagic)) {
+     const auto capabilities = ext::capabilities(request, true);
+     if (request[4] == ext::ProtocolMajor && request[5] == ext::ProtocolMinor &&
+-        !(capabilities & ~deskskim::keyActionCapabilitiesMask) && ext::payloadLimit(request, true) == 0) {
++        !(capabilities & ~deskskim::keyActionCapabilitiesMask) &&
++        (!(capabilities & deskskim::keyActionOrderedVoice) || (capabilities & deskskim::keyActionVoice)) &&
++        ext::payloadLimit(request, true) == 0) {
+       channel.keyCapabilities = capabilities;
+       channel.generation = m_server->claimLock(socket->verifiedPeer().data, request.last(ext::TokenSize));
+       channel.lock = !channel.generation.isNull();
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -17,6 +17,7 @@
+ #include "deskflow/OptionTypes.h"
+ #include "deskflow/PacketStreamFilter.h"
+ #include "deskflow/ProtocolTypes.h"
++#include "deskflow/ProtocolUtil.h"
+ #include "deskflow/StreamChunker.h"
+ #include "deskflow/ipc/CoreIpc.h"
+ #include "gui/product/ProductSettings.h"
+@@ -1248,6 +1249,9 @@
+     optionsList.push_back(kOptionClipboardSharing);
+     optionsList.push_back(0);
+   }
++  optionsList.push_back(kOptionOrderedVoice);
++  optionsList.push_back(1);
++
+   // send the options
+   client->resetOptions();
+   client->setOptions(optionsList);
+@@ -1570,6 +1574,8 @@
+ 
+   // enter new state
+   if (newState != m_keyboardBroadcasting || info->m_computers != m_keyboardBroadcastingComputers) {
++    if (newState && !m_keyboardBroadcasting)
++      dispatchKeyActions(m_keyActions.focusChanged({}));
+     m_keyboardBroadcasting = newState;
+     m_keyboardBroadcastingComputers = info->m_computers;
+     LOG(
+@@ -1724,14 +1730,16 @@
+ #ifdef Q_OS_WIN
+   canSwitchIme |= local;
+ #endif
+-  return {session, local, caps && canSwitchIme, bool(capabilities & deskskim::keyActionVoice)};
++  return {session, local, caps && canSwitchIme, bool(capabilities & deskskim::keyActionVoice),
++          bool(capabilities & deskskim::keyActionOrderedVoice)};
+ }
+ 
+ void Server::dispatchKeyActions(const std::vector<deskskim::KeyActionEvent> &events)
+ {
+   using deskskim::KeyAction;
+   for (const auto &event : events) {
+-    if (event.action >= KeyAction::ImeToggle) {
++    const bool orderedVoice = event.target.orderedVoice && event.action >= KeyAction::VoiceTap;
++    if (event.action >= KeyAction::ImeToggle && !orderedVoice) {
+       if (event.target.local && event.action == KeyAction::ImeToggle) {
+         if (!deskskim::applyDesktopKeyAction(KeyAction::ImeToggle))
+           LOG_WARN("DeskSkim local IME switch unavailable");
+@@ -1745,10 +1753,13 @@
+     for (const auto &[name, client] : m_clients) {
+       if (m_inputSessions.generation(client) != event.target.session || event.target.session.isNull())
+         continue;
+-      if (event.action == KeyAction::CapsDown || event.action == KeyAction::ControlDown)
++      if (orderedVoice) {
++        ProtocolUtil::writef(client->getStream(), deskskim::orderedVoiceMessage, static_cast<uint32_t>(event.action));
++      } else if (event.action == KeyAction::CapsDown || event.action == KeyAction::ControlDown) {
+         client->keyDown(id, key.mask, key.button, key.language);
+-      else
++      } else {
+         client->keyUp(id, key.mask, key.button);
++      }
+       break;
+     }
+   }
+@@ -1757,28 +1768,41 @@
+ bool Server::handleKeyGesture(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &language, bool down)
+ {
+   using namespace deskskim;
+-  if (id == kKeyControl_L)
+-    m_leftControlDown = down;
+   const auto focus = keyActionTarget(m_active);
++  const auto now = std::chrono::steady_clock::now();
++  if (!down) {
++    // Platform resyncs can report just the physical button. A recovered
++    // release balances a forwarded press without completing an IME/voice tap.
++    if (m_keyActions.hasCapsPress() && button == m_capsKey.button) {
++      dispatchKeyActions(id == kKeyCapsLock ? m_keyActions.capsUp(focus).events : m_keyActions.cancelCapsPress());
++      return true;
++    }
++    if (m_keyActions.hasRightControlPress() && button == m_rightControlKey.button) {
++      dispatchKeyActions(
++          id == kKeyControl_R ? m_keyActions.rightControlUp(focus, now).events : m_keyActions.cancelRightControlPress()
++      );
++      return true;
++    }
++    return false;
++  }
++
+   constexpr KeyModifierMask held = KeyModifierShift | KeyModifierControl | KeyModifierAlt | KeyModifierMeta |
+                                    KeyModifierSuper | KeyModifierAltGr;
+   KeyActionResult result;
+   if (id == kKeyCapsLock) {
+-    if (down && !m_keyActions.hasCapsPress())
++    if (m_keyActions.hasRightControlPress())
++      dispatchKeyActions(m_keyActions.ordinaryKeyDown(focus));
++    result = m_keyActions.capsDown(focus, mask & held);
++    if (result.consume)
+       m_capsKey = {mask, button, language};
+-    if (down && m_keyActions.hasRightControlPress())
++  } else if (id == kKeyControl_R) {
++    if (m_keyActions.hasCapsPress())
+       dispatchKeyActions(m_keyActions.ordinaryKeyDown(focus));
+-    result = down ? m_keyActions.capsDown(focus, mask & held) : m_keyActions.capsUp(focus);
+-  } else if (id == kKeyControl_R) {
+-    if (down && !m_keyActions.hasRightControlPress())
++    const bool combination = (mask & (held & ~KeyModifierControl)) || m_leftControlButton != 0;
++    result = m_keyActions.rightControlDown(focus, combination, now);
++    if (result.consume)
+       m_rightControlKey = {mask, button, language};
+-    if (down && m_keyActions.hasCapsPress())
+-      dispatchKeyActions(m_keyActions.ordinaryKeyDown(focus));
+-    const auto now = std::chrono::steady_clock::now();
+-    const bool combination = (mask & (held & ~KeyModifierControl)) || m_leftControlDown;
+-    result = down ? m_keyActions.rightControlDown(focus, combination, now)
+-                  : m_keyActions.rightControlUp(focus, now);
+-  } else if (down) {
++  } else {
+     dispatchKeyActions(m_keyActions.ordinaryKeyDown(focus));
+   }
+   dispatchKeyActions(result.events);
+@@ -1787,6 +1811,8 @@
+ 
+ void Server::onKeyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang, const char *computers)
+ {
++  if (id == kKeyControl_L && IKeyState::KeyInfo::isDefault(computers))
++    m_leftControlButton = button;
+   if (m_keyActionTimer && !m_keyboardBroadcasting && IKeyState::KeyInfo::isDefault(computers) &&
+       handleKeyGesture(id, mask, button, lang, true))
+     return;
+@@ -1813,6 +1839,8 @@
+ 
+ void Server::onKeyUp(KeyID id, KeyModifierMask mask, KeyButton button, const char *computers)
+ {
++  if (button == m_leftControlButton && IKeyState::KeyInfo::isDefault(computers))
++    m_leftControlButton = 0;
+   if (m_keyActionTimer && IKeyState::KeyInfo::isDefault(computers) &&
+       handleKeyGesture(id, mask, button, {}, false))
+     return;
+@@ -1846,8 +1874,8 @@
+   assert(m_active != nullptr);
+ 
+   // relay
+-  if ((id == kKeyCapsLock && m_keyActions.hasCapsPress()) ||
+-      (id == kKeyControl_R && m_keyActions.hasRightControlPress()))
++  if ((button == m_capsKey.button && m_keyActions.hasCapsPress()) ||
++      (button == m_rightControlKey.button && m_keyActions.hasRightControlPress()))
+     return;
+   m_active->keyRepeat(id, mask, count, button, lang);
+ }
+@@ -2322,7 +2350,7 @@
+          m_x, m_y)
+     );
+ 
+-    // cut over
++    dispatchKeyActions(m_keyActions.focusChanged(keyActionTarget(m_primaryClient)));
+     m_active = m_primaryClient;
+ 
+     // enter new computer (unless we already have because of the
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -432,7 +432,7 @@
+   GestureKey m_capsKey;
+   GestureKey m_rightControlKey;
+   EventQueueTimer *m_keyActionTimer = nullptr;
+-  bool m_leftControlDown = false;
++  KeyButton m_leftControlButton = 0;
+   PrimaryClient *m_primaryClient = nullptr;
+ 
+   // the client with focus
+--- a/src/unittests/deskflow/KeyStateTests.cpp
++++ b/src/unittests/deskflow/KeyStateTests.cpp
+@@ -253,4 +253,40 @@
+   QCOMPARE(keyState.m_faked.front().m_data.m_button.m_button, kSharedButton);
+ }
+ 
++void KeyStateTests::remoteReleaseSurvivesStateRefresh()
++{
++  deskflow::KeyMap keyMap;
++  buildTwoGroupKeyMap(keyMap, kLatinA, kThaiFoFan, kSharedButton);
++  EventQueue eventQueue;
++  RecordingKeyState keyState(&eventQueue, keyMap, {"en", "th"}, false);
++  constexpr KeyButton remoteButton = IKeyState::s_numButtons + 7;
++  keyState.fakeKeyDown(kLatinA, 0, remoteButton, "en");
++  keyState.updateKeyState();
++
++  QVERIFY(keyState.fakeKeyUp(remoteButton));
++  QVERIFY(!keyState.isKeyDown(kSharedButton));
++  QVERIFY(!keyState.fakeKeyUp(remoteButton));
++  QCOMPARE(keyState.countStrokes(deskflow::KeyMap::Keystroke::KeyType::Button), 2);
++  QVERIFY(!keyState.m_faked.back().m_data.m_button.m_press);
++}
++
++void KeyStateTests::releaseWaitsForBothRemoteButtonsMappedToSameKey()
++{
++  deskflow::KeyMap keyMap;
++  buildTwoGroupKeyMap(keyMap, kLatinA, kThaiFoFan, kSharedButton);
++  EventQueue eventQueue;
++  RecordingKeyState keyState(&eventQueue, keyMap, {"en", "th"}, false);
++  keyState.fakeKeyDown(kLatinA, 0, 7, "en");
++  keyState.fakeKeyDown(kLatinA, 0, 8, "en");
++
++  const auto beforeRelease = keyState.m_faked.size();
++  QVERIFY(keyState.fakeKeyUp(7));
++  QVERIFY(keyState.isKeyDown(kSharedButton));
++  QCOMPARE(keyState.m_faked.size(), beforeRelease);
++  QVERIFY(keyState.fakeKeyUp(8));
++  QVERIFY(!keyState.isKeyDown(kSharedButton));
++  QCOMPARE(keyState.m_faked.size(), beforeRelease + 1);
++  QVERIFY(!keyState.m_faked.back().m_data.m_button.m_press);
++}
++
+ QTEST_MAIN(KeyStateTests)
+--- a/src/unittests/deskflow/KeyStateTests.h
++++ b/src/unittests/deskflow/KeyStateTests.h
+@@ -31,6 +31,8 @@
+   void updateKeyState_pollInsertsSingleKey_keyIsDown();
+   void fakeKeyDown_langSyncEnabled_switchesToServerGroup();
+   void fakeKeyDown_langSyncDisabled_keepsLocalGroup();
++  void remoteReleaseSurvivesStateRefresh();
++  void releaseWaitsForBothRemoteButtonsMappedToSameKey();
+ 
+ private:
+   Arch m_arch;
+--- a/src/unittests/platform/OSXKeyStateTests.cpp
++++ b/src/unittests/platform/OSXKeyStateTests.cpp
+@@ -9,6 +9,8 @@
+ #include "OSXKeyStateTests.h"
+ 
+ #include "base/EventQueue.h"
++
++#include <IOKit/hidsystem/IOLLEvent.h>
+ 
+ #define SHIFT_ID_L kKeyShift_L
+ #define SHIFT_ID_R kKeyShift_R
+@@ -53,6 +55,27 @@
+   uint32_t numMask = 0 | kCGEventFlagMaskNumericPad;
+   outMask = keyState.mapModifiersFromOSX(numMask);
+   QCOMPARE(outMask, KeyModifierNumLock);
++}
++
++void OSXKeyStateTests::sidedControlFlagsProduceIndependentEdges()
++{
++  deskflow::KeyMap keyMap;
++  EventQueue eventQueue;
++  OSXKeyState keyState(&eventQueue, keyMap, {"en"}, true);
++  const auto control = kCGEventFlagMaskControl;
++  keyState.handleModifierKeys(&keyState, kVK_Control, control | NX_DEVICELCTLKEYMASK);
++  keyState.handleModifierKeys(&keyState, kVK_RightControl, control | NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK);
++  QVERIFY(keyState.isKeyDown(kVK_Control + 1));
++  QVERIFY(keyState.isKeyDown(kVK_RightControl + 1));
++
++  keyState.handleModifierKeys(&keyState, kVK_RightControl, control | NX_DEVICELCTLKEYMASK);
++  QVERIFY(keyState.isKeyDown(kVK_Control + 1));
++  QVERIFY(!keyState.isKeyDown(kVK_RightControl + 1));
++  QCOMPARE(keyState.getActiveModifiers(), KeyModifierControl);
++
++  keyState.handleModifierKeys(&keyState, kVK_Control, 0);
++  QVERIFY(!keyState.isKeyDown(kVK_Control + 1));
++  QCOMPARE(keyState.getActiveModifiers(), KeyModifierMask{0});
+ }
+ 
+ void OSXKeyStateTests::fakePollShift()
+--- a/src/unittests/platform/OSXKeyStateTests.h
++++ b/src/unittests/platform/OSXKeyStateTests.h
+@@ -17,6 +17,7 @@
+   void initTestCase();
+   // Test are run in order top to bottom
+   void mapModifiersFromOSX_OSXMask();
++  void sidedControlFlagsProduceIndependentEdges();
+   void fakePollShift();
+   void fakePollChar();
+   void fakePollCharWithModifier();

@@ -1,0 +1,105 @@
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -176,8 +176,8 @@
+   m_productSession = std::make_unique<deskskim::SessionMonitor>(this, [this](deskskim::SessionDecision decision) {
+     if (decision.action == deskskim::SessionAction::StopSharing && m_coreProcess.isStarted())
+       stopCore();
+-    else if (decision.action == deskskim::SessionAction::StartSharing && !m_coreProcess.isStarted())
+-      startCore();
++    else if (decision.action == deskskim::SessionAction::StartSharing)
++      startCoreAutomatically();
+     if (m_product)
+       m_product->refresh();
+   });
+@@ -223,12 +223,8 @@
+   restoreWindow();
+   configureProductSession();
+   m_product->refresh();
+-  if (Settings::value(deskskim::product::kStartSharingWithApp).toBool()) {
+-    QTimer::singleShot(0, this, [this] {
+-      if (!m_coreProcess.isStarted())
+-        startCore();
+-    });
+-  }
++  if (Settings::value(deskskim::product::kStartSharingWithApp).toBool())
++    QTimer::singleShot(0, this, &MainWindow::startCoreAutomatically);
+ 
+ #ifdef Q_OS_MACOS
+   // Route native quits (Cmd+Q / Apple menu Quit / Dock "Quit") to the usual close-to-tray decision instead.
+@@ -475,7 +471,7 @@
+ 
+ void MainWindow::startCore()
+ {
+-  if (!canRunCore() || !productStartAllowed())
++  if (!canRunCore() || m_coreProcess.processState() == ProcessState::Stopping)
+     return;
+   // Save current IP state when server starts
+   if (m_coreProcess.mode() == CoreMode::Server && Settings::value(Settings::Core::Interface).toString().isEmpty()) {
+@@ -486,6 +482,12 @@
+   m_actionStartCore->setVisible(false);
+   m_actionRestartCore->setVisible(true);
+   m_coreProcess.start();
++}
++
++void MainWindow::startCoreAutomatically()
++{
++  if (!m_coreProcess.isStarted() && productAutomaticStartAllowed())
++    startCore();
+ }
+ 
+ void MainWindow::stopCore()
+@@ -548,7 +550,7 @@
+ 
+ void MainWindow::resetCore()
+ {
+-  if (productStartAllowed())
++  if (m_coreProcess.isStarted() || productAutomaticStartAllowed())
+     m_coreProcess.restart();
+ }
+ 
+@@ -576,9 +578,9 @@
+     productUuAvailable() && Settings::value(deskskim::product::kYieldToUu).toBool());
+ }
+ 
+-bool MainWindow::productStartAllowed() const
+-{
+-  return coreMode() != CoreMode::Server || !m_productSession || m_productSession->startAllowed();
++bool MainWindow::productAutomaticStartAllowed() const
++{
++  return coreMode() != CoreMode::Server || !m_productSession || m_productSession->automaticStartAllowed();
+ }
+ 
+ bool MainWindow::productAutomationAvailable() const
+@@ -606,7 +608,10 @@
+   case SessionNotice::Watching: return tr("正在监听会话状态");
+   case SessionNotice::LocalUnlock: return tr("已确认本机解锁");
+   case SessionNotice::RemoteUnlock: return tr("远程解锁，未自动启动");
+-  case SessionNotice::UuActive: return tr("因 UU 远程已暂停");
++  case SessionNotice::UuActive:
++    if (m_coreProcess.isStarted() || productAutomaticStartAllowed())
++      return tr("检测到 UU 远程活动");
++    return tr("因 UU 远程已暂停");
+   case SessionNotice::UuIdle: return tr("UU 未接入，等待本机解锁");
+   case SessionNotice::UuUnknown: return tr("UU 会话状态待确认");
+   }
+diff --git a/src/lib/gui/MainWindow.h b/src/lib/gui/MainWindow.h
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -104,6 +104,7 @@
+   void openGetNewVersionUrl() const;
+   void openSettings();
+   void startCore();
++  void startCoreAutomatically();
+   void stopCore();
+   bool saveServerConfig();
+   void resetCore();
+@@ -139,7 +140,7 @@
+   void setProductRole(CoreMode role);
+   void setProductAddress(const QString &address);
+   void configureProductSession();
+-  bool productStartAllowed() const;
++  bool productAutomaticStartAllowed() const;
+   bool productAutomationAvailable() const;
+   bool productUuAvailable() const;
+   QString productSessionStatus() const;

@@ -1,0 +1,65 @@
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -237,6 +237,15 @@
+ #ifdef Q_OS_MACOS
+   // Route native quits (Cmd+Q / Apple menu Quit / Dock "Quit") to the usual close-to-tray decision instead.
+   installQuitHandler([this] { return !maybeHideToTray(); });
++  // Closing to the tray hides the whole app, so a Dock click has to bring the window back explicitly.
++  installReopenHandler([this] {
++    if (m_actionRestore->isVisible() || isMinimized() || !isVisible()) {
++      showAndActivate();
++    } else {
++      raise();
++      activateWindow();
++    }
++  });
+ #endif
+ }
+ MainWindow::~MainWindow()
+--- a/src/lib/gui/OSXHelpers.h
++++ b/src/lib/gui/OSXHelpers.h
+@@ -19,3 +19,4 @@
+ void forceAppActive();
+ void macOSNativeHide();
+ void installQuitHandler(std::function<bool()> shouldQuit);
++void installReopenHandler(std::function<void()> reopen);
+--- a/src/lib/gui/OSXHelpers.mm
++++ b/src/lib/gui/OSXHelpers.mm
+@@ -25,6 +25,8 @@
+ std::function<bool()> s_shouldQuit;
+ IMP s_originalShouldTerminate = nullptr;
+ BOOL s_isSystemShuttingDown = NO;
++std::function<void()> s_reopen;
++IMP s_originalShouldHandleReopen = nullptr;
+ } // namespace
+ 
+ bool hasOSXAccessibilityPermission()
+@@ -170,4 +172,28 @@
+                                                                 Q_UNUSED(note)
+                                                                 s_isSystemShuttingDown = YES;
+                                                               }];
++}
++
++static BOOL deskskim_applicationShouldHandleReopen(id self, SEL _cmd, NSApplication *sender, BOOL hasVisibleWindows)
++{
++  BOOL result = YES;
++  if (s_originalShouldHandleReopen) {
++    using ShouldHandleReopenFn = BOOL (*)(id, SEL, NSApplication *, BOOL);
++    result = reinterpret_cast<ShouldHandleReopenFn>(s_originalShouldHandleReopen)(self, _cmd, sender, hasVisibleWindows);
++  }
++  if (s_reopen)
++    s_reopen();
++  return result;
++}
++
++void installReopenHandler(std::function<void()> reopen)
++{
++  s_reopen = std::move(reopen);
++
++  Class cls = [[NSApp delegate] class];
++  SEL selector = @selector(applicationShouldHandleReopen:hasVisibleWindows:);
++  if (Method method = class_getInstanceMethod(cls, selector))
++    s_originalShouldHandleReopen = method_setImplementation(method, (IMP)deskskim_applicationShouldHandleReopen);
++  else
++    class_addMethod(cls, selector, (IMP)deskskim_applicationShouldHandleReopen, "c@:@c");
+ }

@@ -1,0 +1,184 @@
+--- a/src/lib/platform/MSWindowsHook.cpp
++++ b/src/lib/platform/MSWindowsHook.cpp
+@@ -14,6 +14,7 @@
+ #include <mutex>
+ 
+ #include <atomic>
++#include <QDateTime>
+ #include <utility>
+ 
+ #ifndef WM_MOUSEHWHEEL
+@@ -46,9 +47,10 @@
+ static bool g_fakeServerInput = false;
+ static std::atomic<unsigned> g_printHotkeys{0};
+ static bool g_printConsumed = false;
+-static std::atomic<bool> g_remoteCapsGesture{false};
++static std::atomic<bool> g_capsGestureEnabled{false};
+ static std::atomic<unsigned> g_capsHotkeys{0};
+-static bool g_capsGesturePress = false;
++static bool g_capsHotkeyPress = false;
++static DWORD g_capsGestureKey = 0;
+ static BOOL g_isPrimary = TRUE;
+ 
+ MSWindowsHook::~MSWindowsHook()
+@@ -155,9 +157,9 @@
+   g_mode = mode;
+ }
+ 
+-void MSWindowsHook::setRemoteCapsGesture(bool enabled)
+-{
+-  g_remoteCapsGesture.store(enabled, std::memory_order_relaxed);
++void MSWindowsHook::setCapsGesture(bool enabled)
++{
++  g_capsGestureEnabled.store(enabled, std::memory_order_relaxed);
+ }
+ 
+ bool MSWindowsHook::getPhysicalKeyState(BYTE keys[256])
+@@ -317,15 +319,34 @@
+   // RegisterHotKey alone does not prevent the OS from copying a full-screen image.
+   const bool printHandled = vkCode == VK_SNAPSHOT && consumePrintHotkey(keys, kf_up);
+ 
+-  // Still relay both edges to the DeskSkim action router. Windows should not
+-  // toggle its local lock for a registered hotkey or an opted-in remote gesture.
++  static const bool useLegacyCaps = [] {
++    bool valid = false;
++    const auto migrationBoot = qEnvironmentVariable("DESKSKIM_LEGACY_CAPS_BOOT").toLongLong(&valid);
++    const auto boot = QDateTime::currentMSecsSinceEpoch() - static_cast<qint64>(GetTickCount64());
++    // The keyboard driver uses its old map until the first restart after migration.
++    return valid && qAbs(boot - migrationBoot) < 120000;
++  }();
++  const bool legacyCaps = vkCode == VK_F16 && useLegacyCaps;
++  const auto modifiers = hotkeyModifiers(keys);
++  const bool boundCaps = vkCode == VK_CAPITAL && (g_capsHotkeys.load() & (1u << modifiers)) != 0;
++  if (!kf_up && !g_capsGestureKey && (vkCode == VK_CAPITAL || legacyCaps) && !boundCaps && modifiers == 0 &&
++      g_mode != kHOOK_DISABLE && g_capsGestureEnabled.load(std::memory_order_relaxed)) {
++    g_capsGestureKey = vkCode;
++  }
++  if (g_capsGestureKey == vkCode) {
++    // Normalize the legacy driver's F16 to the same physical Caps Lock event.
++    const auto capsScan = static_cast<LPARAM>(MapVirtualKey(VK_CAPITAL, MAPVK_VK_TO_VSC)) << 16;
++    PostThreadMessage(g_threadID, DESKFLOW_MSG_KEY, makeKeyMsg(VK_CAPITAL, 0, false),
++                      (lParam & ~0x01ff0000u) | capsScan);
++    if (kf_up)
++      g_capsGestureKey = 0;
++    return true;
++  }
+   bool capsHandled = false;
+   if (vkCode == VK_CAPITAL) {
+-    const bool bound = (g_capsHotkeys.load() & (1u << hotkeyModifiers(keys))) != 0;
+-    const bool remote = g_mode == kHOOK_RELAY_EVENTS && g_remoteCapsGesture.load(std::memory_order_relaxed);
+-    if (!kf_up && (bound || remote))
+-      g_capsGesturePress = true;
+-    capsHandled = kf_up ? std::exchange(g_capsGesturePress, false) : g_capsGesturePress;
++    if (!kf_up && boundCaps)
++      g_capsHotkeyPress = true;
++    capsHandled = kf_up ? std::exchange(g_capsHotkeyPress, false) : g_capsHotkeyPress;
+   }
+ 
+   // Update the physical state before ignoring a dead key release so it cannot remain down in the resync snapshot.
+--- a/src/lib/platform/MSWindowsHook.h
++++ b/src/lib/platform/MSWindowsHook.h
+@@ -63,7 +63,7 @@
+   void setMode(EHookMode mode);
+   void setPrintHotkey(UINT modifiers, bool registered);
+   void setCapsHotkey(UINT modifiers, bool registered);
+-  static void setRemoteCapsGesture(bool enabled);
++  static void setCapsGesture(bool enabled);
+ 
+   //! Copy the hook's physical key state; false until it has observed an event.
+   static bool getPhysicalKeyState(BYTE keys[256]);
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -551,6 +551,12 @@
+         m_server->hasInputGeneration(session) && socket->outputPending() < 4 * lockMessageBytes) {
+       const auto bytes = encodeKeyAction(action, QDateTime::currentMSecsSinceEpoch());
+       socket->write(bytes.constData(), bytes.size());
++      switch (action) {
++      case KeyAction::VoiceTap: LOG_DEBUG("sent listening toggle"); break;
++      case KeyAction::VoiceStart: LOG_DEBUG("sent listening start"); break;
++      case KeyAction::VoiceStop: LOG_DEBUG("sent listening stop"); break;
++      default: break;
++      }
+       break;
+     }
+   }
+@@ -573,6 +579,9 @@
+   primary.microphone = bool(m_audioSender);
+   primary.lock = true;
+   primary.ime = localKeys & keyActionIme;
++#ifdef Q_OS_WIN
++  primary.ime |= gestures && qEnvironmentVariableIntValue("DESKSKIM_ENABLE_CAPS_GESTURE") == 1;
++#endif
+   primary.voice = localKeys & keyActionVoice;
+   primary.lockState = m_lastLockResults.value("local").toString();
+   QJsonArray devices{primary.toJson()};
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -123,20 +123,14 @@
+       m_clientListener->startCapture();
+   });
+   m_events->addHandler(EventTypes::ServerToggleIme, m_inputFilter, [this](const auto &) {
+-    if (m_active == m_primaryClient) {
+-      if ((deskskim::enabledKeyActions() & deskskim::keyActionIme) &&
+-          !deskskim::applyDesktopKeyAction(deskskim::KeyAction::ImeToggle))
+-        LOG_WARN("DeskSkim local IME switch unavailable");
+-    } else if (m_clientListener) {
+-      m_clientListener->sendKeyAction(deskskim::KeyAction::ImeToggle, activeInputGeneration());
+-    }
++    dispatchKeyActions({{deskskim::KeyAction::ImeToggle, keyActionTarget(m_active)}});
+   });
+   if (qEnvironmentVariableIntValue("DESKSKIM_KEY_GESTURES") == 1) {
+     m_keyActionTimer = m_events->newTimer(0.025, nullptr);
+     m_events->addHandler(EventTypes::Timer, m_keyActionTimer, [this](const auto &) {
+       const auto target = keyActionTarget(m_active);
+ #ifdef _WIN32
+-      MSWindowsHook::setRemoteCapsGesture(!m_keyboardBroadcasting && target.ime);
++      MSWindowsHook::setCapsGesture(!m_keyboardBroadcasting && target.ime);
+ #endif
+       dispatchKeyActions(m_keyActions.tick(target, std::chrono::steady_clock::now()));
+     });
+@@ -212,7 +206,7 @@
+   m_events->removeHandler(ServerToggleIme, m_inputFilter);
+   if (m_keyActionTimer) {
+ #ifdef _WIN32
+-    MSWindowsHook::setRemoteCapsGesture(false);
++    MSWindowsHook::setCapsGesture(false);
+ #endif
+     dispatchKeyActions(m_keyActions.focusChanged({}));
+     m_events->removeHandlers(m_keyActionTimer);
+@@ -606,7 +600,7 @@
+     const auto keyTarget = keyActionTarget(dst);
+ #ifdef _WIN32
+     if (m_keyActionTimer)
+-      MSWindowsHook::setRemoteCapsGesture(!m_keyboardBroadcasting && keyTarget.ime);
++      MSWindowsHook::setCapsGesture(!m_keyboardBroadcasting && keyTarget.ime);
+ #endif
+     dispatchKeyActions(m_keyActions.focusChanged(keyTarget));
+     // cut over
+@@ -1681,8 +1675,12 @@
+   const auto capabilities = m_clientListener && !session.isNull() ? m_clientListener->keyCapabilities(session) : 0;
+   const bool caps = !qEnvironmentVariableIsSet("DESKSKIM_ENABLE_CAPS_GESTURE") ||
+                     qEnvironmentVariableIntValue("DESKSKIM_ENABLE_CAPS_GESTURE") == 1;
+-  return {session, client == m_primaryClient, caps && bool(capabilities & deskskim::keyActionIme),
+-          bool(capabilities & deskskim::keyActionVoice)};
++  const bool local = client == m_primaryClient;
++  bool canSwitchIme = bool(capabilities & deskskim::keyActionIme);
++#ifdef Q_OS_WIN
++  canSwitchIme |= local;
++#endif
++  return {session, local, caps && canSwitchIme, bool(capabilities & deskskim::keyActionVoice)};
+ }
+ 
+ void Server::dispatchKeyActions(const std::vector<deskskim::KeyActionEvent> &events)
+@@ -1690,7 +1688,10 @@
+   using deskskim::KeyAction;
+   for (const auto &event : events) {
+     if (event.action >= KeyAction::ImeToggle) {
+-      if (m_clientListener)
++      if (event.target.local && event.action == KeyAction::ImeToggle) {
++        if (!deskskim::applyDesktopKeyAction(KeyAction::ImeToggle))
++          LOG_WARN("DeskSkim local IME switch unavailable");
++      } else if (m_clientListener)
+         m_clientListener->sendKeyAction(event.action, event.target.session);
+       continue;
+     }

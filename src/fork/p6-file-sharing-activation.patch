@@ -1,0 +1,91 @@
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -73,6 +73,7 @@
+     return m_coreProcess.mode();
+   }
+   void open();
++  void openFileSharing();
+   ServerConfig &serverConfig()
+   {
+     return m_serverConfig;
+@@ -138,7 +139,6 @@
+   void saveSettings() const;
+   void showConfigureServer(const QString &message, bool shortcuts = false);
+   void openWorkbench();
+-  void openFileSharing();
+   void setProductRole(CoreMode role);
+   void setProductAddress(const QString &address);
+   void configureProductSession();
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -389,9 +389,18 @@
+   connect(&m_versionChecker, &VersionChecker::updateFound, m_statusBar, &StatusBar::updateFound);
+ 
+   connect(m_guiDupeChecker, &QLocalServer::newConnection, this, [this] {
+-    while (auto *socket = m_guiDupeChecker->nextPendingConnection())
+-      socket->deleteLater();
+     showAndActivate();
++    while (auto *socket = m_guiDupeChecker->nextPendingConnection()) {
++      const auto readActivation = [this, socket] {
++        if (socket->canReadLine() && socket->readLine() == "file-sharing\n")
++          openFileSharing();
++      };
++      connect(socket, &QLocalSocket::readyRead, this, readActivation);
++      connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
++      readActivation();
++      if (socket->state() == QLocalSocket::UnconnectedState)
++        socket->deleteLater();
++    }
+   });
+ 
+   connect(ui->btnEditName, &QPushButton::clicked, this, &MainWindow::showHostNameEditor);
+--- a/src/apps/deskflow-gui/deskflow-gui.cpp
++++ b/src/apps/deskflow-gui/deskflow-gui.cpp
+@@ -68,12 +68,14 @@
+   auto helpOption = QCommandLineOption({"h", "help"}, "Display Help on the command line");
+   auto versionOption = QCommandLineOption({"v", "version"}, "Display version information");
+   auto resetOption = QCommandLineOption("reset", "Reset all settings");
++  auto filesOption = QCommandLineOption("file-sharing", "Open the file sharing window");
+ 
+   QCommandLineParser parser;
+   parser.setSingleDashWordOptionMode(QCommandLineParser::ParseAsLongOptions);
+   parser.addOption(helpOption);
+   parser.addOption(versionOption);
+   parser.addOption(resetOption);
++  parser.addOption(filesOption);
+   parser.parse(QCoreApplication::arguments());
+ 
+   if (!parser.errorText().isEmpty()) {
+@@ -114,12 +116,21 @@
+ 
+   const bool firstInstance = sharedMemory.create(1);
+ #endif
++  const bool openFiles = parser.isSet(filesOption);
+   if (!firstInstance) {
+     // Ping the running instance to have it show itself
+     QLocalSocket socket;
+     const auto activateInstance = [&](int timeout) {
+-      socket.connectToServer(shmId, QLocalSocket::ReadOnly);
+-      return socket.state() == QLocalSocket::ConnectedState || socket.waitForConnected(timeout);
++      socket.connectToServer(shmId, QLocalSocket::WriteOnly);
++      if (socket.state() != QLocalSocket::ConnectedState && !socket.waitForConnected(timeout))
++        return false;
++      if (openFiles) {
++        socket.write("file-sharing\n");
++        socket.flush();
++        if (socket.bytesToWrite() > 0 && !socket.waitForBytesWritten(200))
++          return false;
++      }
++      return true;
+     };
+ #ifdef Q_OS_MACOS
+     // The first launch can hold the lock before the main window creates its activation socket.
+@@ -155,6 +166,8 @@
+ 
+   MainWindow mainWindow;
+   mainWindow.open();
++  if (openFiles)
++    mainWindow.openFileSharing();
+ 
+   return QApplication::exec();
+ }

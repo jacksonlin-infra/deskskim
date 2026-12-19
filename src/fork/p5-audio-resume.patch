@@ -1,0 +1,87 @@
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -406,6 +406,8 @@
+     const auto type = command.type == AudioRouteCommand::Type::Prepare ? AudioMessage::Prepare : AudioMessage::Stop;
+     const auto bytes = encodeAudioControl({type, {command.route, 0}});
+     socket->write(bytes.constData(), bytes.size());
++    if (type == AudioMessage::Prepare)
++      m_extensions.at(socket).latestAudioRoute = command.route.generation;
+     LOG_DEBUG("audio route %s generation %llu", type == AudioMessage::Prepare ? "prepare" : "stop",
+               static_cast<unsigned long long>(command.route.generation));
+   }
+@@ -430,12 +432,14 @@
+       return false;
+     const auto now = std::chrono::steady_clock::now();
+     if (frame->type == AudioMessage::Ready) {
+-      if (audioSocket(channel.generation, AudioStream::Media))
+-        m_audioSender->ready(frame->grant, now);
++      if (audioSocket(channel.generation, AudioStream::Media) && m_audioSender->ready(frame->grant, now))
++        channel.audioAvailability.ready();
+     } else if (frame->type == AudioMessage::Suspended) {
+-      channel.audioSuspended = true;
+-      updateAudio();
+-      sendAudioCommands(m_audioSender->stopped(frame->grant.route, now));
++      if (channel.latestAudioRoute == frame->grant.route.generation) {
++        channel.audioAvailability.suspend(now);
++        updateAudio();
++        sendAudioCommands(m_audioSender->stopped(frame->grant.route, now));
++      }
+     } else if (frame->type == AudioMessage::Stopped) {
+       sendAudioCommands(m_audioSender->stopped(frame->grant.route, now));
+     } else {
+@@ -481,7 +485,7 @@
+     m_fixedAudioTargetName.clear();
+   }
+   if (control && (mode == Mode::Follow || mode == Mode::FixCurrent))
+-    m_extensions.at(control).audioSuspended = false;
++    m_extensions.at(control).audioAvailability.retryNow(std::chrono::steady_clock::now());
+   if (mode != Mode::Pause || m_microphoneMode != Mode::Off)
+     m_microphoneMode = mode;
+   updateAudio();
+@@ -509,11 +513,14 @@
+   const auto target = fixed ? m_fixedAudioTarget : focus;
+   auto *media = audioSocket(target, AudioStream::Media);
+   auto *control = audioSocket(target, AudioStream::Control);
+-  const bool online = sending && media && control && !m_extensions.at(control).audioSuspended;
++  const bool canPrepare = sending && media && control && m_extensions.at(control).audioAvailability.canPrepare(now);
++  // A suspended receiver may be probed again. The capture device stays idle
++  // and the sender cannot send frames until the receiver grants a fresh lease.
++  const bool online = canPrepare && !m_extensions.at(control).audioAvailability.suspended();
+   m_captureActive = online || (paused && m_captureActive);
+-  const AudioPeer peer{target, online, online};
++  const AudioPeer peer{target, canPrepare, canPrepare};
+   const auto mode = paused ? AudioMode::Paused : fixed ? AudioMode::Fixed : AudioMode::FollowFocus;
+-  sendAudioCommands(m_audioSender->select({m_captureActive, mode, peer, peer}, now));
++  sendAudioCommands(m_audioSender->select({canPrepare || m_captureActive, mode, peer, peer}, now));
+   if (m_syntheticAudio && m_captureActive)
+     m_audioSender->captureSynthetic(m_audioSample, now);
+ #ifdef Q_OS_WIN
+@@ -607,7 +614,7 @@
+       }
+       auto *control = audioSocket(generation, AudioStream::Control);
+       device.microphone = m_audioSender && control && audioSocket(generation, AudioStream::Media);
+-      device.audioSuspended = device.microphone && m_extensions.at(control).audioSuspended;
++      device.audioSuspended = device.microphone && m_extensions.at(control).audioAvailability.suspended();
+       device.receivingAudio = device.microphone && !device.audioSuspended && m_audioSender->sendingTo(generation, now);
+     }
+     device.lockState = lockResults.value(peer.name).toString();
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -12,6 +12,7 @@
+ #include "server/Config.h"
+ 
+ #include "net/KeyAction.h"
++#include "net/AudioReceiverAvailability.h"
+ 
+ #include <QDeadlineTimer>
+ #include <QJsonObject>
+@@ -147,7 +148,8 @@
+     std::unique_ptr<deskskim::ClipboardSocket> clipboard;
+     bool supportsCapture = false;
+     std::optional<deskskim::AudioStream> audio;
+-    bool audioSuspended = false;
++    deskskim::AudioReceiverAvailability audioAvailability;
++    quint64 latestAudioRoute = 0;
+     bool lock = false;
+     quint32 keyCapabilities = 0;
+   };

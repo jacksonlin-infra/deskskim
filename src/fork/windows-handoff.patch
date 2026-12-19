@@ -1,0 +1,39 @@
+--- a/src/lib/platform/MSWindowsComputer.cpp
++++ b/src/lib/platform/MSWindowsComputer.cpp
+@@ -279,6 +279,9 @@
+
+ void MSWindowsComputer::leave()
+ {
++  if (m_isPrimary)
++    m_hook.setMode(kHOOK_RELAY_EVENTS);
++
+   // get keyboard layout of foreground window.  we'll use this
+   // keyboard layout for translating keys sent to clients.
+   m_keyLayout = AppUtilWindows::instance().getCurrentKeyboardLayout();
+@@ -291,19 +294,20 @@
+
+   if (m_isPrimary) {
+     LOG_VERBOSE("centering cursor on leave: %+d, %+d", m_xCenter, m_yCenter);
+-    warpCursor(m_xCenter, m_yCenter);
++    warpCursorNoFlush(m_xCenter, m_yCenter);
++    // The cursor warp invalidates pending motion. Keys, buttons and wheel
++    // events after the edge crossing still belong to the new screen.
++    MSG msg;
++    while (PeekMessage(&msg, nullptr, DESKFLOW_MSG_MOUSE_MOVE, DESKFLOW_MSG_PRE_WARP, PM_REMOVE)) {
++    }
++    saveMousePosition(m_xCenter, m_yCenter);
+
+     // disable special key sequences on win95 family
+     enableSpecialKeys(false);
+-
+-    // all messages prior to now are invalid
+-    nextMark();
+
+     // remember the modifier state.  this is the modifier state
+     // reflected in the internal keyboard state.
+     m_keyState->saveModifiers();
+-
+-    m_hook.setMode(kHOOK_RELAY_EVENTS);
+
+     m_primaryKeyDownList.clear();
+     for (KeyButton i = 0; i < IKeyState::s_numButtons; ++i) {

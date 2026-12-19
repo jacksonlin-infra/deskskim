@@ -1,0 +1,1154 @@
+--- a/src/lib/common/I18N.cpp
++++ b/src/lib/common/I18N.cpp
+@@ -84,7 +84,8 @@
+ 
+   if (Settings::value(Settings::Core::Language).toString().isEmpty()) {
+     auto appTranslator = new QTranslator(this);
+-    if (appTranslator->load(QLocale(), kAppId, s_prefix, m_appTrPath)) {
++    if (appTranslator->load(QLocale(), kAppId, s_prefix, m_appTrPath) ||
++        appTranslator->load(QStringLiteral("%1_en").arg(kAppId), m_appTrPath)) {
+       m_currentTranslations.append(appTranslator);
+       QCoreApplication::installTranslator(appTranslator);
+     }
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -129,7 +129,7 @@
+ qt_add_resources(${target} deskskim_product
+   PREFIX "/deskskim/product"
+   BASE "${CMAKE_CURRENT_SOURCE_DIR}/product"
+-  FILES product/app-icon.png
++  FILES product/app-icon.png product/menu-arrow.svg
+ )
+ 
+ if(WIN32)
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -26,6 +26,7 @@
+ #include <QCoreApplication>
+ #include <QDir>
+ #include <QFile>
++#include <QJsonArray>
+ #include <QJsonDocument>
+ #include <QJsonObject>
+ #include <QMetaEnum>
+@@ -788,6 +789,12 @@
+     Q_EMIT layoutTrialState(args);
+   } else if (command == "extensionChannel") {
+     Q_EMIT logLine(tr("Extension channel: %1").arg(args));
++  } else if (command == "focusChanged" && m_mode == Settings::CoreMode::Server) {
++    const auto pair = QJsonDocument::fromJson(QByteArray::fromBase64(args.toLatin1())).array();
++    if (pair.size() == 2) Q_EMIT focusChanged(pair.at(0).toString(), pair.at(1).toString());
++  } else if (command == "verifiedDevice") {
++    if (args.size() > 65 && args.size() <= 320 && args.at(64) == u' ')
++      Q_EMIT verifiedDevice(args.left(64), args.mid(65));
+   } else if (command == "peerFingerprint") {
+     Q_EMIT peerFingerprint(args);
+   } else if (command == "missingKeyboardLayouts") {
+--- a/src/lib/gui/core/CoreProcess.h
++++ b/src/lib/gui/core/CoreProcess.h
+@@ -103,6 +103,8 @@
+   void unrecognisedClient(const QString &clientName);
+   void connectionRefused(deskflow::core::ConnectionRefusal reason);
+   void retryIn(int seconds);
++  void focusChanged(const QString &previous, const QString &next);
++  void verifiedDevice(const QString &id, const QString &name);
+   void peerFingerprint(const QString &fingerprint);
+   void missingKeyboardLayouts(const QString &layouts);
+ 
+--- a/src/lib/gui/dialogs/FingerprintDialog.cpp
++++ b/src/lib/gui/dialogs/FingerprintDialog.cpp
+@@ -54,27 +54,38 @@
+ 
+     const auto code = isServer ? Fingerprint::pairingCode(localFingerprint, remoteFingerprint)
+                                : Fingerprint::pairingCode(remoteFingerprint, localFingerprint);
+-    const auto body = code.isEmpty()
+-                          ? tr("Compare the full fingerprints on both devices before approving.")
+-                          : tr("Pairing code %1\nCompare this code on both devices before approving.").arg(code);
+-
+-    if (isServer) {
+-      setWindowTitle(tr("New client connecting"));
+-      m_lblHeader->setText(body);
+-      m_lblFooter->setText(tr("\nTrust client and allow connection?\n"));
+-    } else {
+-      setWindowTitle(tr("Connecting to a new server"));
+-      m_lblHeader->setText(body);
+-      m_lblFooter->setText(tr("\nDo you want to connect to the server?\n"));
+-    }
+-
+-    m_buttonBox->addButton(QDialogButtonBox::Yes);
+-    m_buttonBox->addButton(QDialogButtonBox::No);
++    setWindowTitle(tr("核对设备"));
++    m_localPreview->toggleMode(true);
++    m_remotePreview->toggleMode(true);
++    m_localPreview->hide();
++    m_remotePreview->hide();
++    m_lblHeader->setText(code.isEmpty() ? tr("无法核对本次连接，请取消并重新连接。") : code);
++    QFont codeFont = m_lblHeader->font();
++    codeFont.setPointSize(20);
++    codeFont.setBold(true);
++    m_lblHeader->setFont(codeFont);
++    m_lblFooter->setText(tr("查看另一台电脑。两边的三组字符都相同，才允许连接。"));
++    m_lblFooter->setWordWrap(true);
++    m_buttonBox->addButton(QDialogButtonBox::Yes)->setText(tr("一致，允许连接"));
++    m_buttonBox->button(QDialogButtonBox::Yes)->setEnabled(!code.isEmpty());
++    m_buttonBox->addButton(QDialogButtonBox::No)->setText(tr("取消"));
+     m_buttonBox->button(QDialogButtonBox::No)->setFocus();
+     connect(m_buttonBox->button(QDialogButtonBox::No), &QPushButton::clicked, this, &QDialog::reject);
+     connect(m_buttonBox->button(QDialogButtonBox::Yes), &QPushButton::clicked, this, &QDialog::accept);
+   }
+ 
++  if (!localMode) {
++    auto *details = m_buttonBox->button(QDialogButtonBox::Help);
++    details->setText(tr("技术详情"));
++    details->setCheckable(true);
++    connect(details, &QPushButton::toggled, this, [this](bool show) {
++      m_localPreview->setVisible(show);
++      m_remotePreview->setVisible(show);
++      adjustSize();
++    });
++    adjustSize();
++    return;
++  }
+   updateModeButton(false);
+   m_buttonBox->button(QDialogButtonBox::Help)->setCheckable(true);
+   m_buttonBox->button(QDialogButtonBox::Help)->setIcon(QIcon());
+--- a/src/lib/gui/dialogs/ServerConfigDialog.cpp
++++ b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+@@ -162,7 +162,16 @@
+ 
+ void ServerConfigDialog::showHotkeys()
+ {
++  ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabComputers), false);
++  ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabAdvanced), false);
+   ui->tabWidget->setCurrentWidget(ui->tabHotkeys);
++}
++
++void ServerConfigDialog::showAdvanced()
++{
++  ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabComputers), false);
++  ui->tabWidget->setTabVisible(ui->tabWidget->indexOf(ui->tabHotkeys), false);
++  ui->tabWidget->setCurrentWidget(ui->tabAdvanced);
+ }
+ 
+ bool ServerConfigDialog::isNewHotkey(const Hotkey &hotkey, int originalRow)
+--- a/src/lib/gui/dialogs/ServerConfigDialog.h
++++ b/src/lib/gui/dialogs/ServerConfigDialog.h
+@@ -30,6 +30,7 @@
+   ~ServerConfigDialog() override;
+   bool addClient(const QString &clientName);
+   void showHotkeys();
++  void showAdvanced();
+   void message(const QString &message)
+   {
+     m_message = message;
+--- a/src/lib/gui/dialogs/SettingsDialog.cpp
++++ b/src/lib/gui/dialogs/SettingsDialog.cpp
+@@ -347,6 +347,7 @@
+   ui->widgetTlsCert->setEnabled(enabled);
+   ui->btnTlsRegenCert->setEnabled(enabled);
+   ui->cbAuthenticatedClipboard->setEnabled(enabled && ui->cbRequireClientCert->isChecked());
++  ui->cbRequireClientCert->setVisible(!isClientMode());
+   ui->cbRequireClientCert->setEnabled(enabled && !isClientMode());
+ }
+ 
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "MainWindow.h"
+ 
++#include "common/I18N.h"
+ #include "product/ProductSettings.h"
+ #include "product/ProductView.h"
+ #include "product/SessionMonitor.h"
+@@ -183,6 +184,37 @@
+   });
+   m_product = new ProductView(*this);
+   setCentralWidget(m_product);
++  auto rebuildView = [this] {
++    QTimer::singleShot(0, this, [this] {
++      const auto page = m_product->currentPage();
++      auto *previous = takeCentralWidget();
++      m_product = new ProductView(*this, m_product);
++      setCentralWidget(m_product);
++      m_product->restorePage(page);
++      previous->deleteLater();
++      updateText();
++    });
++  };
++  connect(I18N::instance(), &I18N::languageChanged, this, [this, rebuildView] {
++    if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
++      connect(dialog, &QDialog::finished, this, rebuildView, Qt::SingleShotConnection);
++    } else {
++      rebuildView();
++    }
++  });
++  connect(&m_coreProcess, &CoreProcess::focusChanged, this, [this](const QString &previous, const QString &next) {
++    if (m_product) m_product->recordEvent("focus", next, previous);
++  });
++  connect(&m_coreProcess, &CoreProcess::verifiedDevice, this, [this](const QString &id, const QString &name) {
++    const Fingerprint fp{QCryptographicHash::Sha256, QByteArray::fromHex(id.toLatin1())};
++    FingerprintDatabase db;
++    if (coreMode() != CoreMode::Server || !db.read(trustedFingerprintDatabase()) || !db.isTrusted(fp)) return;
++    auto names = Settings::value("deskskimProduct/pairedClients").toMap();
++    if (names.value(id).toString() == name) return;
++    names.insert(id, name);
++    Settings::setValue("deskskimProduct/pairedClients", names);
++    m_product->refresh();
++  });
+   m_logDock->hide();
+   m_statusBar->hide();
+   setMinimumSize(710, 510);
+@@ -293,7 +325,9 @@
+   connect(m_actionQuit, &QAction::triggered, this, &MainWindow::close);
+   connect(m_actionTrayQuit, &QAction::triggered, this, &MainWindow::close);
+   connect(m_actionRestore, &QAction::triggered, this, &MainWindow::showAndActivate);
+-  connect(m_actionSettings, &QAction::triggered, this, &MainWindow::openSettings);
++  connect(m_actionSettings, &QAction::triggered, this, [this] {
++    if (m_product) { showAndActivate(); m_product->showSettings(); } else openSettings();
++  });
+   connect(m_actionExtensionChannel, &QAction::toggled, this, [this](bool enabled) {
+     Settings::setValue(Settings::Security::ExtensionChannel, enabled);
+     if (m_coreProcess.isStarted())
+@@ -710,11 +744,15 @@
+ 
+ void MainWindow::serverConnectionConfigureClient(const QString &clientName)
+ {
++  if (m_product) {
++    m_product->addScreen(clientName);
++    m_product->showDevices();
++    return;
++  }
+   m_serverConfigDialogVisible = true;
+   ServerConfigDialog dialog(this, m_serverConfig);
+-  if (dialog.addClient(clientName) && dialog.exec() == QDialog::Accepted) {
++  if (dialog.addClient(clientName) && dialog.exec() == QDialog::Accepted)
+     m_coreProcess.restart();
+-  }
+   m_serverConfigDialogVisible = false;
+ }
+ 
+@@ -746,9 +784,9 @@
+   m_menuFile->addAction(m_actionQuit);
+ 
+   m_menuEdit->addAction(m_actionSettings);
+-  m_menuEdit->addAction(m_actionExtensionChannel);
++
+   m_menuEdit->addAction(m_actionRevokeTrust);
+-  m_menuEdit->addAction(tr("图片剪贴板…"), this, [this] {
++  auto *clipboard = m_menuEdit->addAction(tr("图片剪贴板…"), this, [this] {
+     const QString program = QCoreApplication::applicationDirPath() + QStringLiteral("/deskskim-clipboard")
+ #ifdef Q_OS_WIN
+                             + QStringLiteral(".exe")
+@@ -760,7 +798,9 @@
+ 
+ 
+   m_menuView->addAction(m_logDock->toggleViewAction());
+-  m_menuView->addAction(tr("设备工作台…"), this, &MainWindow::openWorkbench);
++  auto *devices = m_menuView->addAction(tr("设备工作台…"), this, &MainWindow::openWorkbench);
++  connect(m_menuEdit, &QMenu::aboutToShow, this, [this, clipboard] { clipboard->setText(tr("图片剪贴板…")); });
++  connect(m_menuView, &QMenu::aboutToShow, this, [this, devices] { devices->setText(tr("设备工作台…")); });
+ 
+   m_menuHelp->addAction(m_actionAbout);
+   m_menuHelp->addAction(m_actionShowHelp);
+@@ -794,6 +834,23 @@
+     stopAudio->setEnabled(controls && m_workbenchSnapshot.value("microphoneMode").toString() != "unavailable");
+     returnPrimary->setEnabled(controls);
+   });
++  auto *local = trayMenu->addAction(tr("本机授权"), this, [this] { if (m_product) { showAndActivate(); m_product->editDevicePermissions(); } });
++  auto *logs = trayMenu->addAction(tr("诊断与记录"), this, [this] { if (m_product) { showAndActivate(); m_product->showDiagnostics(); } });
++  trayMenu->insertAction(m_actionTrayQuit, local);
++  trayMenu->insertAction(m_actionTrayQuit, logs);
++  connect(trayMenu, &QMenu::aboutToShow, this, [this, workbench, stopAudio, returnPrimary, local, logs] {
++    const bool host = coreMode() == CoreMode::Server;
++    workbench->setText(host ? tr("设备与布局") : tr("连接主控"));
++    stopAudio->setText(tr("停止发送麦克风"));
++    returnPrimary->setText(tr("返回主控"));
++    local->setText(tr("本机授权"));
++    logs->setText(tr("诊断与记录"));
++    stopAudio->setVisible(host);
++    returnPrimary->setVisible(host);
++    local->setVisible(!host);
++    m_actionStartCore->setText(host ? tr("启动共享") : tr("连接主控"));
++    m_actionStopCore->setText(host ? tr("停止共享") : tr("断开连接"));
++  });
+   trayMenu->insertSeparator(m_actionTrayQuit);
+   m_trayIcon->setContextMenu(trayMenu);
+ 
+@@ -837,29 +894,7 @@
+ 
+ void MainWindow::setTrayIcon()
+ {
+-  if (!Settings::value(Settings::Gui::SymbolicTrayIcon).toBool()) {
+-    m_trayIcon->setIcon(ProductView::applicationIcon());
+-    return;
+-  }
+-  static const auto fallbackPath = QStringLiteral(":/icons/deskflow-%1/apps/64/%2.svg");
+-
+-  QString themeIcon = kRevFqdnName;
+-  themeIcon.append(QStringLiteral("-symbolic"));
+-
+-  if (deskflow::platform::isWindows()) {
+-    QSettings settings(
+-        QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+-        QSettings::NativeFormat
+-    );
+-    const QString theme = settings.value(QStringLiteral("SystemUsesLightTheme"), 1).toBool() ? QStringLiteral("light")
+-                                                                                             : QStringLiteral("dark");
+-    m_trayIcon->setIcon(QIcon(fallbackPath.arg(theme, themeIcon)));
+-    return;
+-  }
+-
+-  auto icon = QIcon::fromTheme(themeIcon, QIcon(fallbackPath.arg(iconMode(), themeIcon)));
+-  icon.setIsMask(true);
+-  m_trayIcon->setIcon(icon);
++  m_trayIcon->setIcon(ProductView::trayIcon(Settings::value(Settings::Gui::SymbolicTrayIcon).toBool()));
+ }
+ 
+ void MainWindow::handleLogLine(const QString &line)
+@@ -989,7 +1024,8 @@
+   auto mode = isClient ? FingerprintDialogMode::Client : FingerprintDialogMode::Server;
+   FingerprintDialog fingerprintDialog(this, m_fingerprint, mode, sha256);
+ 
+-  if (fingerprintDialog.exec() == QDialog::Accepted) {
++  const auto result = fingerprintDialog.exec();
++  if (result == QDialog::Accepted) {
+     if (role != m_coreProcess.mode() || path != trustedFingerprintDatabase())
+       return;
+     if (!FingerprintDatabase::updateTrusted(path, sha256, true)) {
+@@ -997,7 +1033,11 @@
+       m_coreProcess.stop();
+       return;
+     }
++    if (m_product) m_product->recordEvent("paired");
+     if (isClient) {
++      auto names = Settings::value("deskskimProduct/pairedHosts").toMap();
++      names.insert(sha256Text, Settings::value(Settings::Client::RemoteHost));
++      Settings::setValue("deskskimProduct/pairedHosts", names);
+       m_checkedServers.removeAll(sha256Text);
+       m_coreProcess.start();
+     } else {
+@@ -1015,8 +1055,14 @@
+ 
+   const auto title = tr("Revoke device trust");
+   QStringList entries;
+-  for (const auto &fingerprint : db.fingerprints())
+-    entries.append(fingerprint.toDbLine());
++  const auto key = role == CoreMode::Server ? "deskskimProduct/pairedClients" : "deskskimProduct/pairedHosts";
++  auto names = Settings::value(key).toMap();
++  const auto trusted = db.fingerprints();
++  for (const auto &fingerprint : trusted) {
++    const auto id = QString::fromLatin1(fingerprint.data.toHex());
++    const auto name = names.value(id).toString();
++    entries.append(tr("%1 · %2").arg(entries.size() + 1).arg(name.isEmpty() ? tr("尚未识别的设备") : name));
++  }
+ 
+   if (entries.isEmpty()) {
+     QMessageBox::information(this, title, tr("No trusted devices for the current role."));
+@@ -1025,17 +1071,21 @@
+ 
+   bool accepted = false;
+   const auto selected = QInputDialog::getItem(
+-      this, title, tr("Select a device fingerprint. Revoking trust stops sharing."), entries, 0, false, &accepted
++      this, title, tr("选择要移除的设备。撤销配对会停止当前共享。"), entries, 0, false, &accepted
+   );
+   if (!accepted || role != m_coreProcess.mode() || path != trustedFingerprintDatabase())
+     return;
+ 
+-  const auto fingerprint = Fingerprint::fromDbLine(selected);
++  const auto fingerprint = trusted.at(entries.indexOf(selected));
+   if (!FingerprintDatabase::updateTrusted(path, fingerprint, false)) {
+     QMessageBox::warning(this, title, tr("Could not save the trust change."));
+     return;
+   }
+ 
++  const auto id = QString::fromLatin1(fingerprint.data.toHex());
++  const auto name = names.take(id).toString();
++  Settings::setValue(key, names);
++  if (m_product) { m_product->recordEvent("revoked", name); m_product->refresh(); }
+   m_checkedServers.removeAll(QString::fromLatin1(fingerprint.data.toHex()));
+   m_checkedClients.removeAll(QString::fromLatin1(fingerprint.data.toHex()));
+   if (m_coreProcess.processState() != deskflow::core::ProcessState::Stopped)
+@@ -1311,6 +1361,8 @@
+   ServerConfigDialog dialog((shortcuts && m_workbench) ? static_cast<QWidget *>(m_workbench) : this, serverConfig());
+   if (shortcuts)
+     dialog.showHotkeys();
++  else if (m_product)
++    dialog.showAdvanced();
+   m_serverConfigDialogVisible = true;
+   const auto result = dialog.exec();
+   m_serverConfigDialogVisible = false;
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -31,6 +31,7 @@
+ #include <algorithm>
+ #include <array>
+ #endif
++#include <QJsonArray>
+ #include <QJsonDocument>
+ #include <QJsonObject>
+ 
+@@ -313,6 +314,15 @@
+     handleClientDisconnected(client);
+   });
+ 
++  const auto *stream = client->getStream();
++  if (const auto *filter = dynamic_cast<const PacketStreamFilter *>(stream))
++    stream = filter->getStream();
++  if (const auto *secure = dynamic_cast<const SecureSocket *>(stream); secure && secure->verifiedPeer().isValid()) {
++    const auto name = QString::fromStdString(client->getName());
++    ipcSendToClient("verifiedDevice", QString::fromLatin1(secure->verifiedPeer().data.toHex()) +
++                                      QLatin1Char(' ') + name);
++  }
++
+   // name must be in our configuration
+   if (!m_config->isComputer(client->getName())) {
+     LOG_WARN("unrecognised client name \"%s\", check server config", client->getName().c_str());
+@@ -600,7 +610,10 @@
+ #endif
+     dispatchKeyActions(m_keyActions.focusChanged(keyTarget));
+     // cut over
++    const auto previousScreen = QString::fromStdString(getName(m_active));
+     m_active = dst;
++    const QJsonArray transition{previousScreen, QString::fromStdString(getName(dst))};
++    ipcSendToClient("focusChanged", QString::fromLatin1(QJsonDocument(transition).toJson(QJsonDocument::Compact).toBase64()));
+ 
+     // increment enter sequence number
+     ++m_seqNum;
+--- a/translations/CMakeLists.txt
++++ b/translations/CMakeLists.txt
+@@ -20,10 +20,15 @@
+ endif()
+ 
+ # English will have only plurals
+-qt_create_translation(TRS ${CMAKE_SOURCE_DIR}/src ${CMAKE_PROJECT_NAME}_en.ts OPTIONS -pluralonly ${TR_OPTIONS})
++qt_add_translation(TRS ${CMAKE_PROJECT_NAME}_en.ts)
+ 
+ # Other languages contain the full set of strings.
+-qt_create_translation(TRS ${CMAKE_SOURCE_DIR}/src ${${CMAKE_PROJECT_NAME}_TRS} OPTIONS ${TR_OPTIONS})
++option(UPDATE_TRANSLATIONS "Refresh TS catalogs from application sources" OFF)
++if(UPDATE_TRANSLATIONS)
++  qt_create_translation(TRS ${CMAKE_SOURCE_DIR}/src ${${CMAKE_PROJECT_NAME}_TRS} OPTIONS ${TR_OPTIONS})
++else()
++  qt_add_translation(TRS ${${CMAKE_PROJECT_NAME}_TRS})
++endif()
+ 
+ #ensure that the targets are built always
+ add_custom_target(app_translations ALL DEPENDS ${TRS})
+--- a/translations/deskskim_zh_CN.ts
++++ b/translations/deskskim_zh_CN.ts
+@@ -139,197 +139,197 @@
+     <name>ClientConfigDialog</name>
+     <message>
+         <source>Client Configuration</source>
+-        <translation type="unfinished">客户端配置</translation>
++        <translation>被控端设置</translation>
+     </message>
+     <message>
+         <source>Use server&apos;s keyboard language on this computer</source>
+-        <translation type="unfinished">在此计算机上使用服务器的键盘语言</translation>
++        <translation>使用主控的键盘布局</translation>
+     </message>
+     <message>
+         <source>Scroll Modifiers</source>
+-        <translation type="unfinished">滚动修饰符</translation>
++        <translation>滚轮设置</translation>
+     </message>
+     <message>
+         <source>Invert</source>
+-        <translation type="unfinished">倒置</translation>
++        <translation>反转</translation>
+     </message>
+     <message>
+         <source>Horizontal Scroll</source>
+-        <translation type="unfinished">水平滚动</translation>
++        <translation>水平滚动</translation>
+     </message>
+     <message>
+         <source>Vertical Scroll</source>
+-        <translation type="unfinished">垂直滚动</translation>
++        <translation>垂直滚动</translation>
+     </message>
+     <message>
+         <source>Scale</source>
+-        <translation type="unfinished">规模</translation>
++        <translation>倍率</translation>
+     </message>
+     <message>
+         <source>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Allow the client to slow the rate it attempts to reconnect to the server when connections attempts are failing. The delay between connection attempts will  start at 1 second intervals and can be a maxium of 5 minutes between connection attempts.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</source>
+-        <translation type="unfinished">&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;允许客户端在连接尝试失败时，降低其重连服务器的频率。连接尝试之间的间隔将从 1 秒开始，最长可达 5 分钟。&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</translation>
++        <translation>连接失败后逐步延长重试间隔，从 1 秒增加到最多 5 分钟。</translation>
+     </message>
+     <message>
+         <source>Use dynamic reconnection time based on connection attempts</source>
+-        <translation type="unfinished">根据连接尝试次数，采用动态重连时间</translation>
++        <translation>按失败次数调整重连间隔</translation>
+     </message>
+ </context>
+ <context>
+     <name>ComputerSettingsDialog</name>
+     <message>
+         <source>Computer settings</source>
+-        <translation type="unfinished">计算机设置</translation>
++        <translation>设备设置</translation>
+     </message>
+     <message>
+         <source>Computer Info</source>
+-        <translation type="unfinished">计算机信息</translation>
++        <translation>设备信息</translation>
+     </message>
+     <message>
+         <source>Name</source>
+-        <translation type="unfinished">名称</translation>
++        <translation>名称</translation>
+     </message>
+     <message>
+         <source>Modifier Keys</source>
+-        <translation type="unfinished">修饰键</translation>
++        <translation>修饰键</translation>
+     </message>
+     <message>
+         <source>M&amp;eta</source>
+-        <translation type="unfinished">M&amp;eta</translation>
++        <translation>M&amp;eta</translation>
+     </message>
+     <message>
+         <source>&amp;Ctrl</source>
+-        <translation type="unfinished">&amp;Ctrl</translation>
++        <translation>&amp;Ctrl</translation>
+     </message>
+     <message>
+         <source>S&amp;uper</source>
+-        <translation type="unfinished">S&amp;uper</translation>
++        <translation>S&amp;uper</translation>
+     </message>
+     <message>
+         <source>Al&amp;t</source>
+-        <translation type="unfinished">Al&amp;t</translation>
++        <translation>Al&amp;t</translation>
+     </message>
+     <message>
+         <source>Shift</source>
+-        <translation type="unfinished">Shift</translation>
++        <translation>Shift</translation>
+     </message>
+     <message>
+         <source>Ctrl</source>
+-        <translation type="unfinished">Ctrl</translation>
++        <translation>Ctrl</translation>
+     </message>
+     <message>
+         <source>Alt</source>
+-        <translation type="unfinished">Alt</translation>
++        <translation>Alt</translation>
+     </message>
+     <message>
+         <source>Meta</source>
+-        <translation type="unfinished">Meta</translation>
++        <translation>Meta</translation>
+     </message>
+     <message>
+         <source>Super</source>
+-        <translation type="unfinished">Super</translation>
++        <translation>Super</translation>
+     </message>
+     <message>
+         <source>Alt Gr</source>
+-        <translation type="unfinished">Alt Gr</translation>
++        <translation>Alt Gr</translation>
+     </message>
+     <message>
+         <source>None</source>
+-        <translation type="unfinished">无</translation>
++        <translation>无</translation>
+     </message>
+     <message>
+         <source>&amp;Shift</source>
+-        <translation type="unfinished">&amp;Shift</translation>
++        <translation>&amp;Shift</translation>
+     </message>
+     <message>
+         <source>Alt &amp;Gr</source>
+-        <translation type="unfinished">Alt &amp;Gr</translation>
++        <translation>Alt &amp;Gr</translation>
+     </message>
+     <message>
+         <source>Dead Corners</source>
+-        <translation type="unfinished">屏幕死角</translation>
++        <translation>禁止切屏的角落</translation>
+     </message>
+     <message>
+         <source>Top Left</source>
+-        <translation type="unfinished">左上</translation>
++        <translation>左上</translation>
+     </message>
+     <message>
+         <source>Top Right</source>
+-        <translation type="unfinished">右上</translation>
++        <translation>右上</translation>
+     </message>
+     <message>
+         <source>Corner si&amp;ze</source>
+-        <translation type="unfinished">角落大小(&amp;Z)</translation>
++        <translation>角落大小</translation>
+     </message>
+     <message>
+         <source>Bottom Left</source>
+-        <translation type="unfinished">左下</translation>
++        <translation>左下</translation>
+     </message>
+     <message>
+         <source>Bottom Right</source>
+-        <translation type="unfinished">右下</translation>
++        <translation>右下</translation>
+     </message>
+     <message>
+         <source>Fixes</source>
+-        <translation type="unfinished">修正</translation>
++        <translation>兼容性设置</translation>
+     </message>
+     <message>
+         <source>SCROLL LOCK key</source>
+-        <translation type="unfinished">SCROLL LOCK 键</translation>
++        <translation>Scroll Lock 键</translation>
+     </message>
+     <message>
+         <source>CAPS LOCK key</source>
+-        <translation type="unfinished">CAPS LOCK 键</translation>
++        <translation>Caps Lock 键</translation>
+     </message>
+     <message>
+         <source>NUM LOCK key</source>
+-        <translation type="unfinished">NUM LOCK 键</translation>
++        <translation>Num Lock 键</translation>
+     </message>
+     <message>
+         <source>XTest for Xinerama</source>
+-        <translation type="unfinished">用于 Xinerama 的 XTest</translation>
++        <translation>为 Xinerama 启用 XTest</translation>
+     </message>
+     <message>
+         <source>X11 computers Only, When enabled the client will not give focus to its focused window as soon as the client is switched to. This can help prevent unwanted focus stealing with some X11 setups.</source>
+-        <translation type="unfinished">仅限 X11 系统：启用此选项后，当切换到该客户端时，其当前获得焦点的窗口不会立即获取焦点。这有助于在某些 X11 配置下防止意外的焦点抢占。</translation>
++        <translation>仅限 X11。切入这台设备时保留窗口焦点，可避免某些桌面意外抢占焦点。</translation>
+     </message>
+     <message>
+         <source>Weaken X11 Focus</source>
+-        <translation type="unfinished">弱化 X11 焦点</translation>
++        <translation>减少 X11 焦点切换</translation>
+     </message>
+     <message>
+         <source>Aliases</source>
+-        <translation type="unfinished">别名</translation>
++        <translation>别名</translation>
+     </message>
+     <message>
+         <source>&amp;Add</source>
+-        <translation type="unfinished">添加(&amp;A)</translation>
++        <translation>添加(&amp;A)</translation>
+     </message>
+     <message>
+         <source>&amp;Remove</source>
+-        <translation type="unfinished">移除(&amp;R)</translation>
++        <translation>移除(&amp;R)</translation>
+     </message>
+     <message>
+         <source>Computer name is empty</source>
+-        <translation type="unfinished">计算机名称为空</translation>
++        <translation>设备名称为空</translation>
+     </message>
+     <message>
+         <source>The computer name cannot be empty. Please either fill in a name or cancel the dialog.</source>
+-        <translation type="unfinished">计算机名称不能为空。请填写名称或取消对话框。</translation>
++        <translation>请输入设备名称，或取消设置。</translation>
+     </message>
+     <message>
+         <source>Computer name matches alias</source>
+-        <translation type="unfinished">计算机名称与别名匹配</translation>
++        <translation>设备名称与别名相同</translation>
+     </message>
+     <message>
+         <source>The computer name cannot be the same as an alias. Please either remove the alias or change the computer name.</source>
+-        <translation type="unfinished">计算机名称不能与别名相同。请删除别名或更改计算机名称。</translation>
++        <translation>请移除重复的别名，或更改设备名称。</translation>
+     </message>
+ </context>
+ <context>
+     <name>ComputerSetupModel</name>
+     <message>
+         <source>&lt;center&gt;Computer: &lt;b&gt;%1&lt;/b&gt;&lt;/center&gt;&lt;br&gt;Double click to edit settings&lt;br&gt;Drag computer to the trashcan to remove it</source>
+-        <translation type="unfinished">&lt;center&gt;计算机：&lt;b&gt;%1&lt;/b&gt;&lt;/center&gt;&lt;br&gt;双击以编辑设置&lt;br&gt;将计算机拖至废纸篓以将其移除</translation>
++        <translation>&lt;center&gt;设备：&lt;b&gt;%1&lt;/b&gt;&lt;/center&gt;&lt;br&gt;双击查看设置</translation>
+     </message>
+ </context>
+ <context>
+@@ -416,11 +416,11 @@
+     <name>HelpDialog</name>
+     <message>
+         <source>%1 Help</source>
+-        <translation type="unfinished">%1 帮助</translation>
++        <translation>%1 帮助</translation>
+     </message>
+     <message>
+         <source>Close</source>
+-        <translation type="unfinished">关闭</translation>
++        <translation>关闭</translation>
+     </message>
+ </context>
+ <context>
+@@ -457,27 +457,27 @@
+     <name>LogLevel</name>
+     <message>
+         <source>Fatal</source>
+-        <translation type="unfinished">致命</translation>
++        <translation>致命错误</translation>
+     </message>
+     <message>
+         <source>Error</source>
+-        <translation type="unfinished">错误</translation>
++        <translation>错误</translation>
+     </message>
+     <message>
+         <source>Warning</source>
+-        <translation type="unfinished">警告</translation>
++        <translation>警告</translation>
+     </message>
+     <message>
+         <source>Info</source>
+-        <translation type="unfinished">信息</translation>
++        <translation>信息</translation>
+     </message>
+     <message>
+         <source>Debug</source>
+-        <translation type="unfinished">调试</translation>
++        <translation>调试</translation>
+     </message>
+     <message>
+         <source>Verbose</source>
+-        <translation type="unfinished">冗长的</translation>
++        <translation>详细</translation>
+     </message>
+ </context>
+ <context>
+@@ -532,7 +532,7 @@
+     </message>
+     <message>
+         <source>invalid certificate, generating a new one</source>
+-        <translation type="unfinished">证书无效，正在生成新证书</translation>
++        <translation>证书无效，正在重新生成</translation>
+     </message>
+     <message>
+         <source>Address missing</source>
+@@ -576,15 +576,15 @@
+     </message>
+     <message>
+         <source>View &amp;Help</source>
+-        <translation type="unfinished">查看帮助(&amp;H)</translation>
++        <translation>查看帮助(&amp;H)</translation>
+     </message>
+     <message>
+         <source>Invalid Computer Name</source>
+-        <translation type="unfinished"></translation>
++        <translation>设备名称无效</translation>
+     </message>
+     <message>
+         <source>Computer name already exists</source>
+-        <translation type="unfinished"></translation>
++        <translation>设备名称已存在</translation>
+     </message>
+     <message>
+         <source>No IP Detected</source>
+@@ -596,7 +596,7 @@
+     </message>
+     <message>
+         <source>Using IP: </source>
+-        <translation type="unfinished">使用IP地址： </translation>
++        <translation>正在使用的 IP：</translation>
+     </message>
+     <message>
+         <source>&lt;p&gt;If connecting via the hostname fails, try %1&lt;/p&gt;</source>
+@@ -613,8 +613,7 @@
+     <message>
+         <source>
+ A bound IP is now invalid, you may need to restart the server.</source>
+-        <translation type="unfinished">
+-绑定的IP地址现在无效，您可能需要重启服务器。</translation>
++        <translation>绑定的 IP 已失效，可能需要重新启动共享。</translation>
+     </message>
+     <message>
+         <source>&amp;File</source>
+@@ -697,59 +696,62 @@
+     </message>
+     <message>
+         <source>Suggested IP: </source>
+-        <translation type="unfinished">建议 IP： </translation>
++        <translation>建议的 IP：</translation>
+     </message>
+     <message>
+         <source>&amp;Configure Client</source>
+-        <translation type="unfinished">配置客户端(&amp;C)</translation>
++        <translation>被控端设置(&amp;C)</translation>
+     </message>
+     <message>
+         <source>Connect to:</source>
+-        <translation type="unfinished">连接到：</translation>
++        <translation>连接到</translation>
+     </message>
+     <message>
+         <source>&lt;html&gt;Hostname or IP address of the server computer.&lt;br/&gt;May contain a comma seperated list.&lt;/html&gt;</source>
+-        <translation type="unfinished">&lt;html&gt;服务器计算机的主机名或 IP 地址。&lt;br/&gt;可以包含以逗号分隔的列表。&lt;/html&gt;</translation>
++        <translation>输入主控的主机名或 IP 地址。多个地址可用逗号分隔。</translation>
+     </message>
+     <message>
+         <source>read</source>
+-        <translation type="unfinished">读取</translation>
++        <translation>读取</translation>
+     </message>
+     <message>
+         <source>read and write</source>
+-        <translation type="unfinished">读取和写入</translation>
++        <translation>读写</translation>
+     </message>
+     <message>
+         <source>The Core executable could not be started.
+ Please check if you have sufficient permissions to run %1.</source>
+-        <translation type="unfinished">无法启动Core可执行文件。
+-请检查您是否有足够的权限来运行%1。</translation>
++        <translation>无法启动共享核心。请检查是否有权限运行 %1。</translation>
+     </message>
+     <message>
+         <source>
+ Additionally, check you are able to %1 the server config file: %2</source>
+-        <translation type="unfinished">
+-另外，请检查您是否能够%1服务器配置文件：%2</translation>
++        <translation>请检查是否可以%1主控配置文件 %2。</translation>
+     </message>
+     <message>
+         <source>Don&apos;t show this again</source>
+-        <translation type="unfinished"></translation>
++        <translation>不再显示</translation>
+     </message>
+     <message>
+         <source>Missing Keyboard Layouts</source>
+-        <translation type="unfinished"></translation>
++        <translation>缺少键盘布局</translation>
+     </message>
+     <message>
+         <source>&lt;p&gt;Keyboard layout support requires matching layouts on all computers. The following layouts from the other computer are not installed on this computer:&lt;/p&gt;&lt;p&gt;&lt;b&gt;%1&lt;/b&gt;&lt;/p&gt;&lt;p&gt;Please install them to enable support for these layouts.&lt;/p&gt;</source>
+-        <translation type="unfinished"></translation>
+-    </message>
++        <translation>&lt;p&gt;两台电脑需安装相同的键盘布局。本机缺少以下布局：&lt;/p&gt;&lt;p&gt;&lt;b&gt;%1&lt;/b&gt;&lt;/p&gt;&lt;p&gt;安装后即可同步。&lt;/p&gt;</translation>
++    </message>
++    <message><source>Revoke device trust</source><translation>撤销配对</translation></message>
++    <message><source>No trusted devices for the current role.</source><translation>当前模式尚无已配对设备。</translation></message>
++    <message><source>Could not save the trust change.</source><translation>无法保存配对变更。</translation></message>
++    <message><source>Enable authenticated extension channel</source><translation>允许共享键鼠以外的功能</translation></message>
++    <message><source>Revoke device trust…</source><translation>撤销配对…</translation></message>
+ </context>
+ <context>
+     <name>NewComputerWidget</name>
+     <message>
+         <source>Unnamed</source>
+         <extracomment>Used as the hostname. Translation may not contain spaces</extracomment>
+-        <translation type="unfinished">未命名</translation>
++        <translation>未命名</translation>
+     </message>
+ </context>
+ <context>
+@@ -798,7 +800,7 @@
+     </message>
+     <message>
+         <source>&lt;p&gt;Great, the %1 server is now running.&lt;/p&gt;&lt;p&gt;Now you can connect your client computers to this server. You should see a prompt here on the server when a new client tries to connect.&lt;/p&gt;</source>
+-        <translation type="unfinished">&lt;p&gt;太好了，服务器 %1 已在运行。&lt;/p&gt;&lt;p&gt;现在您可以将客户端计算机连接到此服务器。当新客户端尝试连接时，您会在服务器端看到提示。&lt;/p&gt;</translation>
++        <translation>&lt;p&gt;%1 主控已就绪。&lt;/p&gt;&lt;p&gt;现在可以在其他电脑上连接。新设备首次接入时，主控会请你确认。&lt;/p&gt;</translation>
+     </message>
+     <message>
+         <source>&lt;p&gt;%1 is now connected!&lt;/p&gt;</source>
+@@ -830,7 +832,7 @@
+     </message>
+     <message>
+         <source>A new client called &apos;%1&apos; has been accepted. You&apos;ll need to add it to your server&apos;s computer layout.</source>
+-        <translation type="unfinished"></translation>
++        <translation>已接受设备“%1”。请将它添加到屏幕布局。</translation>
+     </message>
+     <message>
+         <source>Ignore</source>
+@@ -870,26 +872,26 @@
+     </message>
+     <message>
+         <source>&lt;p&gt;There was a problem finding the %1 background service (daemon).&lt;/p&gt;&lt;p&gt;The background service makes %1 work with UAC prompts and the login screen.&lt;/p&gt;&lt;p&gt;If don&apos;t want to use the background service and intentionally stopped it, you can prevent it&apos;s use by disabling this feature.&lt;/p&gt;&lt;p&gt;If you did not stop the background service intentionally, there may be a problem with it. Please retry or try restarting the %1 service from the Windows services program.&lt;/p&gt;</source>
+-        <translation type="unfinished">&lt;p&gt;查找 %1 后台服务（守护进程）时出现问题。&lt;/p&gt;&lt;p&gt;%1 需后台服务来与 UAC 提示和登录屏幕配合工作。&lt;/p&gt;&lt;p&gt;如果您不想使用后台服务并已将其停止，可以通过禁用此功能来阻止使用它。&lt;/p&gt;&lt;p&gt;如果您并非有意停止后台服务，则可能存在问题。请重试，或尝试从 Windows 服务程序中重启 %1 服务。&lt;/p&gt;</translation>
++        <translation>&lt;p&gt;找不到 %1 后台服务。该服务支持登录界面和 UAC 提示。&lt;/p&gt;&lt;p&gt;如果你已主动停止服务，可以在设置中关闭它。否则请重试，或在 Windows 服务中重新启动 %1。&lt;/p&gt;</translation>
+     </message>
+     <message>
+         <source>failed to read key from certificate file: %1</source>
+         <extracomment>%1 will be replaced by the certificate path</extracomment>
+-        <translation type="unfinished">无法从证书文件中读取密钥：%1</translation>
++        <translation>无法从证书文件读取密钥：%1</translation>
+     </message>
+     <message>
+         <source>failed to parse certificate file: %1</source>
+         <extracomment>%1 will be replaced by the certificate path</extracomment>
+-        <translation type="unfinished">解析证书文件失败：%1</translation>
++        <translation>无法解析证书文件：%1</translation>
+     </message>
+     <message>
+         <source>key detected is the incorrect size</source>
+-        <translation type="unfinished">检测到的密钥大小不正确</translation>
++        <translation>密钥长度不符</translation>
+     </message>
+     <message>
+         <source>failed to read RSA key from certificate file: %1</source>
+         <extracomment>%1 will be replaced by the certificate path</extracomment>
+-        <translation type="unfinished">无法从证书文件中读取 RSA 密钥：%1</translation>
++        <translation>无法从证书读取 RSA 密钥：%1</translation>
+     </message>
+     <message>
+         <source>%1 is already running</source>
+@@ -897,50 +899,50 @@
+     </message>
+     <message>
+         <source>Alt</source>
+-        <translation type="unfinished">Alt</translation>
++        <translation>Alt</translation>
+     </message>
+     <message>
+         <source>AltGr</source>
+-        <translation type="unfinished">AltGr</translation>
++        <translation>AltGr</translation>
+     </message>
+     <message>
+         <source>Ctrl</source>
+-        <translation type="unfinished">Ctrl</translation>
++        <translation>Ctrl</translation>
+     </message>
+     <message>
+         <source>Meta</source>
+-        <translation type="unfinished">Meta</translation>
++        <translation>Meta</translation>
+     </message>
+     <message>
+         <source>None</source>
+-        <translation type="unfinished">无</translation>
++        <translation>无</translation>
+     </message>
+     <message>
+         <source>Shift</source>
+-        <translation type="unfinished">Shift</translation>
++        <translation>Shift</translation>
+     </message>
+     <message>
+         <source>Super</source>
+-        <translation type="unfinished">Super</translation>
++        <translation>Super</translation>
+     </message>
+ </context>
+ <context>
+     <name>SearchWidget</name>
+     <message>
+         <source>Search</source>
+-        <translation type="unfinished">搜索</translation>
++        <translation>搜索</translation>
+     </message>
+     <message>
+         <source>Find next</source>
+-        <translation type="unfinished">查找下一个</translation>
++        <translation>查找下一个</translation>
+     </message>
+     <message>
+         <source>Find previous</source>
+-        <translation type="unfinished">查找上一个</translation>
++        <translation>查找上一个</translation>
+     </message>
+     <message>
+         <source>Find...</source>
+-        <translation type="unfinished">寻找...</translation>
++        <translation>查找…</translation>
+     </message>
+ </context>
+ <context>
+@@ -1096,8 +1098,16 @@
+     </message>
+     <message>
+         <source>Enable lock to computer at startup</source>
+-        <translation type="unfinished">启动时启用锁定到计算机</translation>
+-    </message>
++        <translation>启动时锁定到本机</translation>
++    </message>
++    <message><source>Move &amp;left</source><translation>左移</translation></message>
++    <message><source>Move &amp;right</source><translation>右移</translation></message>
++    <message><source>Move &amp;up</source><translation>上移</translation></message>
++    <message><source>Move &amp;down</source><translation>下移</translation></message>
++    <message><source>Screen layout</source><translation>屏幕布局</translation></message>
++    <message><source>Give every screen a path to the primary device and a unique name.</source><translation>请确保屏幕名唯一，且每块屏幕都与主控相连。</translation></message>
++    <message><source>Shortcut conflict</source><translation>快捷键冲突</translation></message>
++    <message><source>%1 is already assigned. Use a different shortcut or edit its existing actions.</source><translation>%1 已被占用。请更换快捷键或编辑已有动作。</translation></message>
+ </context>
+ <context>
+     <name>SettingsDialog</name>
+@@ -1175,7 +1185,7 @@
+     </message>
+     <message>
+         <source>Always run as system (work at login screen and UAC)</source>
+-        <translation type="unfinished">始终以系统身份运行 (在登录屏幕和 UAC 下工作)</translation>
++        <translation>始终以系统身份运行（支持登录界面和 UAC）</translation>
+     </message>
+     <message>
+         <source>Language</source>
+@@ -1199,11 +1209,11 @@
+     </message>
+     <message>
+         <source>%1 Clear Settings</source>
+-        <translation type="unfinished">%1 清除设置</translation>
++        <translation>清除 %1 设置</translation>
+     </message>
+     <message>
+         <source>&lt;p&gt;Are you sure you want to clear all settings and restart %1?&lt;/p&gt; &lt;p&gt;This action cannot be undone.&lt;/p&gt;</source>
+-        <translation type="unfinished">&lt;p&gt;您确定要清除所有设置并重新启动 %1 吗？&lt;/p&gt; &lt;p&gt;此操作无法撤销。&lt;/p&gt;</translation>
++        <translation>&lt;p&gt;清除全部设置并重启 %1？&lt;/p&gt;&lt;p&gt;此操作无法撤销。&lt;/p&gt;</translation>
+     </message>
+     <message>
+         <source>Required messages</source>
+@@ -1231,11 +1241,11 @@
+     </message>
+     <message>
+         <source>Automatic</source>
+-        <translation type="unfinished">自动的</translation>
++        <translation>自动</translation>
+     </message>
+     <message>
+         <source>Include version in the window title</source>
+-        <translation type="unfinished">在窗口标题中包含版本信息</translation>
++        <translation>标题栏显示版本</translation>
+     </message>
+     <message>
+         <source>Log to file</source>
+@@ -1243,7 +1253,7 @@
+     </message>
+     <message>
+         <source>&amp;Logs</source>
+-        <translation type="unfinished">日志(&amp;L)</translation>
++        <translation>日志(&amp;L)</translation>
+     </message>
+     <message>
+         <source>&amp;General</source>
+@@ -1255,70 +1265,70 @@
+     </message>
+     <message>
+         <source>&amp;Window</source>
+-        <translation type="unfinished">窗户(&amp;W)</translation>
++        <translation>窗口(&amp;W)</translation>
+     </message>
+     <message>
+         <source>When the main window is closed</source>
+-        <translation type="unfinished">主窗口关闭时</translation>
++        <translation>关闭主窗口时</translation>
+     </message>
+     <message>
+         <source>Exit</source>
+-        <translation type="unfinished">出口</translation>
++        <translation>退出</translation>
+     </message>
+     <message>
+         <source>Send to background</source>
+-        <translation type="unfinished">发送到后台</translation>
++        <translation>转入后台</translation>
+     </message>
+     <message>
+         <source>When the application starts</source>
+-        <translation type="unfinished">应用程序启动时</translation>
++        <translation>启动应用时</translation>
+     </message>
+     <message>
+         <source>Show the main window</source>
+-        <translation type="unfinished">显示主窗口</translation>
++        <translation>显示主窗口</translation>
+     </message>
+     <message>
+         <source>Run command on enter</source>
+-        <translation type="unfinished">按下回车键执行命令</translation>
++        <translation>切入时运行命令</translation>
+     </message>
+     <message>
+         <source>Run command on exit</source>
+-        <translation type="unfinished">退出时运行命令</translation>
++        <translation>切出时运行命令</translation>
+     </message>
+     <message>
+         <source>Using a log level higher than Info may affect performance.</source>
+-        <translation type="unfinished">使用高于 Info 级别的日志级别可能会影响性能。</translation>
++        <translation>使用比“信息”更详细的日志级别可能影响性能。</translation>
+     </message>
+     <message>
+         <source>Remove all settings</source>
+-        <translation type="unfinished">移除所有设置</translation>
++        <translation>清除全部设置</translation>
+     </message>
+ </context>
+ <context>
+     <name>SettingsDialogButtonBox</name>
+     <message>
+         <source>Settings are read only</source>
+-        <translation type="unfinished">设置仅为只读</translation>
++        <translation>设置为只读</translation>
+     </message>
+     <message>
+         <source>%1 is not writable</source>
+-        <translation type="unfinished">%1 不可写入</translation>
++        <translation>无法写入 %1</translation>
+     </message>
+     <message>
+         <source>Close and save changes</source>
+-        <translation type="unfinished">关闭并保存更改</translation>
++        <translation>保存并关闭</translation>
+     </message>
+     <message>
+         <source>Close and forget changes</source>
+-        <translation type="unfinished">关闭并放弃修改</translation>
++        <translation>放弃更改并关闭</translation>
+     </message>
+     <message>
+         <source>Reset to stored values</source>
+-        <translation type="unfinished">重置为存储值</translation>
++        <translation>恢复已保存的设置</translation>
+     </message>
+     <message>
+         <source>Reset to default values</source>
+-        <translation type="unfinished">重置为默认值</translation>
++        <translation>恢复默认值</translation>
+     </message>
+ </context>
+ <context>
+@@ -1382,7 +1392,7 @@
+     </message>
+     <message>
+         <source>%1 is waiting %2 seconds before the next retry</source>
+-        <translation type="unfinished">%1 正在等待 %2 秒，然后进行下一次重试</translation>
++        <translation>%1 将于 %2 秒后重试</translation>
+     </message>
+     <message>
+         <source>%1 Encryption Enabled</source>
+@@ -1420,19 +1430,19 @@
+     <name>validators::ComputerLineNameValidator</name>
+     <message>
+         <source>Computer name cannot be empty</source>
+-        <translation type="unfinished">计算机名称不能为空</translation>
++        <translation>设备名称不能为空</translation>
+     </message>
+     <message>
+         <source>Computer name cannot contain spaces</source>
+-        <translation type="unfinished">计算机名称不能包含空格</translation>
++        <translation>设备名称不能包含空格</translation>
+     </message>
+     <message>
+         <source>Contains invalid characters or is too long</source>
+-        <translation type="unfinished">包含无效字符或过长</translation>
++        <translation>含有无效字符或名称过长</translation>
+     </message>
+     <message>
+         <source>A computer with this name already exists</source>
+-        <translation type="unfinished">一台同名的计算机已经存在</translation>
++        <translation>已有同名设备</translation>
+     </message>
+ </context>
+ </TS>

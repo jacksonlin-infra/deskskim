@@ -1,0 +1,417 @@
+diff --git a/src/lib/gui/dialogs/ServerConfigDialog.ui b/src/lib/gui/dialogs/ServerConfigDialog.ui
+--- a/src/lib/gui/dialogs/ServerConfigDialog.ui
++++ b/src/lib/gui/dialogs/ServerConfigDialog.ui
+@@ -344,38 +344,130 @@
+            <number>6</number>
+           </property>
+           <item>
+-           <widget class="QCheckBox" name="cbDisableLockToComputer">
+-            <property name="text">
+-             <string>Disable lock to computer (scroll lock key)</string>
+-            </property>
+-           </widget>
++           <layout class="QHBoxLayout" name="cbDisableLockToComputerLayout" stretch="1,0">
++            <item>
++             <widget class="QLabel" name="cbDisableLockToComputerLabel">
++              <property name="text">
++               <string>Disable lock to computer (scroll lock key)</string>
++              </property>
++              <property name="buddy">
++               <cstring>cbDisableLockToComputer</cstring>
++              </property>
++              <property name="settingsLabel" stdset="0">
++               <bool>true</bool>
++              </property>
++              <property name="wordWrap">
++               <bool>true</bool>
++              </property>
++             </widget>
++            </item>
++            <item>
++             <widget class="QCheckBox" name="cbDisableLockToComputer">
++              <property name="accessibleName">
++               <string>Disable lock to computer (scroll lock key)</string>
++              </property>
++              <property name="settingsSwitch" stdset="0">
++               <bool>true</bool>
++              </property>
++             </widget>
++            </item>
++           </layout>
+           </item>
+           <item>
+-           <widget class="QCheckBox" name="cbDefaultLockToComputerState">
+-            <property name="text">
+-             <string>Enable lock to computer at startup</string>
+-            </property>
+-           </widget>
++           <layout class="QHBoxLayout" name="cbDefaultLockToComputerStateLayout" stretch="1,0">
++            <item>
++             <widget class="QLabel" name="cbDefaultLockToComputerStateLabel">
++              <property name="text">
++               <string>Enable lock to computer at startup</string>
++              </property>
++              <property name="buddy">
++               <cstring>cbDefaultLockToComputerState</cstring>
++              </property>
++              <property name="settingsLabel" stdset="0">
++               <bool>true</bool>
++              </property>
++              <property name="wordWrap">
++               <bool>true</bool>
++              </property>
++             </widget>
++            </item>
++            <item>
++             <widget class="QCheckBox" name="cbDefaultLockToComputerState">
++              <property name="accessibleName">
++               <string>Enable lock to computer at startup</string>
++              </property>
++              <property name="settingsSwitch" stdset="0">
++               <bool>true</bool>
++              </property>
++             </widget>
++            </item>
++           </layout>
+           </item>
+           <item>
+-           <widget class="QCheckBox" name="cbRelativeMouseMoves">
+-            <property name="enabled">
+-             <bool>true</bool>
+-            </property>
+-            <property name="text">
+-             <string>Use &amp;relative mouse movements</string>
+-            </property>
+-           </widget>
++           <layout class="QHBoxLayout" name="cbRelativeMouseMovesLayout" stretch="1,0">
++            <item>
++             <widget class="QLabel" name="cbRelativeMouseMovesLabel">
++              <property name="text">
++               <string>Use &amp;relative mouse movements</string>
++              </property>
++              <property name="buddy">
++               <cstring>cbRelativeMouseMoves</cstring>
++              </property>
++              <property name="settingsLabel" stdset="0">
++               <bool>true</bool>
++              </property>
++              <property name="wordWrap">
++               <bool>true</bool>
++              </property>
++             </widget>
++            </item>
++            <item>
++             <widget class="QCheckBox" name="cbRelativeMouseMoves">
++              <property name="enabled">
++               <bool>true</bool>
++              </property>
++              <property name="accessibleName">
++               <string>Use &amp;relative mouse movements</string>
++              </property>
++              <property name="settingsSwitch" stdset="0">
++               <bool>true</bool>
++              </property>
++             </widget>
++            </item>
++           </layout>
+           </item>
+           <item>
+-           <widget class="QCheckBox" name="cbWin32KeepForeground">
+-            <property name="enabled">
+-             <bool>true</bool>
+-            </property>
+-            <property name="text">
+-             <string>Don't take &amp;foreground window (Windows only)</string>
+-            </property>
+-           </widget>
++           <layout class="QHBoxLayout" name="cbWin32KeepForegroundLayout" stretch="1,0">
++            <item>
++             <widget class="QLabel" name="cbWin32KeepForegroundLabel">
++              <property name="text">
++               <string>Don't take &amp;foreground window (Windows only)</string>
++              </property>
++              <property name="buddy">
++               <cstring>cbWin32KeepForeground</cstring>
++              </property>
++              <property name="settingsLabel" stdset="0">
++               <bool>true</bool>
++              </property>
++              <property name="wordWrap">
++               <bool>true</bool>
++              </property>
++             </widget>
++            </item>
++            <item>
++             <widget class="QCheckBox" name="cbWin32KeepForeground">
++              <property name="enabled">
++               <bool>true</bool>
++              </property>
++              <property name="accessibleName">
++               <string>Don't take &amp;foreground window (Windows only)</string>
++              </property>
++              <property name="settingsSwitch" stdset="0">
++               <bool>true</bool>
++              </property>
++             </widget>
++            </item>
++           </layout>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="layoutClipboard">
+diff --git a/src/lib/gui/dialogs/SettingsDialog.ui b/src/lib/gui/dialogs/SettingsDialog.ui
+--- a/src/lib/gui/dialogs/SettingsDialog.ui
++++ b/src/lib/gui/dialogs/SettingsDialog.ui
+@@ -69,6 +69,9 @@
+         </item>
+         <item>
+          <widget class="QCheckBox" name="cbPreventSleep">
++          <property name="settingsSwitch" stdset="0">
++           <bool>true</bool>
++          </property>
+           <property name="accessibleName">
+            <string>Prevent this computer from going to sleep</string>
+           </property>
+@@ -99,6 +102,9 @@
+         </item>
+         <item>
+          <widget class="QCheckBox" name="cbLaunchAtLogin">
++          <property name="settingsSwitch" stdset="0">
++           <bool>true</bool>
++          </property>
+           <property name="toolTip">
+            <string>Open DeskSkim after you sign in to this computer.</string>
+           </property>
+@@ -132,6 +138,9 @@
+         </item>
+         <item>
+          <widget class="QCheckBox" name="cbStartSharingWithApp">
++          <property name="settingsSwitch" stdset="0">
++           <bool>true</bool>
++          </property>
+           <property name="toolTip">
+            <string>Start sharing or connect to the configured controller when DeskSkim opens.</string>
+           </property>
+@@ -304,6 +313,9 @@
+         </item>
+         <item>
+          <widget class="QCheckBox" name="cbShowVersion">
++          <property name="settingsSwitch" stdset="0">
++           <bool>true</bool>
++          </property>
+           <property name="accessibleName">
+            <string>Include version in the window title</string>
+           </property>
+@@ -526,6 +538,9 @@
+         </item>
+         <item>
+          <widget class="QCheckBox" name="cbGuiDebug">
++          <property name="settingsSwitch" stdset="0">
++           <bool>true</bool>
++          </property>
+           <property name="accessibleName">
+            <string>Enable GUI debug messages</string>
+           </property>
+@@ -817,67 +832,21 @@
+            </layout>
+           </item>
+           <item>
+-          <layout class="QHBoxLayout" name="cbRequireClientCertLayout" stretch="1,0">
+-           <item>
+-            <widget class="QLabel" name="cbRequireClientCertLabel">
+-            <property name="text">
+-             <string>Require client certificates</string>
+-            </property>
+-             <property name="buddy">
+-              <cstring>cbRequireClientCert</cstring>
+-             </property>
+-             <property name="settingsLabel" stdset="0">
+-              <bool>true</bool>
+-             </property>
+-             <property name="wordWrap">
+-              <bool>true</bool>
+-             </property>
+-             <property name="alignment">
+-              <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+-             </property>
+-            </widget>
+-           </item>
+-           <item>
+-            <widget class="QCheckBox" name="cbRequireClientCert">
+-             <property name="accessibleName">
+-              <string>Require client certificates</string>
+-             </property>
+-            </widget>
+-           </item>
+-          </layout>
+-         </item>
+-         <item>
+-          <layout class="QHBoxLayout" name="cbAuthenticatedClipboardLayout" stretch="1,0">
+-           <item>
+-            <widget class="QLabel" name="cbAuthenticatedClipboardLabel">
+-             <property name="text">
+-              <string>Clipboard and capture</string>
+-             </property>
+-             <property name="buddy">
+-              <cstring>cbAuthenticatedClipboard</cstring>
+-             </property>
+-             <property name="settingsLabel" stdset="0">
+-              <bool>true</bool>
+-             </property>
+-             <property name="wordWrap">
+-              <bool>true</bool>
+-             </property>
+-             <property name="alignment">
+-              <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+-             </property>
+-           </widget>
+-          </item>
+-          <item>
+-           <widget class="QCheckBox" name="cbAuthenticatedClipboard">
+-            <property name="toolTip">
+-              <string>Share text and images with paired DeskSkim devices. The capture shortcut selects a region on the focused device.</string>
+-            </property>
+-             <property name="accessibleName">
+-             <string>Clipboard and capture</string>
+-            </property>
+-           </widget>
+-          </item>
+-          </layout>
++          <widget class="QCheckBox" name="cbRequireClientCert">
++           <property name="text">
++            <string>Require client certificates</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QCheckBox" name="cbAuthenticatedClipboard">
++           <property name="text">
++            <string>Clipboard and capture</string>
++           </property>
++           <property name="toolTip">
++             <string>Share text and images with paired DeskSkim devices. The capture shortcut selects a region on the focused device.</string>
++           </property>
++          </widget>
+          </item>
+           <item>
+            <spacer name="verticalSpacer_2">
+@@ -945,67 +914,24 @@
+          </property>
+          <layout class="QGridLayout" name="_6">
+          <item>
+-          <layout class="QHBoxLayout" name="cbElevateDaemonLayout" stretch="1,0">
+-           <item>
+-            <widget class="QLabel" name="cbElevateDaemonLabel">
+-            <property name="text">
+-             <string>Always run as system (work at login screen and UAC)</string>
+-            </property>
+-             <property name="buddy">
+-              <cstring>cbElevateDaemon</cstring>
+-             </property>
+-             <property name="settingsLabel" stdset="0">
+-              <bool>true</bool>
+-             </property>
+-             <property name="alignment">
+-              <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+-             </property>
+-            </widget>
+-           </item>
+-           <item>
+-            <widget class="QCheckBox" name="cbElevateDaemon">
+-            <property name="autoExclusive">
+-             <bool>false</bool>
+-            </property>
+-             <property name="accessibleName">
+-              <string>Always run as system (work at login screen and UAC)</string>
+-             </property>
+-           </widget>
+-          </item>
+-         </layout>
++          <widget class="QCheckBox" name="cbElevateDaemon">
++           <property name="text">
++            <string>Always run as system (work at login screen and UAC)</string>
++           </property>
++           <property name="autoExclusive">
++            <bool>false</bool>
++           </property>
++          </widget>
+          </item>
+         </layout>
+         </widget>
+        </item>
+        <item>
+-       <layout class="QHBoxLayout" name="cbRunEnterCommandLayout" stretch="1,0">
+-        <item>
+-         <widget class="QLabel" name="cbRunEnterCommandLabel">
+-          <property name="text">
+-           <string>Run command on enter</string>
+-          </property>
+-          <property name="buddy">
+-           <cstring>cbRunEnterCommand</cstring>
+-         </property>
+-          <property name="settingsLabel" stdset="0">
+-           <bool>true</bool>
+-         </property>
+-          <property name="wordWrap">
+-           <bool>true</bool>
+-         </property>
+-          <property name="alignment">
+-           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+-         </property>
+-         </widget>
+-        </item>
+-        <item>
+-          <widget class="QCheckBox" name="cbRunEnterCommand">
+-          <property name="accessibleName">
+-            <string>Run command on enter</string>
+-           </property>
+-          </widget>
+-         </item>
+-       </layout>
++       <widget class="QCheckBox" name="cbRunEnterCommand">
++        <property name="text">
++         <string>Run command on enter</string>
++        </property>
++       </widget>
+          </item>
+       <item>
+        <widget class="QLineEdit" name="lineCommandEnter">
+@@ -1015,34 +941,11 @@
+        </widget>
+       </item>
+       <item>
+-       <layout class="QHBoxLayout" name="cbRunExitCommandLayout" stretch="1,0">
+-        <item>
+-         <widget class="QLabel" name="cbRunExitCommandLabel">
+-           <property name="text">
+-            <string>Run command on exit</string>
+-           </property>
+-          <property name="buddy">
+-           <cstring>cbRunExitCommand</cstring>
+-          </property>
+-          <property name="settingsLabel" stdset="0">
+-           <bool>true</bool>
+-          </property>
+-          <property name="wordWrap">
+-           <bool>true</bool>
+-          </property>
+-          <property name="alignment">
+-           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+-          </property>
+-          </widget>
+-         </item>
+-        <item>
+-         <widget class="QCheckBox" name="cbRunExitCommand">
+-          <property name="accessibleName">
+-           <string>Run command on exit</string>
+-          </property>
+-         </widget>
+-         </item>
+-        </layout>
++       <widget class="QCheckBox" name="cbRunExitCommand">
++        <property name="text">
++         <string>Run command on exit</string>
++        </property>
++       </widget>
+        </item>
+       <item>
+        <widget class="QLineEdit" name="lineCommandExit">

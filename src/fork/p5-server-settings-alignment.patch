@@ -1,0 +1,380 @@
+diff --git a/src/lib/gui/dialogs/ServerConfigDialog.ui b/src/lib/gui/dialogs/ServerConfigDialog.ui
+--- a/src/lib/gui/dialogs/ServerConfigDialog.ui
++++ b/src/lib/gui/dialogs/ServerConfigDialog.ui
+@@ -331,17 +331,20 @@
+           <string>&amp;Misc</string>
+          </property>
+          <layout class="QVBoxLayout" name="verticalLayout_4">
++          <property name="spacing">
++           <number>10</number>
++          </property>
+           <property name="leftMargin">
+-           <number>6</number>
++           <number>16</number>
+           </property>
+           <property name="topMargin">
+-           <number>6</number>
++           <number>10</number>
+           </property>
+           <property name="rightMargin">
+-           <number>6</number>
++           <number>16</number>
+           </property>
+           <property name="bottomMargin">
+-           <number>6</number>
++           <number>10</number>
+           </property>
+           <item>
+            <layout class="QHBoxLayout" name="cbDisableLockToComputerLayout" stretch="1,0">
+@@ -470,7 +473,7 @@
+            </layout>
+           </item>
+           <item>
+-           <layout class="QHBoxLayout" name="layoutClipboard">
++           <layout class="QHBoxLayout" name="layoutClipboard" stretch="1,0,0">
+             <item>
+              <widget class="QCheckBox" name="cbEnableClipboard">
+               <property name="sizePolicy">
+@@ -488,27 +491,20 @@
+              </widget>
+             </item>
+             <item>
+-             <spacer name="horizontalSpacer">
+-              <property name="orientation">
+-               <enum>Qt::Orientation::Horizontal</enum>
+-              </property>
+-              <property name="sizeHint" stdset="0">
++             <widget class="QLabel" name="label_7">
++              <property name="text">
++               <string>Limit to:</string>
++              </property>
++             </widget>
++            </item>
++            <item>
++             <widget class="QSpinBox" name="sbClipboardSizeLimit">
++              <property name="minimumSize">
+                <size>
+-                <width>40</width>
+-                <height>20</height>
++                <width>112</width>
++                <height>0</height>
+                </size>
+               </property>
+-             </spacer>
+-            </item>
+-            <item>
+-             <widget class="QLabel" name="label_7">
+-              <property name="text">
+-               <string>Limit to:</string>
+-              </property>
+-             </widget>
+-            </item>
+-            <item>
+-             <widget class="QSpinBox" name="sbClipboardSizeLimit">
+               <property name="enabled">
+                <bool>false</bool>
+               </property>
+@@ -528,22 +524,6 @@
+                <number>16</number>
+               </property>
+              </widget>
+-            </item>
+-            <item>
+-             <spacer name="horizontalSpacer_3">
+-              <property name="orientation">
+-               <enum>Qt::Orientation::Horizontal</enum>
+-              </property>
+-              <property name="sizeType">
+-               <enum>QSizePolicy::Policy::Fixed</enum>
+-              </property>
+-              <property name="sizeHint" stdset="0">
+-               <size>
+-                <width>50</width>
+-                <height>20</height>
+-               </size>
+-              </property>
+-             </spacer>
+             </item>
+            </layout>
+           </item>
+@@ -562,22 +542,22 @@
+          </property>
+          <layout class="QVBoxLayout">
+           <property name="spacing">
+-           <number>6</number>
++           <number>10</number>
+           </property>
+           <property name="leftMargin">
+-           <number>6</number>
++           <number>16</number>
+           </property>
+           <property name="topMargin">
+-           <number>6</number>
++           <number>10</number>
+           </property>
+           <property name="rightMargin">
+-           <number>6</number>
++           <number>16</number>
+           </property>
+           <property name="bottomMargin">
+-           <number>6</number>
++           <number>10</number>
+           </property>
+           <item>
+-           <layout class="QHBoxLayout" name="_5">
++           <layout class="QHBoxLayout" name="_5" stretch="1,0">
+             <item>
+              <widget class="QCheckBox" name="cbSwitchDelay">
+               <property name="enabled">
+@@ -589,20 +569,13 @@
+              </widget>
+             </item>
+             <item>
+-             <spacer name="spacerSwitchWait">
+-              <property name="orientation">
+-               <enum>Qt::Orientation::Horizontal</enum>
+-              </property>
+-              <property name="sizeHint" stdset="0">
++             <widget class="QSpinBox" name="sbSwitchDelay">
++              <property name="minimumSize">
+                <size>
+-                <width>40</width>
+-                <height>20</height>
++                <width>112</width>
++                <height>0</height>
+                </size>
+               </property>
+-             </spacer>
+-            </item>
+-            <item>
+-             <widget class="QSpinBox" name="sbSwitchDelay">
+               <property name="enabled">
+                <bool>false</bool>
+               </property>
+@@ -629,26 +602,10 @@
+               </property>
+              </widget>
+             </item>
+-            <item>
+-             <spacer name="spacerSwitchWait_2">
+-              <property name="orientation">
+-               <enum>Qt::Orientation::Horizontal</enum>
+-              </property>
+-              <property name="sizeType">
+-               <enum>QSizePolicy::Policy::Fixed</enum>
+-              </property>
+-              <property name="sizeHint" stdset="0">
+-               <size>
+-                <width>50</width>
+-                <height>20</height>
+-               </size>
+-              </property>
+-             </spacer>
+-            </item>
+            </layout>
+           </item>
+           <item>
+-           <layout class="QHBoxLayout" name="_6">
++           <layout class="QHBoxLayout" name="_6" stretch="1,0">
+             <item>
+              <widget class="QCheckBox" name="cbSwitchDoubleTap">
+               <property name="enabled">
+@@ -660,20 +617,13 @@
+              </widget>
+             </item>
+             <item>
+-             <spacer name="spacerDoubleTap">
+-              <property name="orientation">
+-               <enum>Qt::Orientation::Horizontal</enum>
+-              </property>
+-              <property name="sizeHint" stdset="0">
++             <widget class="QSpinBox" name="sbSwitchDoubleTap">
++              <property name="minimumSize">
+                <size>
+-                <width>40</width>
+-                <height>20</height>
++                <width>112</width>
++                <height>0</height>
+                </size>
+               </property>
+-             </spacer>
+-            </item>
+-            <item>
+-             <widget class="QSpinBox" name="sbSwitchDoubleTap">
+               <property name="enabled">
+                <bool>false</bool>
+               </property>
+@@ -699,22 +649,6 @@
+                <number>250</number>
+               </property>
+              </widget>
+-            </item>
+-            <item>
+-             <spacer name="spacerDoubleTap_2">
+-              <property name="orientation">
+-               <enum>Qt::Orientation::Horizontal</enum>
+-              </property>
+-              <property name="sizeType">
+-               <enum>QSizePolicy::Policy::Fixed</enum>
+-              </property>
+-              <property name="sizeHint" stdset="0">
+-               <size>
+-                <width>50</width>
+-                <height>20</height>
+-               </size>
+-              </property>
+-             </spacer>
+             </item>
+            </layout>
+           </item>
+@@ -727,26 +661,38 @@
+           <string>&amp;Network</string>
+          </property>
+          <layout class="QVBoxLayout" name="verticalLayout_5">
++          <property name="spacing">
++           <number>10</number>
++          </property>
+           <property name="leftMargin">
+-           <number>6</number>
++           <number>16</number>
+           </property>
+           <property name="topMargin">
+-           <number>6</number>
++           <number>10</number>
+           </property>
+           <property name="rightMargin">
+-           <number>6</number>
++           <number>16</number>
+           </property>
+           <property name="bottomMargin">
+-           <number>6</number>
++           <number>10</number>
+           </property>
+           <item>
+            <widget class="QWidget" name="widgetHeartbeat" native="true">
+-            <layout class="QHBoxLayout" name="groupHeartbeat">
++            <layout class="QHBoxLayout" name="groupHeartbeat" stretch="1,0">
+              <property name="spacing">
+               <number>9</number>
+              </property>
+              <property name="leftMargin">
+-              <number>1</number>
++              <number>0</number>
++             </property>
++             <property name="topMargin">
++              <number>0</number>
++             </property>
++             <property name="rightMargin">
++              <number>0</number>
++             </property>
++             <property name="bottomMargin">
++              <number>0</number>
+              </property>
+              <item>
+               <widget class="QCheckBox" name="cbHeartbeat">
+@@ -762,20 +708,13 @@
+               </widget>
+              </item>
+              <item>
+-              <spacer name="spacerNetwork">
+-               <property name="orientation">
+-                <enum>Qt::Orientation::Horizontal</enum>
+-               </property>
+-               <property name="sizeHint" stdset="0">
++              <widget class="QSpinBox" name="sbHeartbeat">
++               <property name="minimumSize">
+                 <size>
+-                 <width>40</width>
+-                 <height>20</height>
++                 <width>112</width>
++                 <height>0</height>
+                 </size>
+                </property>
+-              </spacer>
+-             </item>
+-             <item>
+-              <widget class="QSpinBox" name="sbHeartbeat">
+                <property name="enabled">
+                 <bool>false</bool>
+                </property>
+@@ -802,27 +741,11 @@
+                </property>
+               </widget>
+              </item>
+-             <item>
+-              <spacer name="spacerNetwork_2">
+-               <property name="orientation">
+-                <enum>Qt::Orientation::Horizontal</enum>
+-               </property>
+-               <property name="sizeType">
+-                <enum>QSizePolicy::Policy::Fixed</enum>
+-               </property>
+-               <property name="sizeHint" stdset="0">
+-                <size>
+-                 <width>50</width>
+-                 <height>20</height>
+-                </size>
+-               </property>
+-              </spacer>
+-             </item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+-           <layout class="QHBoxLayout" name="horizontalLayout_5">
++           <layout class="QHBoxLayout" name="horizontalLayout_5" stretch="1,0,0">
+             <item>
+              <widget class="QLabel" name="labelProtocol">
+               <property name="whatsThis">
+@@ -869,12 +792,27 @@
+           <bool>true</bool>
+          </property>
+          <layout class="QHBoxLayout" name="horizontalLayout">
++          <property name="spacing">
++           <number>10</number>
++          </property>
++          <property name="leftMargin">
++           <number>16</number>
++          </property>
++          <property name="topMargin">
++           <number>10</number>
++          </property>
++          <property name="rightMargin">
++           <number>16</number>
++          </property>
++          <property name="bottomMargin">
++           <number>10</number>
++          </property>
+           <item>
+            <widget class="QWidget" name="widgetExternalConfigControls" native="true">
+             <property name="enabled">
+              <bool>false</bool>
+             </property>
+-            <layout class="QHBoxLayout" name="horizontalLayout_2">
++            <layout class="QHBoxLayout" name="horizontalLayout_2" stretch="0,1,0">
+              <property name="leftMargin">
+               <number>0</number>
+              </property>
+@@ -905,22 +843,6 @@
+                 <string>Config file path</string>
+                </property>
+               </widget>
+-             </item>
+-             <item>
+-              <spacer name="horizontalSpacer_6">
+-               <property name="orientation">
+-                <enum>Qt::Orientation::Horizontal</enum>
+-               </property>
+-               <property name="sizeType">
+-                <enum>QSizePolicy::Policy::Fixed</enum>
+-               </property>
+-               <property name="sizeHint" stdset="0">
+-                <size>
+-                 <width>13</width>
+-                 <height>20</height>
+-                </size>
+-               </property>
+-              </spacer>
+              </item>
+              <item>
+               <widget class="QLineEdit" name="lineConfigFile">

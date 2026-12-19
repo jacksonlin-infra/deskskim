@@ -1,0 +1,42 @@
+diff --git a/src/lib/server/ClientListener.cpp b/src/lib/server/ClientListener.cpp
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -763,12 +763,13 @@ void ClientListener::updateClipboard()
+     if (channel.clipboard && m_server->hasInputGeneration(channel.generation))
+       peers.insert(channel.generation);
+   }
+-  const bool enabled = m_server->clipboardExtensionAllowed() && !peers.empty() &&
+-                       peers.size() + 1 == m_server->getNumClients();
++  const bool enabled = m_server->clipboardExtensionAllowed() && !peers.empty();
+   const auto previousEpoch = m_clipboardRelay->focusEpoch();
+   const auto active = m_server->activeInputGeneration();
++  const bool primaryHasFocus = m_server->primaryHasFocus();
+   m_clipboardRelay->focus(active);
+   if (m_capture && (m_captureTarget != active || m_captureDeadline.hasExpired() ||
++                    (m_captureTarget.isNull() && !primaryHasFocus) ||
+                     m_capture->focusEpoch != m_clipboardRelay->focusEpoch()))
+     cancelCapture();
+   if (auto result = m_desktopCapture->takeResult())
+@@ -791,7 +791,7 @@ void ClientListener::updateClipboard()
+                                            enabled && active == channel.generation});
+     }
+   }
+-  m_desktopClipboard->route(m_clipboardRelay->focusEpoch(), enabled, active.isNull());
++  m_desktopClipboard->route(m_clipboardRelay->focusEpoch(), enabled, primaryHasFocus);
+   for (auto next = m_extensions.begin(); next != m_extensions.end();) {
+     const auto current = next++;
+     if (!current->second.clipboard)
+@@ -805,10 +805,11 @@ void ClientListener::updateClipboard()
+     cancelClipboardExcept({});
+     m_clipboardRelay->commit({}, std::move(*item));
+   }
+-  if (!enabled || (active.isNull() && !m_desktopClipboard->readyToReceive()))
++  if (!enabled || (primaryHasFocus && !m_desktopClipboard->readyToReceive()) ||
++      (!primaryHasFocus && !m_clipboardPeers.contains(active)))
+     return;
+   if (auto item = m_clipboardRelay->delivery()) {
+-    if (active.isNull()) {
++    if (primaryHasFocus) {
+       m_desktopClipboard->publish(std::move(*item), m_desktopClipboard->stamp());
+     } else {
+       for (const auto &[socket, channel] : m_extensions) {

@@ -1,0 +1,90 @@
+--- a/src/net.c
++++ b/src/net.c
+@@ -145,2 +145,8 @@
+-		if ((syn_ctx->m_getTimeFunc() - syn_ctx->m_lastMessageTime) > USYNERGY_IDLE_TIMEOUT) {
+-			logErr("Synergy timeout encountered -- disconnecting");
++		if (!syn_ctx->m_connected) {
++			synNetDisconnect(snet_ctx);
++			return;
++		}
++		if (netPollFd[POLLFD_SYN].revents & (POLLERR | POLLHUP | POLLNVAL) ||
++		    (syn_ctx->m_getTimeFunc() - syn_ctx->m_lastMessageTime) > USYNERGY_IDLE_TIMEOUT) {
++			logErr("Synergy connection lost -- releasing input");
++			uSynergySetDisconnected(syn_ctx, USYNERGY_ERROR_TIMEOUT);
+@@ -160,0 +167 @@
++		uSynergySetDisconnected(syn_ctx, USYNERGY_ERROR_TIMEOUT);
+--- a/src/uSynergy.c
++++ b/src/uSynergy.c
+@@ -132,2 +132,3 @@
+-static void sSetDisconnected(uSynergyContext *context, enum uSynergyError err)
+-{
++void uSynergySetDisconnected(uSynergyContext *context, enum uSynergyError err)
++{
++	const bool was_connected = context->m_connected;
+@@ -140,0 +142,2 @@
++	if (was_connected && context->m_releaseInputCallback)
++		context->m_releaseInputCallback(context->m_cookie);
+@@ -676 +679 @@
+-		sSetDisconnected(context, USYNERGY_ERROR_NONE);
++		uSynergySetDisconnected(context, USYNERGY_ERROR_NONE);
+@@ -681 +684 @@
+-		sSetDisconnected(context, USYNERGY_ERROR_EBAD);
++		uSynergySetDisconnected(context, USYNERGY_ERROR_EBAD);
+@@ -686 +689 @@
+-		sSetDisconnected(context, USYNERGY_ERROR_EBSY);
++		uSynergySetDisconnected(context, USYNERGY_ERROR_EBSY);
+@@ -733 +736 @@
+-		sSetDisconnected(context, USYNERGY_ERROR_TIMEOUT);
++		uSynergySetDisconnected(context, USYNERGY_ERROR_TIMEOUT);
+@@ -753 +756 @@
+-				sSetDisconnected(context, USYNERGY_ERROR_TIMEOUT);
++				uSynergySetDisconnected(context, USYNERGY_ERROR_TIMEOUT);
+@@ -801 +804 @@
+-				sSetDisconnected(context, USYNERGY_ERROR_TIMEOUT);
++				uSynergySetDisconnected(context, USYNERGY_ERROR_TIMEOUT);
+@@ -830 +833 @@
+-	sSetDisconnected(context, USYNERGY_ERROR__INIT);
++	uSynergySetDisconnected(context, USYNERGY_ERROR__INIT);
+--- a/src/main.c
++++ b/src/main.c
+@@ -122,0 +123,6 @@
++static void syn_release_input_cb(uSynergyCookie cookie)
++{
++	wlKeyReleaseAll(&wlContext);
++	wlMouseReleaseAll(&wlContext);
++}
++
+@@ -130 +136 @@
+-		wlKeyReleaseAll(&wlContext);
++		syn_release_input_cb(cookie);
+@@ -296,0 +303 @@
++	synContext.m_releaseInputCallback = syn_release_input_cb;
+--- a/src/wl_input.c
++++ b/src/wl_input.c
+@@ -291,2 +291,2 @@
+-	if (button >= WL_INPUT_BUTTON_COUNT) {
+-		logWarn("Mouse button %d exceeds maximum %d, dropping", button, WL_INPUT_BUTTON_COUNT);
++	if (button < 0 || button >= WL_INPUT_BUTTON_COUNT) {
++		logWarn("Mouse button %d outside expected range, dropping", button);
+@@ -295,0 +296 @@
++	ctx->input.button_pressed[button] = state != 0;
+@@ -297,0 +299,7 @@
++void wlMouseReleaseAll(struct wlContext *ctx)
++{
++	for (int button = 0; button < WL_INPUT_BUTTON_COUNT; ++button) {
++		if (ctx->input.button_pressed[button])
++			wlMouseButton(ctx, button, 0);
++	}
++}
+--- a/include/uSynergy.h
++++ b/include/uSynergy.h
+@@ -342,0 +343 @@
++	void (*m_releaseInputCallback)(uSynergyCookie cookie);
+@@ -413,0 +415 @@
++extern void uSynergySetDisconnected(uSynergyContext *context, enum uSynergyError error);
+--- a/include/wayland.h
++++ b/include/wayland.h
+@@ -78,0 +79 @@
++	bool button_pressed[WL_INPUT_BUTTON_COUNT];
+@@ -155,0 +157 @@
++extern void wlMouseReleaseAll(struct wlContext *context);

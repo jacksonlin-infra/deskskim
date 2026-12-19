@@ -1,0 +1,233 @@
+diff --git a/include/net.h b/include/net.h
+--- a/include/net.h
++++ b/include/net.h
+@@ -2,0 +3 @@
++#include <openssl/ssl.h>
+@@ -44 +45,4 @@
+-	struct tls *tls_ctx;
++	SSL *tls_ctx;
++	int extension_fd;
++	bool extension_started;
++	uint32_t last_attempt;
+diff --git a/src/net.c b/src/net.c
+--- a/src/net.c
++++ b/src/net.c
+@@ -21 +21 @@
+-#include <tls.h>
++#include "pinned_tls.h"
+@@ -33,11 +32,0 @@
+-static bool store_cert_hash(const char *host, const char *hash)
+-{
+-	bool ret;
+-	char *path;
+-
+-	xasprintf(&path, "tls/hash/%s", host);
+-	ret = configWriteString(path, hash, 0);
+-	free(path);
+-	return ret;
+-}
+-
+@@ -46,4 +34,0 @@
+-	struct tls_config *cfg;
+-	const char *peer_hash;
+-	char *cert_path;
+-
+@@ -58,76 +43,13 @@
+-	if (snet_ctx->tls) {
+-		if (!(snet_ctx->tls_ctx = tls_client())) {
+-			logErr("Could not create tls client context");
+-			return false;
+-		}
+-		if (!(cfg = tls_config_new())) {
+-			logErr("Could not create tls configuration structure");
+-			return false;
+-		}
+-		/* figure out certificate hash business */
+-		if (!(snet_ctx->tls_hash = load_cert_hash(snet_ctx->host))) {
+-			if (!snet_ctx->tls_tofu) {
+-				logErr("No certificate hash available");
+-				return false;
+-			}
+-			/* if we are trusting on first use we just defer this
+-			 * until a successful handshake */
+-		}
+-		/* set client certificate */
+-		cert_path = osGetHomeConfigPath("tls/cert");
+-		if (osFileExists(cert_path)) {
+-			if (tls_config_set_key_file(cfg, cert_path)) {
+-				logErr("Could not load client key: %s", tls_error(snet_ctx->tls_ctx));
+-				tls_config_free(cfg);
+-				free(cert_path);
+-				return false;
+-			}
+-			if (tls_config_set_cert_file(cfg, cert_path)) {
+-				logErr("Could not load client certificate: %s", tls_error(snet_ctx->tls_ctx));
+-				tls_config_free(cfg);
+-				free(cert_path);
+-				return false;
+-			}
+-		}
+-		free(cert_path);
+-		/* we operate on hashes instead -- this is fine for now */
+-		tls_config_insecure_noverifycert(cfg);
+-		tls_config_insecure_noverifyname(cfg);
+-		if (tls_configure(snet_ctx->tls_ctx, cfg)) {
+-			logErr("Could not configure TLS context: %s", tls_error(snet_ctx->tls_ctx));
+-			tls_config_free(cfg);
+-			return false;
+-		}
+-		tls_config_free(cfg);
+-		if (tls_connect_socket(snet_ctx->tls_ctx, snet_ctx->fd, snet_ctx->host)) {
+-			logErr("tls_connect error: %s", tls_error(snet_ctx->tls_ctx));
+-			return false;
+-		}
+-		if (tls_handshake(snet_ctx->tls_ctx)) {
+-			logErr("tls_handshake error: %s", tls_error(snet_ctx->tls_ctx));
+-			return false;
+-		}
+-		if (!(peer_hash = tls_peer_cert_hash(snet_ctx->tls_ctx))) {
+-			logErr("Server provided no certificate");
+-			return false;
+-		}
+-		if (!snet_ctx->tls_hash) {
+-			logInfo("Trust-on-first-use enabled, saving hash %s", tls_peer_cert_hash(snet_ctx->tls_ctx));
+-			snet_ctx->tls_hash = xstrdup(peer_hash);
+-			if (!store_cert_hash(snet_ctx->host, peer_hash)) {
+-				logErr("Could not save certificate hash");
+-				/* we don't want the connection to proceed if
+-				 * we can't save the hash -- otherwise, 'trust
+-				 * on first use' just becomes 'trust on every
+-				 * use' and a total waste of time */
+-				return false;
+-			}
+-		}
+-		if (strcasecmp(snet_ctx->tls_hash, peer_hash)) {
+-			logErr("CERTIFICATE HASH MISMATCH: %s (client) != %s (server)", snet_ctx->tls_hash, peer_hash);
+-			return false;
+-		}
+-	}
+-	return true;
+-}
+-
++	snet_ctx->tls_hash = load_cert_hash(snet_ctx->host);
++	char *pem = osGetHomeConfigPath("tls/cert");
++	snet_ctx->tls_ctx = deskskim_pinned_input(snet_ctx->fd, pem, snet_ctx->tls_hash);
++	free(pem);
++	if (!snet_ctx->tls_ctx) {
++		logErr("Pinned input TLS verification failed");
++		return false;
++	}
++	return true;
++}
++
++
++static uint32_t syn_get_time(void);
+@@ -141,0 +64,5 @@
++	// An authentication refusal may close a new input connection immediately.
++	const uint32_t elapsed = syn_get_time() - snet_ctx->last_attempt;
++	if (snet_ctx->last_attempt && elapsed < 1000)
++		syn_ctx->m_sleepFunc(syn_ctx->m_cookie, 1000 - elapsed);
++	snet_ctx->last_attempt = syn_get_time();
+@@ -176,16 +103,4 @@
+-static bool tls_write_full(struct tls *ctx, const unsigned char *buf, size_t len)
+-{
+-	while (len) {
+-		ssize_t ret;
+-		ret = tls_write(ctx, buf, len);
+-		if (ret == TLS_WANT_POLLIN || ret == TLS_WANT_POLLOUT) {
+-			continue;
+-		}
+-		if (ret == -1) {
+-			logErr("tls_write failed: %s", tls_error(ctx));
+-			return false;
+-		}
+-		buf += ret;
+-		len -= ret;
+-	}
+-	return true;
++static bool tls_write_full(SSL *ctx, const unsigned char *buf, size_t len)
++{
++	size_t written = 0;
++	return SSL_write_ex(ctx, buf, len, &written) == 1 && written == len;
+@@ -219,2 +134 @@
+-	netPollFd[POLLFD_CLIP_MON].fd = clipMonitorFd;
+-	int nfd = syn_ctx->m_connected ? POLLFD_COUNT : 1;
++	int nfd = syn_ctx->m_connected ? POLLFD_WL + 1 : 1;
+@@ -224,0 +139,5 @@
++			if (syn_ctx->m_infoCurrent && snet_ctx->tls_ctx && !snet_ctx->extension_started) {
++				snet_ctx->extension_started = true;
++				if (!deskskim_extension_open(snet_ctx))
++					logErr("Could not launch the authenticated clipboard worker");
++			}
+@@ -236,8 +155,3 @@
+-			clipMonitorPollProc(&netPollFd[POLLFD_CLIP_MON]);
+-			sigHandleRun();
+-			for (int i = POLLFD_CLIP_UPDATER; i < POLLFD_COUNT; ++i) {
+-				clipMonitorPollProc(netPollFd + i);
+-				sigHandleRun();
+-			}
+-		}
+-		nfd = syn_ctx->m_connected ? POLLFD_COUNT : 1;
++
++		}
++		nfd = syn_ctx->m_connected ? POLLFD_WL + 1 : 1;
+@@ -259,3 +173 @@
+-		do {
+-			*out_len = tls_read(snet_ctx->tls_ctx, buf, max_len);
+-		} while (*out_len == TLS_WANT_POLLIN || *out_len == TLS_WANT_POLLOUT);
++		*out_len = SSL_read(snet_ctx->tls_ctx, buf, max_len);
+@@ -294,0 +207 @@
++	snet_ctx->extension_fd = -1;
+@@ -310,9 +223,7 @@
+-	if (snet_ctx->tls_ctx) {
+-		if (tls_close(snet_ctx->tls_ctx)) {
+-			logErr("tls_close error: %s", snet_ctx->tls_ctx);
+-		}
+-		free(snet_ctx->tls_hash);
+-		snet_ctx->tls_hash = NULL;
+-		tls_free(snet_ctx->tls_ctx);
+-		snet_ctx->tls_ctx = NULL;
+-	}
++	deskskim_extension_close(snet_ctx);
++	snet_ctx->extension_started = false;
++	snet_ctx->syn_ctx->m_infoCurrent = false;
++	SSL_free(snet_ctx->tls_ctx);
++	snet_ctx->tls_ctx = NULL;
++	free(snet_ctx->tls_hash);
++	snet_ctx->tls_hash = NULL;
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -173 +173 @@
+-	bool use_clipboard = true;
++	bool use_clipboard = false;
+@@ -198 +198 @@
+-	enable_crypto = configTryBool("tls/enable", false);
++	enable_crypto = configTryBool("tls/enable", true);
+@@ -298,0 +299,4 @@
++	if (!enable_crypto || enable_tofu) {
++		logErr("DeskSkim requires an explicitly pinned TLS peer");
++		return EXIT_FAILURE;
++	}
+diff --git a/src/wl_input.c b/src/wl_input.c
+--- a/src/wl_input.c
++++ b/src/wl_input.c
+@@ -237,10 +237,18 @@
+ void wlKey(struct wlContext *ctx, int key, int id, int state)
+ {
+ 	int oldkey = key;
++	/* Deskflow's Windows extended scan 0x11d is not an XKB right Control code. */
++	const int deskflow_right_control = 0xefe4;
++	xkb_keycode_t right_control = XKB_KEYCODE_INVALID;
++	if (id == deskflow_right_control && key == 0x11d) {
++		right_control = xkb_keymap_key_by_name(ctx->input.xkb_map, "RCTL");
++	}
+ 
+ 	if ((id < ctx->input.id_count) && ctx->input.id_keymap_valid[id]) {
+ 		key = ctx->input.id_keymap[id];
+ 		logDbg("Key %d remapped to %d by id %d", oldkey, key, id);
++	} else if (right_control != XKB_KEYCODE_INVALID) {
++		key = (int)right_control;
+ 	} else {
+ 		if (key >= ctx->input.key_count) {
+ 			logWarn("Key %d outside configured keymap, dropping", key);

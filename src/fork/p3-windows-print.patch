@@ -1,0 +1,116 @@
+diff --git a/src/lib/platform/MSWindowsComputer.cpp b/src/lib/platform/MSWindowsComputer.cpp
+--- a/src/lib/platform/MSWindowsComputer.cpp
++++ b/src/lib/platform/MSWindowsComputer.cpp
+@@ -603,6 +603,8 @@
+   if (!err) {
+     m_hotKeys.try_emplace(id, HotKeyItem(vk, modifiers));
+     m_hotKeyToIDMap[HotKeyItem(vk, modifiers)] = id;
++    if (vk == VK_SNAPSHOT)
++      m_hook.setPrintHotkey(modifiers, true);
+   } else {
+     m_oldHotKeyIDs.push_back(id);
+     m_hotKeys.erase(id);
+@@ -641,6 +643,8 @@
+   }
+
+   // discard hot key from map and record old id for reuse
++  if (i->second.getVirtualKey() == VK_SNAPSHOT)
++    m_hook.setPrintHotkey(i->second.getModifierMask(), false);
+   m_hotKeyToIDMap.erase(i->second);
+   m_hotKeys.erase(i);
+   m_oldHotKeyIDs.push_back(id);
+diff --git a/src/lib/platform/MSWindowsComputer.h b/src/lib/platform/MSWindowsComputer.h
+--- a/src/lib/platform/MSWindowsComputer.h
++++ b/src/lib/platform/MSWindowsComputer.h
+@@ -233,6 +233,7 @@
+     HotKeyItem(UINT vk, UINT modifiers);
+
+     UINT getVirtualKey() const;
++    UINT getModifierMask() const { return m_mask; }
+
+     bool operator<(const HotKeyItem &) const;
+
+diff --git a/src/lib/platform/MSWindowsHook.cpp b/src/lib/platform/MSWindowsHook.cpp
+--- a/src/lib/platform/MSWindowsHook.cpp
++++ b/src/lib/platform/MSWindowsHook.cpp
+@@ -12,6 +12,9 @@
+
+ #include <cstring>
+ #include <mutex>
++
++#include <atomic>
++#include <utility>
+
+ #ifndef WM_MOUSEHWHEEL
+ #define WM_MOUSEHWHEEL 0x020E
+@@ -41,6 +44,8 @@
+ static std::mutex g_keyStateMutex;
+ static DWORD g_hookThread = 0;
+ static bool g_fakeServerInput = false;
++static std::atomic<unsigned> g_printHotkeys{0};
++static bool g_printConsumed = false;
+ static BOOL g_isPrimary = TRUE;
+
+ MSWindowsHook::~MSWindowsHook()
+@@ -223,6 +228,32 @@
+   }
+ }
+
++void MSWindowsHook::setPrintHotkey(UINT modifiers, bool registered)
++{
++  const unsigned bit = 1u << (modifiers & (MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_WIN));
++  if (registered)
++    g_printHotkeys.fetch_or(bit);
++  else
++    g_printHotkeys.fetch_and(~bit);
++}
++
++static bool consumePrintHotkey(const BYTE keys[256], bool released)
++{
++  if (released)
++    return std::exchange(g_printConsumed, false);
++  unsigned modifiers = 0;
++  if ((keys[VK_SHIFT] | keys[VK_LSHIFT] | keys[VK_RSHIFT]) & 0x80)
++    modifiers |= MOD_SHIFT;
++  if ((keys[VK_CONTROL] | keys[VK_LCONTROL] | keys[VK_RCONTROL]) & 0x80)
++    modifiers |= MOD_CONTROL;
++  if ((keys[VK_MENU] | keys[VK_LMENU] | keys[VK_RMENU]) & 0x80)
++    modifiers |= MOD_ALT;
++  if ((keys[VK_LWIN] | keys[VK_RWIN]) & 0x80)
++    modifiers |= MOD_WIN;
++  g_printConsumed |= (g_printHotkeys.load() & (1u << modifiers)) != 0;
++  return g_printConsumed;
++}
++
+ static bool keyboardHookHandler(WPARAM wParam, LPARAM lParam)
+ {
+   DWORD vkCode = static_cast<DWORD>(wParam);
+@@ -260,6 +291,8 @@
+   // we need the keyboard state for ToAscii()
+   BYTE keys[256];
+   keyboardGetState(keys, vkCode, kf_up);
++  // RegisterHotKey alone does not prevent the OS from copying a full-screen image.
++  const bool printHandled = vkCode == VK_SNAPSHOT && consumePrintHotkey(keys, kf_up);
+
+   // Update the physical state before ignoring a dead key release so it cannot remain down in the resync snapshot.
+   if ((g_deadVirtKey == wParam || g_deadRelease == wParam) && (lParam & 0x80000000u) != 0) {
+@@ -442,7 +475,7 @@
+     }
+   }
+
+-  return false;
++  return printHandled;
+ }
+
+ #if !NO_GRAB_KEYBOARD
+diff --git a/src/lib/platform/MSWindowsHook.h b/src/lib/platform/MSWindowsHook.h
+--- a/src/lib/platform/MSWindowsHook.h
++++ b/src/lib/platform/MSWindowsHook.h
+@@ -61,6 +61,7 @@
+   void setZone(int32_t x, int32_t y, int32_t w, int32_t h, int32_t jumpZoneSize);
+
+   void setMode(EHookMode mode);
++  void setPrintHotkey(UINT modifiers, bool registered);
+
+   //! Copy the hook's physical key state; false until it has observed an event.
+   static bool getPhysicalKeyState(BYTE keys[256]);

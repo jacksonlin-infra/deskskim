@@ -1,0 +1,532 @@
+diff --git a/src/lib/gui/dialogs/SettingsDialog.cpp b/src/lib/gui/dialogs/SettingsDialog.cpp
+--- a/src/lib/gui/dialogs/SettingsDialog.cpp
++++ b/src/lib/gui/dialogs/SettingsDialog.cpp
+@@ -33,8 +33,8 @@
+   ui->cbAutoUpdate->hide();
+   ui->formLayout_2->setRowVisible(ui->widget, false);
+   layout()->setContentsMargins(0, 0, 0, 0);
++  layout()->setSpacing(12);
+   layout()->addWidget(m_buttonBox);
+-  ui->tabWidget->setCurrentIndex(0);
+ 
+   // these are enabled by the control next to them
+   ui->lineCommandEnter->setEnabled(false);
+@@ -47,13 +47,6 @@
+   ui->comboTlsKeyLength->setItemIcon(0, QIcon::fromTheme(QStringLiteral("security-medium")));
+   ui->comboTlsKeyLength->setItemIcon(1, QIcon::fromTheme(QIcon::ThemeIcon::SecurityHigh));
+   ui->lblTlsCertInfo->setFixedSize(28, 28);
+-
+-  ui->rbIconMono->setIcon(QIcon::fromTheme(QStringLiteral("%1-symbolic").arg(kRevFqdnName)));
+-  ui->rbIconColorful->setIcon(QIcon::fromTheme(kRevFqdnName));
+-
+-  // force the first tab, since qt creator sets the active tab as the last one
+-  // the developer was looking at, and it's easy to accidentally save that.
+-  ui->tabWidget->setCurrentIndex(0);
+ 
+   // Populate the list of IP addresses
+   const auto validAddresses = NetworkMonitor::validAddresses();
+@@ -74,6 +67,11 @@
+ 
+   setButtonBoxEnabledButtons();
+   initConnections();
++}
++
++QFrame *SettingsDialog::generalSettings() const
++{
++  return ui->generalSettings;
+ }
+ 
+ void SettingsDialog::changeEvent(QEvent *e)
+@@ -106,7 +104,6 @@
+   connect(ui->comboLogLevel, &QComboBox::currentIndexChanged, this, &SettingsDialog::logLevelChanged);
+ 
+   // Connect modifiable controls
+-  connect(ui->rbIconMono, &QRadioButton::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->sbPort, &QSpinBox::valueChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->comboLogLevel, &QComboBox::currentIndexChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->comboInterface, &QComboBox::currentIndexChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+@@ -226,7 +223,6 @@
+   Settings::setValue(Settings::Security::Certificate, ui->lineTlsCertPath->text());
+   Settings::setValue(Settings::Security::TlsEnabled, ui->groupSecurity->isChecked());
+   Settings::setValue(Settings::Gui::CloseToTray, ui->rbCloseToTray->isChecked());
+-  Settings::setValue(Settings::Gui::SymbolicTrayIcon, ui->rbIconMono->isChecked());
+   Settings::setValue(Settings::Security::CheckPeers, ui->cbRequireClientCert->isChecked());
+   const bool shareClipboard = ui->groupSecurity->isChecked() && ui->cbRequireClientCert->isChecked() &&
+                               ui->cbAuthenticatedClipboard->isChecked();
+@@ -275,11 +271,6 @@
+   if (!deskflow::platform::isWindows())
+     ui->groupService->setVisible(false);
+ 
+-  if (Settings::value(Settings::Gui::SymbolicTrayIcon).toBool())
+-    ui->rbIconMono->setChecked(true);
+-  else
+-    ui->rbIconColorful->setChecked(true);
+-
+   const auto autoHide = Settings::value(Settings::Gui::Autohide).toBool();
+   ui->rbAutoHide->setChecked(autoHide);
+   ui->rbShowOnStart->setChecked(!autoHide);
+@@ -376,8 +367,6 @@
+   ui->groupLogToFile->setEnabled(writable);
+   ui->cbShowVersion->setEnabled(writable);
+   ui->cbGuiDebug->setEnabled(writable);
+-  ui->rbIconColorful->setEnabled(writable);
+-  ui->rbIconMono->setEnabled(writable);
+   ui->rbAutoHide->setEnabled(writable);
+   ui->rbShowOnStart->setEnabled(writable);
+   ui->btnClearAllSettings->setEnabled(writable);
+@@ -397,7 +386,7 @@
+   if (!Settings::isPortableMode()) {
+     ui->groupService->setEnabled(writable);
+     ui->cbElevateDaemon->setEnabled(writable && serviceChecked);
+-  } else if (ui->groupService->isVisibleTo(ui->tabAdvanced)) {
++  } else {
+     ui->groupService->setVisible(false);
+   }
+ 
+@@ -435,7 +424,6 @@
+       (ui->cbAutoUpdate->isChecked() != Settings::value(Settings::Gui::AutoUpdateCheck).toBool()) ||
+       (ui->cbGuiDebug->isChecked() != Settings::value(Settings::Log::GuiDebug).toBool()) ||
+       (ui->cbShowVersion->isChecked() != Settings::value(Settings::Gui::ShowVersionInTitle).toBool()) ||
+-      (ui->rbIconMono->isChecked() != Settings::value(Settings::Gui::SymbolicTrayIcon).toBool()) ||
+       (ui->groupService->isChecked() != (processMode == Settings::ProcessMode::Service)) ||
+       (ui->lineTlsCertPath->text() != Settings::value(Settings::Security::Certificate).toString()) ||
+       (ui->comboTlsKeyLength->currentText() != Settings::value(Settings::Security::KeySize).toString()) ||
+@@ -470,7 +458,6 @@
+       (ui->cbAutoUpdate->isChecked() == Settings::defaultValue(Settings::Gui::AutoUpdateCheck).toBool()) &&
+       (ui->cbGuiDebug->isChecked() == Settings::defaultValue(Settings::Log::GuiDebug).toBool()) &&
+       (ui->cbShowVersion->isChecked() == Settings::defaultValue(Settings::Gui::ShowVersionInTitle).toBool()) &&
+-      (ui->rbIconMono->isChecked() == Settings::defaultValue(Settings::Gui::SymbolicTrayIcon).toBool()) &&
+       (ui->groupService->isChecked() == (processMode == Settings::ProcessMode::Service)) &&
+       (ui->comboInterface->currentIndex() == 0) &&
+       (ui->lineTlsCertPath->text() == Settings::defaultValue(Settings::Security::Certificate).toString()) &&
+@@ -504,8 +491,8 @@
+   ui->lineCommandExit->setText(Settings::defaultValue(Settings::Core::ComputerExitCommand).toString());
+ 
+   const auto autoHide = Settings::defaultValue(Settings::Gui::Autohide).toBool();
+-  ui->rbCloseToTray->setChecked(autoHide);
+-  ui->rbExitOnClose->setChecked(!autoHide);
++  ui->rbAutoHide->setChecked(autoHide);
++  ui->rbShowOnStart->setChecked(!autoHide);
+ 
+   const auto closeToTray = Settings::defaultValue(Settings::Gui::CloseToTray).toBool();
+   ui->rbCloseToTray->setChecked(closeToTray);
+@@ -516,11 +503,6 @@
+ 
+   if (!deskflow::platform::isWindows())
+     ui->groupService->setVisible(false);
+-
+-  if (Settings::defaultValue(Settings::Gui::SymbolicTrayIcon).toBool())
+-    ui->rbIconMono->setChecked(true);
+-  else
+-    ui->rbIconColorful->setChecked(true);
+ 
+   ui->lblDebugWarning->setVisible(false);
+ 
+diff --git a/src/lib/gui/dialogs/SettingsDialog.h b/src/lib/gui/dialogs/SettingsDialog.h
+--- a/src/lib/gui/dialogs/SettingsDialog.h
++++ b/src/lib/gui/dialogs/SettingsDialog.h
+@@ -12,6 +12,7 @@
+ #include <memory>
+ 
+ class SettingsDialogButtonBox;
++class QFrame;
+ 
+ namespace Ui {
+ class SettingsDialog;
+@@ -24,6 +25,7 @@
+ public:
+   explicit SettingsDialog(QWidget *parent);
+   ~SettingsDialog() override;
++  QFrame *generalSettings() const;
+ 
+ Q_SIGNALS:
+   void saved();
+diff --git a/src/lib/gui/dialogs/SettingsDialog.ui b/src/lib/gui/dialogs/SettingsDialog.ui
+--- a/src/lib/gui/dialogs/SettingsDialog.ui
++++ b/src/lib/gui/dialogs/SettingsDialog.ui
+@@ -12,101 +12,84 @@
+   </property>
+   <layout class="QVBoxLayout" name="verticalLayout_3">
+    <item>
+-    <widget class="QTabWidget" name="tabWidget">
+-     <widget class="QWidget" name="tabGeneral">
+-      <attribute name="title">
+-       <string>&amp;General</string>
+-      </attribute>
++    <widget class="QFrame" name="generalSettings">
++     <property name="settingsSection" stdset="0">
++      <bool>true</bool>
++     </property>
+      <layout class="QVBoxLayout" name="verticalLayout_6">
+       <property name="spacing">
+-        <number>9</number>
++       <number>10</number>
+       </property>
+       <property name="leftMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="topMargin">
+-        <number>12</number>
++       <number>14</number>
+       </property>
+       <property name="rightMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="bottomMargin">
+-        <number>12</number>
++       <number>14</number>
+       </property>
+       <item>
+-        <widget class="QCheckBox" name="cbAutoUpdate">
+-         <property name="text">
+-          <string>Check for updates on startup</string>
++       <widget class="QLabel" name="generalSettingsTitle">
++        <property name="settingsHeading" stdset="0">
++         <bool>true</bool>
+         </property>
+-        </widget>
+-       </item>
+-       <item>
+-        <widget class="QCheckBox" name="cbPreventSleep">
+         <property name="text">
+-          <string>Prevent this computer from going to sleep</string>
++         <string>General preferences</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+-        <layout class="QFormLayout" name="formLayout">
+-         <item row="1" column="1">
+-          <widget class="QRadioButton" name="rbIconColorful">
+-           <property name="text">
+-            <string>Colorful</string>
+-           </property>
+-          </widget>
+-         </item>
+-         <item row="0" column="1">
+-          <widget class="QRadioButton" name="rbIconMono">
++       <widget class="QCheckBox" name="cbAutoUpdate">
+         <property name="text">
+-            <string>Monocolor</string>
++         <string>Check for updates on startup</string>
+         </property>
+        </widget>
+       </item>
+-         <item row="0" column="0">
+-          <widget class="QLabel" name="lblTrayIconStyle">
++      <item>
++       <widget class="QCheckBox" name="cbPreventSleep">
+         <property name="text">
+-            <string>Tray icon style</string>
++         <string>Prevent this computer from going to sleep</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
++    </widget>
+    </item>
+    <item>
+-        <spacer name="verticalSpacer_3">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
++    <widget class="QFrame" name="windowSettings">
++     <property name="settingsSection" stdset="0">
++      <bool>true</bool>
+      </property>
+-        </spacer>
+-       </item>
+-      </layout>
+-     </widget>
+-     <widget class="QWidget" name="tabWindow">
+-      <attribute name="title">
+-       <string>&amp;Window</string>
+-      </attribute>
+      <layout class="QVBoxLayout" name="verticalLayout_14">
+       <property name="spacing">
+-        <number>9</number>
++       <number>10</number>
+       </property>
+       <property name="leftMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="topMargin">
+-        <number>12</number>
++       <number>14</number>
+       </property>
+       <property name="rightMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="bottomMargin">
+-        <number>12</number>
++       <number>14</number>
++      </property>
++      <item>
++       <widget class="QLabel" name="windowSettingsTitle">
++        <property name="settingsHeading" stdset="0">
++         <bool>true</bool>
+         </property>
++        <property name="text">
++         <string>Window preferences</string>
++        </property>
++       </widget>
++      </item>
+       <item>
+        <layout class="QFormLayout" name="formLayout_2">
+         <property name="labelAlignment">
+@@ -178,41 +161,40 @@
+         </property>
+        </widget>
+       </item>
+-       <item>
+-        <spacer name="verticalSpacer_11">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+      </layout>
+     </widget>
+-     <widget class="QWidget" name="tabLog">
+-      <attribute name="title">
+-       <string>&amp;Logs</string>
+-      </attribute>
++   </item>
++   <item>
++    <widget class="QFrame" name="logSettings">
++     <property name="settingsSection" stdset="0">
++      <bool>true</bool>
++     </property>
+      <layout class="QVBoxLayout" name="verticalLayout">
+       <property name="spacing">
+-        <number>9</number>
++       <number>10</number>
+       </property>
+       <property name="leftMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="topMargin">
+-        <number>12</number>
++       <number>14</number>
+       </property>
+       <property name="rightMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="bottomMargin">
+-        <number>12</number>
++       <number>14</number>
++      </property>
++      <item>
++       <widget class="QLabel" name="logSettingsTitle">
++        <property name="settingsHeading" stdset="0">
++         <bool>true</bool>
+         </property>
++        <property name="text">
++         <string>Log settings</string>
++        </property>
++       </widget>
++      </item>
+       <item>
+        <layout class="QHBoxLayout" name="horizontalLayout_4">
+         <item>
+@@ -353,41 +335,40 @@
+         </property>
+        </widget>
+       </item>
+-       <item>
+-        <spacer name="verticalSpacer_4">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+      </layout>
+     </widget>
+-     <widget class="QWidget" name="tabNetwork">
+-      <attribute name="title">
+-       <string>&amp;Network</string>
+-      </attribute>
++   </item>
++   <item>
++    <widget class="QFrame" name="networkSettings">
++     <property name="settingsSection" stdset="0">
++      <bool>true</bool>
++     </property>
+      <layout class="QVBoxLayout" name="verticalLayout_7">
+       <property name="spacing">
+-        <number>9</number>
++       <number>10</number>
+       </property>
+       <property name="leftMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="topMargin">
+-        <number>12</number>
++       <number>14</number>
+       </property>
+       <property name="rightMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="bottomMargin">
+-        <number>12</number>
++       <number>14</number>
++      </property>
++      <item>
++       <widget class="QLabel" name="networkSettingsTitle">
++        <property name="settingsHeading" stdset="0">
++         <bool>true</bool>
++        </property>
++        <property name="text">
++         <string>Network and security</string>
+         </property>
++       </widget>
++      </item>
+       <item>
+        <layout class="QHBoxLayout" name="horizontalLayout">
+         <item>
+@@ -657,41 +638,40 @@
+         </layout>
+        </widget>
+       </item>
+-       <item>
+-        <spacer name="verticalSpacer_5">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+      </layout>
+     </widget>
+-     <widget class="QWidget" name="tabAdvanced">
+-      <attribute name="title">
+-       <string>&amp;Advanced</string>
+-      </attribute>
++   </item>
++   <item>
++    <widget class="QFrame" name="systemSettings">
++     <property name="settingsSection" stdset="0">
++      <bool>true</bool>
++     </property>
+      <layout class="QVBoxLayout" name="verticalLayout_4">
+       <property name="spacing">
+-        <number>9</number>
++       <number>10</number>
+       </property>
+       <property name="leftMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="topMargin">
+-        <number>12</number>
++       <number>14</number>
+       </property>
+       <property name="rightMargin">
+-        <number>12</number>
++       <number>17</number>
+       </property>
+       <property name="bottomMargin">
+-        <number>12</number>
++       <number>14</number>
+       </property>
++      <item>
++       <widget class="QLabel" name="systemSettingsTitle">
++        <property name="settingsHeading" stdset="0">
++         <bool>true</bool>
++        </property>
++        <property name="text">
++         <string>System settings</string>
++        </property>
++       </widget>
++      </item>
+       <item>
+        <widget class="QGroupBox" name="groupService">
+         <property name="enabled">
+@@ -756,19 +736,6 @@
+         </item>
+        </layout>
+       </item>
+-       <item>
+-        <spacer name="verticalSpacer">
+-         <property name="orientation">
+-          <enum>Qt::Orientation::Vertical</enum>
+-         </property>
+-         <property name="sizeHint" stdset="0">
+-          <size>
+-           <width>20</width>
+-           <height>0</height>
+-          </size>
+-         </property>
+-        </spacer>
+-       </item>
+       <item>
+        <widget class="QPushButton" name="btnClearAllSettings">
+         <property name="text">
+@@ -778,7 +745,6 @@
+       </item>
+      </layout>
+     </widget>
+-    </widget>
+    </item>
+   </layout>
+  </widget>
+diff --git a/translations/deskskim_zh_CN.ts b/translations/deskskim_zh_CN.ts
+--- a/translations/deskskim_zh_CN.ts
++++ b/translations/deskskim_zh_CN.ts
+@@ -1112,6 +1112,26 @@
+ <context>
+     <name>SettingsDialog</name>
+     <message>
++        <source>General preferences</source>
++        <translation>通用设置</translation>
++    </message>
++    <message>
++        <source>Window preferences</source>
++        <translation>窗口设置</translation>
++    </message>
++    <message>
++        <source>Log settings</source>
++        <translation>日志设置</translation>
++    </message>
++    <message>
++        <source>Network and security</source>
++        <translation>网络与安全</translation>
++    </message>
++    <message>
++        <source>System settings</source>
++        <translation>系统设置</translation>
++    </message>
++    <message>
+         <source>Preferences</source>
+         <translation>首选项</translation>
+     </message>

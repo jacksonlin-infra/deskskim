@@ -1,0 +1,278 @@
+--- a/src/lib/common/Settings.cpp
++++ b/src/lib/common/Settings.cpp
+@@ -537,6 +537,9 @@
+ 
+ QStringList Settings::knownComputers()
+ {
++  // The GUI commits the device records before asking the separate core
++  // process to reload links. Refresh the core's cached INI before parsing.
++  instance()->m_settings->sync();
+   const QStringList knownGroups = instance()->m_settings->childGroups();
+   QStringList computers;
+   for (const auto &group : knownGroups) {
+--- a/src/lib/gui/config/ComputerList.cpp
++++ b/src/lib/gui/config/ComputerList.cpp
+@@ -30,7 +30,8 @@
+   const int BOTTOM_RIGHT = 6;
+   const int BOTTOM_LEFT = 7;
+ 
+-  std::array<int, 8> indexes = {UNSET};
++  std::array<int, 8> indexes;
++  indexes.fill(UNSET);
+ 
+   if (serverIndex >= 0 && serverIndex < size) {
+     indexes[LEFT] = (serverIndex - 1) % width != width - 1 ? (serverIndex - 1) : UNSET;
+@@ -77,7 +78,8 @@
+   auto indexes = getNeighborsIndexes(serverIndex, m_width, static_cast<int>(size()));
+ 
+   bool isAdded = false;
+-  for (const auto &index : indexes) {
++  for (int direction = 0; direction < 4; ++direction) {
++    const auto index = indexes[direction];
+     if (index >= 0 && index < size()) {
+       auto &computer = operator[](index);
+       if (computer.isNull()) {
+@@ -89,6 +91,17 @@
+   }
+ 
+   if (!isAdded) {
++    for (int i = 0; i < size(); ++i) {
++      if (at(i).isNull()) continue;
++      const auto adjacent = getNeighborsIndexes(i, m_width, static_cast<int>(size()));
++      for (int direction = 0; direction < 4; ++direction) {
++        const int candidate = adjacent[direction];
++        if (candidate >= 0 && candidate < size() && at(candidate).isNull()) {
++          operator[](candidate) = newComputer;
++          return;
++        }
++      }
++    }
+     addComputerToFirstEmpty(newComputer);
+   }
+ }
+--- a/src/lib/gui/config/ServerConfig.cpp
++++ b/src/lib/gui/config/ServerConfig.cpp
+@@ -32,8 +32,6 @@
+ 
+ };
+ 
+-const int serverDefaultIndex = 7;
+-
+ ServerConfig::ServerConfig(int columns, int rows) : m_computers(columns), m_columns(columns), m_rows(rows)
+ {
+   recall();
+@@ -121,7 +119,7 @@
+   for (int i = 0; i < numComputers; i++) {
+     settings().setArrayIndex(i);
+     computers()[i].loadSettings(settings());
+-    if (getServerName() == computers()[i].name()) {
++    if (!computers()[i].isNull() && getServerName().compare(computers()[i].name(), Qt::CaseInsensitive) == 0) {
+       computers()[i].markAsServer();
+     }
+   }
+@@ -137,6 +135,8 @@
+   settings().endArray();
+ 
+   settings().endGroup();
++  if (Settings::value(Settings::Core::CoreMode).value<Settings::CoreMode>() == Settings::CoreMode::Server)
++    ensurePrimary();
+ }
+ 
+ int ServerConfig::adjacentComputerIndex(int idx, int deltaColumn, int deltaRow) const
+@@ -282,7 +282,7 @@
+   bool isExists = false;
+ 
+   for (const auto &computer : computers()) {
+-    if (!computer.isNull() && computer.name() == computerName) {
++    if (!computer.isNull() && computer.name().compare(computerName, Qt::CaseInsensitive) == 0) {
+       isExists = true;
+       break;
+     }
+@@ -291,7 +291,7 @@
+   return isExists;
+ }
+ 
+-void ServerConfig::addClient(const QString &clientName)
++void ServerConfig::ensurePrimary()
+ {
+   int serverIndex = -1;
+   const auto computerName = Settings::value(Settings::Core::ComputerName).toString();
+@@ -302,7 +302,13 @@
+     fixNoServer(computerName, serverIndex);
+   }
+ 
+-  m_computers.addComputerByPriority(Computer(clientName));
++}
++
++void ServerConfig::addClient(const QString &clientName)
++{
++  ensurePrimary();
++  if (!clientName.isEmpty() && !computerExists(clientName))
++    m_computers.addComputerByPriority(Computer(clientName));
+ }
+ 
+ void ServerConfig::setConfigFile(const QString &configFile) const
+@@ -319,7 +325,7 @@
+ {
+   bool found = false;
+   for (int i = 0; i < computers().size(); i++) {
+-    if (!computers()[i].isNull() && computers()[i].name().compare(name) == 0) {
++    if (!computers()[i].isNull() && computers()[i].name().compare(name, Qt::CaseInsensitive) == 0) {
+       index = i;
+       found = true;
+       break;
+@@ -330,15 +336,32 @@
+ 
+ bool ServerConfig::fixNoServer(const QString &name, int &index)
+ {
+-  bool fixed = false;
+-  if (computers()[serverDefaultIndex].isNull()) {
+-    m_computers[serverDefaultIndex].setName(name);
+-    m_computers[serverDefaultIndex].markAsServer();
+-    index = serverDefaultIndex;
+-    fixed = true;
+-  }
+-
+-  return fixed;
++  if (name.isEmpty() || m_computers.isEmpty())
++    return false;
++  int best = -1;
++  int bestNeighbours = -1;
++  int bestDistance = m_columns + m_rows;
++  for (int i = 0; i < m_computers.size(); ++i) {
++    if (!m_computers[i].isNull()) continue;
++    int neighbours = 0;
++    for (const auto &direction : neighbourDirs) {
++      const int x = i % m_columns + direction.x;
++      const int y = i / m_columns + direction.y;
++      if (x >= 0 && x < m_columns && y >= 0 && y < m_rows && !m_computers[y * m_columns + x].isNull())
++        ++neighbours;
++    }
++    const int distance = qAbs(i % m_columns - m_columns / 2) + qAbs(i / m_columns - m_rows / 2);
++    if (neighbours > bestNeighbours || (neighbours == bestNeighbours && distance < bestDistance)) {
++      best = i;
++      bestNeighbours = neighbours;
++      bestDistance = distance;
++    }
++  }
++  if (best < 0) return false;
++  m_computers[best].setName(name);
++  m_computers[best].markAsServer();
++  index = best;
++  return true;
+ }
+ 
+ QSettingsProxy &ServerConfig::settings()
+--- a/src/lib/gui/config/ServerConfig.h
++++ b/src/lib/gui/config/ServerConfig.h
+@@ -58,6 +58,7 @@
+   int numComputers() const;
+   QString getServerName() const;
+   void updateServerName();
++  void ensurePrimary();
+   QString configFile() const;
+   bool useExternalConfig() const;
+   void addClient(const QString &clientName);
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -582,13 +582,6 @@
+ 
+ void CoreProcess::stop(std::optional<ProcessMode> processModeOption)
+ {
+-#ifdef Q_OS_MACOS
+-  if (!requestOSXAccessibilityPermission()) {
+-    qWarning("Grant Accessibility access to DeskSkim, then choose Start again.");
+-    return;
+-  }
+-#endif
+-
+   QMutexLocker locker(&m_processMutex);
+ 
+   const auto currentMode = Settings::value(Settings::Core::ProcessMode).value<ProcessMode>();
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -210,9 +210,12 @@
+     FingerprintDatabase db;
+     if (coreMode() != CoreMode::Server || !db.read(trustedFingerprintDatabase()) || !db.isTrusted(fp)) return;
+     auto names = Settings::value("deskskimProduct/pairedClients").toMap();
+-    if (names.value(id).toString() == name) return;
+-    names.insert(id, name);
+-    Settings::setValue("deskskimProduct/pairedClients", names);
++    if (names.value(id).toString() != name) {
++      names.insert(id, name);
++      Settings::setValue("deskskimProduct/pairedClients", names);
++    }
++    if (!m_serverConfig.computerExists(name))
++      m_product->addScreen(name);
+     m_product->refresh();
+   });
+   m_logDock->hide();
+--- a/src/lib/gui/OSXHelpers.h
++++ b/src/lib/gui/OSXHelpers.h
+@@ -10,6 +10,7 @@
+ 
+ #include <functional>
+ 
++bool hasOSXAccessibilityPermission();
+ bool requestOSXAccessibilityPermission();
+ void requestOSXNotificationPermission();
+ bool isOSXDevelopmentBuild();
+--- a/src/lib/gui/OSXHelpers.mm
++++ b/src/lib/gui/OSXHelpers.mm
+@@ -27,8 +27,17 @@
+ BOOL s_isSystemShuttingDown = NO;
+ } // namespace
+ 
++bool hasOSXAccessibilityPermission()
++{
++  return AXIsProcessTrusted();
++}
++
+ bool requestOSXAccessibilityPermission()
+ {
++  if (hasOSXAccessibilityPermission()) return true;
++  static bool requested = false;
++  if (requested) return false;
++  requested = true;
+   NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES};
+   return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+ }
+--- a/src/unittests/gui/config/LayoutTrialTests.cpp
++++ b/src/unittests/gui/config/LayoutTrialTests.cpp
+@@ -8,6 +8,7 @@
+ #include "gui/ComputerSetupModel.h"
+ #include "gui/config/ServerConfig.h"
+ 
++#include <QSaveFile>
+ #include <QTemporaryDir>
+ #include <QTest>
+ 
+@@ -16,6 +17,28 @@
+   Q_OBJECT
+ 
+ private Q_SLOTS:
++  void reloadSeesDevicesWrittenByAnotherProcess()
++  {
++    QTemporaryDir dir;
++    const auto profile = dir.filePath("host.ini");
++    Settings::setSettingsFile(profile);
++    Settings::save(false);
++    QVERIFY(!Settings::knownComputers().contains("omarchy"));
++
++    // Reproduce a separate GUI atomically updating the INI on disk. Another
++    // QSettings instance in this process would share the cache under test.
++    QFile previous(profile);
++    QVERIFY(previous.open(QIODevice::ReadOnly));
++    const auto old = previous.readAll();
++    previous.close();
++    QSaveFile updated(profile);
++    QVERIFY(updated.open(QIODevice::WriteOnly));
++    updated.write(old);
++    updated.write("\n[computer_omarchy]\nname=omarchy\n");
++    QVERIFY(updated.commit());
++    QVERIFY(Settings::knownComputers().contains("omarchy"));
++  }
++
+   void switchOutAndBackIsRequiredEachTime()
+   {
+     deskflow::LayoutTrial trial("primary");

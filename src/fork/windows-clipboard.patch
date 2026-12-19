@@ -1,0 +1,226 @@
+diff --git a/src/lib/platform/CMakeLists.txt b/src/lib/platform/CMakeLists.txt
+index 59f869e..77f90ef 100644
+--- a/src/lib/platform/CMakeLists.txt
++++ b/src/lib/platform/CMakeLists.txt
+@@ -181,6 +181,9 @@ endif()
+ add_library(platform STATIC ${PLATFORM_SOURCES})
+ 
+ target_link_libraries(platform PUBLIC client ${libs})
++if(WIN32)
++  target_link_libraries(platform PRIVATE Qt6::Gui)
++endif()
+ 
+ if(UNIX)
+   target_link_libraries(platform PRIVATE net app)
+diff --git a/src/lib/platform/MSWindowsClipboard.cpp b/src/lib/platform/MSWindowsClipboard.cpp
+index bdcffd4..3d986be 100644
+--- a/src/lib/platform/MSWindowsClipboard.cpp
++++ b/src/lib/platform/MSWindowsClipboard.cpp
+@@ -99,7 +99,10 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
+       HANDLE win32Data = converter->fromIClipboard(data);
+       if (win32Data != nullptr) {
+         LOG_DEBUG("add %d bytes to clipboard format: %d", data.size(), format);
+-        m_facade->write(win32Data, converter->getWin32Format());
++        if (format == Format::Bitmap)
++          MSWindowsClipboardBitmapConverter::publish(*m_facade, win32Data);
++        else
++          m_facade->write(win32Data, converter->getWin32Format());
+         isSucceeded = true;
+         break;
+       } else {
+diff --git a/src/lib/platform/MSWindowsClipboardBitmapConverter.cpp b/src/lib/platform/MSWindowsClipboardBitmapConverter.cpp
+index eefff50..fc118c3 100644
+--- a/src/lib/platform/MSWindowsClipboardBitmapConverter.cpp
++++ b/src/lib/platform/MSWindowsClipboardBitmapConverter.cpp
+@@ -9,13 +9,22 @@
+ #include "platform/MSWindowsClipboardBitmapConverter.h"
+ 
+ #include "base/Log.h"
++#include "platform/IMSWindowsClipboardFacade.h"
++
++#include <QBuffer>
++#include <QImage>
+ 
+ #include <QtEndian>
+ 
++#include <algorithm>
+ #include <cstdlib>
++#include <cstring>
+ #include <limits>
++#include <utility>
+ 
+ namespace {
++constexpr qsizetype maxRepresentation = 32 * 1024 * 1024;
++
+ bool normaliseMalformedMacDib(const std::string &data, std::string &normalisedData)
+ {
+   if (data.size() < sizeof(BITMAPINFOHEADER)) {
+@@ -49,6 +58,113 @@ bool normaliseMalformedMacDib(const std::string &data, std::string &normalisedDa
+   LOG_INFO("normalised malformed macOS clipboard image to BI_RGB");
+   return true;
+ }
++// Decode only bounded layouts whose component order and alpha are unambiguous.
++QImage packedImage(const BITMAPV5HEADER &h, const char *bytes, size_t size, qsizetype &packedSize)
++{
++  constexpr quint64 maxPixels = 32u * 1024u * 1024u;
++  if (h.bV5Width <= 0 || h.bV5Height == 0 || h.bV5Planes != 1)
++    return {};
++  const auto height = std::abs(static_cast<qint64>(h.bV5Height));
++  if (static_cast<quint64>(h.bV5Width) * height > maxPixels)
++    return {};
++
++  QImage::Format format;
++  quint64 offset;
++  quint64 stride;
++  if (h.bV5Size == sizeof(BITMAPINFOHEADER) && h.bV5Compression == BI_RGB && h.bV5BitCount == 24) {
++    format = QImage::Format_BGR888;
++    offset = sizeof(BITMAPINFOHEADER) + static_cast<quint64>(h.bV5ClrUsed) * sizeof(RGBQUAD);
++    stride = (static_cast<quint64>(h.bV5Width) * 3 + 3) & ~quint64(3);
++  } else if (h.bV5Size == sizeof(h) && h.bV5Compression == BI_BITFIELDS && h.bV5BitCount == 32 &&
++             h.bV5ClrUsed == 0 && h.bV5ProfileSize == 0 && h.bV5CSType == LCS_sRGB &&
++             h.bV5RedMask == 0x00ff0000 && h.bV5GreenMask == 0x0000ff00 &&
++             h.bV5BlueMask == 0x000000ff && h.bV5AlphaMask == 0xff000000) {
++    format = QImage::Format_ARGB32;
++    offset = sizeof(h);
++    stride = static_cast<quint64>(h.bV5Width) * 4;
++  } else {
++    return {};
++  }
++  if (offset > size || stride * height > size - offset)
++    return {};
++  packedSize = static_cast<qsizetype>(offset + stride * height);
++  QImage view(reinterpret_cast<const uchar *>(bytes + offset), h.bV5Width, static_cast<int>(height),
++              static_cast<qsizetype>(stride), format);
++  // BGR24 has no alpha channel. Qt's conversion explicitly fills alpha with 255.
++  auto image = view.convertToFormat(QImage::Format_ARGB32);
++  if (h.bV5Height > 0)
++    image = image.mirrored(false, true);
++  return image;
++}
++
++QByteArray encodePng(const QImage &image)
++{
++  QByteArray png;
++  QBuffer buffer(&png);
++  if (image.isNull() || !buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG"))
++    return {};
++  return png;
++}
++
++QByteArray pictureRtf(const QByteArray &png, QByteArrayView legacyDib)
++{
++  // Use only locally generated control words. Both picture payloads are hex.
++  constexpr qsizetype maxPayload = (maxRepresentation - 128) / 2;
++  if (png.isEmpty() || png.size() > maxPayload || IsClipboardFormatAvailable(CF_UNICODETEXT) ||
++      IsClipboardFormatAvailable(RegisterClipboardFormatW(L"HTML Format")))
++    return {};
++
++  const bool dual = !legacyDib.isEmpty() && legacyDib.size() <= maxPayload - png.size();
++  QByteArray rich("{\\rtf1\\ansi");
++  if (dual)
++    rich.append("{\\*\\shppict");
++  rich.append("{\\pict\\pngblip ").append(png.toHex()).append('}');
++  if (dual) {
++    // WPF reads the lossless PNG above. Classic WinForms RichEdit reads the
++    // nonshppict fallback and inserts one embedded 24-bit bitmap.
++    rich.append("}{\\nonshppict{\\pict\\dibitmap0 ");
++    rich.append(QByteArray::fromRawData(legacyDib.data(), legacyDib.size()).toHex()).append("}}");
++  }
++  return rich.append('}').append(char(0));
++}
++
++void publishBytes(IMSWindowsClipboardFacade &facade, UINT id, const void *data, size_t size,
++                  const void *pixels = nullptr, size_t pixelBytes = 0)
++{
++  if (!id)
++    return;
++  HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, size + pixelBytes);
++  if (!handle)
++    return;
++  if (auto *out = static_cast<char *>(GlobalLock(handle))) {
++    std::memcpy(out, data, size);
++    if (pixelBytes)
++      std::memcpy(out + size, pixels, pixelBytes);
++    GlobalUnlock(handle);
++    facade.write(handle, id); // The facade frees the handle on failure.
++  } else {
++    GlobalFree(handle);
++  }
++}
++
++void publishOpaqueV5(IMSWindowsClipboardFacade &facade, const QImage &image)
++{
++  BITMAPV5HEADER h{};
++  h.bV5Size = sizeof(h);
++  h.bV5Width = image.width();
++  h.bV5Height = -image.height();
++  h.bV5Planes = 1;
++  h.bV5BitCount = 32;
++  h.bV5Compression = BI_BITFIELDS;
++  h.bV5SizeImage = static_cast<DWORD>(image.sizeInBytes());
++  h.bV5RedMask = 0x00ff0000;
++  h.bV5GreenMask = 0x0000ff00;
++  h.bV5BlueMask = 0x000000ff;
++  h.bV5AlphaMask = 0xff000000;
++  h.bV5CSType = LCS_sRGB;
++  h.bV5Intent = LCS_GM_IMAGES;
++  publishBytes(facade, CF_DIBV5, &h, sizeof(h), image.constBits(), image.sizeInBytes());
++}
+ } // namespace
+ 
+ //
+@@ -91,6 +207,40 @@ MSWindowsClipboardBitmapConverter::fromIClipboard(const std::string &data) const
+   return gData;
+ }
+ 
++void MSWindowsClipboardBitmapConverter::publish(IMSWindowsClipboardFacade &facade, HGLOBAL dib)
++{
++  const auto size = GlobalSize(dib);
++  BITMAPV5HEADER header{};
++  QByteArray png, rich;
++  QImage opaque;
++  if (size >= sizeof(BITMAPINFOHEADER)) {
++    if (const auto *bytes = static_cast<const char *>(GlobalLock(dib))) {
++      std::memcpy(&header, bytes, (std::min)(size, sizeof(header)));
++      if (header.bV5Size <= size) {
++        qsizetype packedSize = 0;
++        auto image = packedImage(header, bytes, size, packedSize);
++        png = encodePng(image);
++        rich = pictureRtf(png, header.bV5BitCount == 24 ? QByteArrayView(bytes, packedSize) : QByteArrayView{});
++        // The converted BGR24 image owns its pixels after GlobalUnlock.
++        if (header.bV5BitCount == 24)
++          opaque = std::move(image);
++      }
++      GlobalUnlock(dib);
++    }
++  }
++
++  if (!png.isEmpty() && png.size() <= maxRepresentation) {
++    if (!rich.isEmpty())
++      publishBytes(facade, RegisterClipboardFormatW(L"Rich Text Format"), rich.constData(), rich.size());
++    publishBytes(facade, RegisterClipboardFormatW(L"PNG"), png.constData(), png.size());
++  }
++  if (!opaque.isNull())
++    publishOpaqueV5(facade, opaque);
++  // fromIClipboard already repaired the known truncated macOS header to a
++  // 40-byte INFOHEADER. Only complete V5 headers use the Windows V5 format.
++  facade.write(dib, header.bV5Size == sizeof(header) ? CF_DIBV5 : CF_DIB);
++}
++
+ std::string MSWindowsClipboardBitmapConverter::toIClipboard(HANDLE data) const
+ {
+   // get datator
+diff --git a/src/lib/platform/MSWindowsClipboardBitmapConverter.h b/src/lib/platform/MSWindowsClipboardBitmapConverter.h
+index ba12c30..2eb9d11 100644
+--- a/src/lib/platform/MSWindowsClipboardBitmapConverter.h
++++ b/src/lib/platform/MSWindowsClipboardBitmapConverter.h
+@@ -16,6 +16,9 @@ public:
+   MSWindowsClipboardBitmapConverter() = default;
+   ~MSWindowsClipboardBitmapConverter() override = default;
+ 
++  // Transfers ownership of the normalized DIB to the open clipboard.
++  static void publish(IMSWindowsClipboardFacade &facade, HGLOBAL dib);
++
+   // IMSWindowsClipboardConverter overrides
+   IClipboard::Format getFormat() const override;
+   UINT getWin32Format() const override;

@@ -1,0 +1,938 @@
+--- a/src/apps/deskflow-core/deskflow-core.cpp
++++ b/src/apps/deskflow-core/deskflow-core.cpp
+@@ -125,6 +125,9 @@
+   QObject::connect(
+       ipcServer, &deskflow::core::ipc::IpcServer::stopProcessRequested, coreApp, &App::quit, Qt::DirectConnection
+   );
++  if (auto *serverApp = dynamic_cast<ServerApp *>(coreApp))
++    QObject::connect(ipcServer, &deskflow::core::ipc::CoreIpcServer::layoutTrialRequested, serverApp,
++                     &ServerApp::requestLayoutTrial, Qt::DirectConnection);
+   ipcServer->listen();
+
+   QThread coreThread;
+--- a/src/lib/base/EventTypes.h
++++ b/src/lib/base/EventTypes.h
+@@ -154,6 +154,7 @@
+   /// This event is sent when the computer has been switched to a client.
+   ServerComputerSwitched,
+
++  ServerAppLayoutTrial,
+   ServerAppReloadConfig,
+   ServerAppForceReconnect,
+   ServerAppResetServer,
+diff --git a/src/lib/common/LayoutTrial.h b/src/lib/common/LayoutTrial.h
+new file mode 100644
+--- /dev/null
++++ b/src/lib/common/LayoutTrial.h
+@@ -0,0 +1,47 @@
++/*
++ * DeskSkim -- mouse and keyboard sharing utility
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#pragma once
++
++#include <QString>
++
++namespace deskflow {
++
++inline constexpr char kLayoutTrialKey[] = "DESKSKIM_LAYOUT_TRIAL_KEY";
++inline constexpr int kLayoutTrialSeconds = 30;
++
++inline QString layoutTrialPath(const QString &settingsPath)
++{
++  return settingsPath + "/.layout-trial.conf";
++}
++
++class LayoutTrial
++{
++public:
++  explicit LayoutTrial(const std::string &primary) : m_primary(primary) {}
++
++  bool observe(const std::string &target)
++  {
++    m_onPrimary = target == m_primary;
++    if (!m_onPrimary)
++      m_leftPrimary = true;
++    else if (m_leftPrimary)
++      m_returned = true;
++    return canKeep();
++  }
++
++  bool canKeep() const
++  {
++    return m_returned && m_onPrimary;
++  }
++
++private:
++  std::string m_primary;
++  bool m_onPrimary = true;
++  bool m_leftPrimary = false;
++  bool m_returned = false;
++};
++
++}
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -29,6 +29,7 @@
+ #include "server/Server.h"
+
+ // must be before computer header includes
++#include <QFile>
+ #include <QFileInfo>
+
+ #if defined(Q_OS_WIN)
+@@ -47,6 +48,7 @@
+ #include "platform/OSXComputer.h"
+ #endif
+
++#include <sstream>
+ #include <fstream>
+
+ using namespace deskflow::server;
+@@ -83,8 +85,92 @@
+   events->addEvent(Event(EventTypes::ServerAppReloadConfig, events->getSystemTarget()));
+ }
+
++namespace {
++class LayoutTrialRequest final : public EventData
++{
++public:
++  explicit LayoutTrialRequest(const QString &value) : action(value) {}
++  QString action;
++};
++}
++
++void ServerApp::requestLayoutTrial(const QString &action)
++{
++  auto *events = getEvents();
++  events->addEvent(Event(EventTypes::ServerAppLayoutTrial, events->getSystemTarget(), new LayoutTrialRequest(action)));
++}
++
++void ServerApp::handleLayoutTrial(const QString &action)
++{
++  if (action == "cancel") {
++    finishLayoutTrial(false);
++    return;
++  }
++  if (action == "keep") {
++    if (m_layoutTrial && m_layoutTrial->canKeep())
++      finishLayoutTrial(true);
++    return;
++  }
++  if (action != "start" || m_layoutTrial)
++    return;
++
++  QFile file(deskflow::layoutTrialPath(Settings::settingsPath()));
++  if (!m_server || !file.open(QIODevice::ReadOnly) || file.size() > 32768) {
++    ipcSendToClient("layoutTrial", "invalid");
++    return;
++  }
++
++  ServerConfig trial(getEvents());
++  try {
++    std::istringstream stream(file.readAll().toStdString());
++    stream >> trial;
++  } catch (const ServerConfigReadException &) {
++    ipcSendToClient("layoutTrial", "invalid");
++    return;
++  }
++  if (!trial.isComputer(m_name)) {
++    ipcSendToClient("layoutTrial", "invalid");
++    return;
++  }
++
++  trial.setDeskflowAddress(m_config->getDeskflowAddress());
++  m_originalLayout = std::make_unique<ServerConfig>(*m_config);
++  m_server->returnToPrimary();
++  *m_config = std::move(trial);
++  m_server->setConfig(*m_config);
++  m_layoutTrial.emplace(m_name);
++  auto *events = getEvents();
++  m_layoutTrialTimer = events->newOneShotTimer(deskflow::kLayoutTrialSeconds, nullptr);
++  events->addHandler(EventTypes::Timer, m_layoutTrialTimer, [this](const auto &) { finishLayoutTrial(false); });
++  LOG_INFO("layout trial started");
++  ipcSendToClient("layoutTrial", "active");
++}
++
++void ServerApp::finishLayoutTrial(bool keep)
++{
++  if (!m_layoutTrial)
++    return;
++  if (!keep) {
++    if (m_server)
++      m_server->returnToPrimary();
++    *m_config = *m_originalLayout;
++    if (m_server)
++      m_server->setConfig(*m_config);
++  }
++
++  auto *events = getEvents();
++  events->removeHandlers(m_layoutTrialTimer);
++  events->deleteTimer(m_layoutTrialTimer);
++  m_layoutTrialTimer = nullptr;
++  m_layoutTrial.reset();
++  m_originalLayout.reset();
++  LOG_INFO("layout trial %s", keep ? "kept" : "restored");
++  ipcSendToClient("layoutTrial", keep ? "kept" : "restored");
++}
++
+ void ServerApp::reloadConfig()
+ {
++  finishLayoutTrial(false);
+   LOG_DEBUG("reload configuration");
+   if (loadConfig(Settings::serverConfigFile())) {
+     if (m_server != nullptr) {
+@@ -465,8 +551,8 @@
+ {
+   auto *server = new Server(config, primaryClient, m_serverComputer, getEvents());
+   try {
+-    getEvents()->addHandler(EventTypes::ServerComputerSwitched, server, [this](const auto &) {
+-      handleComputerSwitched();
++    getEvents()->addHandler(EventTypes::ServerComputerSwitched, server, [this](const auto &event) {
++      handleComputerSwitched(event);
+     });
+
+   } catch (std::bad_alloc &ba) {
+@@ -477,9 +563,13 @@
+   return server;
+ }
+
+-void ServerApp::handleComputerSwitched() const
+-{
+-  // do nothing
++void ServerApp::handleComputerSwitched(const Event &event)
++{
++  if (!m_layoutTrial)
++    return;
++  const auto *info = static_cast<const Server::SwitchToComputerInfo *>(event.getDataObject());
++  const auto status = m_layoutTrial->observe(info->m_computer) ? "ready" : "active";
++  ipcSendToClient("layoutTrial", status);
+ }
+
+ std::unique_ptr<ISocketFactory> ServerApp::getSocketFactory() const
+@@ -535,6 +625,10 @@
+     reloadConfig();
+   });
+
++  getEvents()->addHandler(EventTypes::ServerAppLayoutTrial, getEvents()->getSystemTarget(), [this](const auto &event) {
++    handleLayoutTrial(static_cast<const LayoutTrialRequest *>(event.getDataObject())->action);
++  });
++
+   // handle force reconnect event by disconnecting clients.  they'll
+   // reconnect automatically.
+   getEvents()->addHandler(EventTypes::ServerAppForceReconnect, getEvents()->getSystemTarget(), [this](const auto &) {
+@@ -553,6 +647,8 @@
+   int exitCode = getEvents()->loop();
+
+   // close down
++  finishLayoutTrial(false);
++  getEvents()->removeHandler(EventTypes::ServerAppLayoutTrial, getEvents()->getSystemTarget());
+   LOG_DEBUG("stopping server");
+   getEvents()->removeHandler(EventTypes::ServerAppForceReconnect, getEvents()->getSystemTarget());
+   getEvents()->removeHandler(EventTypes::ServerAppReloadConfig, getEvents()->getSystemTarget());
+--- a/src/lib/deskflow/ServerApp.h
++++ b/src/lib/deskflow/ServerApp.h
+@@ -10,10 +10,12 @@
+
+ #include "arch/Arch.h"
+ #include "arch/IArchMultithread.h"
++#include "common/LayoutTrial.h"
+ #include "deskflow/App.h"
+ #include "net/NetworkAddress.h"
+ #include "server/Config.h"
+
++#include <optional>
+ #include <memory>
+
+ enum class ServerState
+@@ -66,6 +68,7 @@
+   // Regular functions
+   //
+
++  void requestLayoutTrial(const QString &action);
+   void reloadConfig();
+   void forceReconnect();
+   void resetServer();
+@@ -102,7 +105,12 @@
+   }
+
+ private:
+-  void handleComputerSwitched() const;
++  void handleComputerSwitched(const Event &event);
++  void handleLayoutTrial(const QString &action);
++  void finishLayoutTrial(bool keep);
++  std::optional<deskflow::LayoutTrial> m_layoutTrial;
++  std::unique_ptr<ServerConfig> m_originalLayout;
++  EventQueueTimer *m_layoutTrialTimer = nullptr;
+   std::unique_ptr<ISocketFactory> getSocketFactory() const;
+   NetworkAddress getAddress(const NetworkAddress &address) const;
+
+--- a/src/lib/deskflow/ipc/CoreIpcServer.cpp
++++ b/src/lib/deskflow/ipc/CoreIpcServer.cpp
+@@ -7,6 +7,7 @@
+ #include "CoreIpcServer.h"
+
+ #include "base/Log.h"
++#include "common/LayoutTrial.h"
+ #include "common/Constants.h"
+
+ #include <QLocalSocket>
+@@ -29,7 +30,12 @@
+
+ void CoreIpcServer::processCommand(QLocalSocket *clientSocket, const QString &command, const QStringList &parts)
+ {
+-  Q_UNUSED(parts)
++  if (command == QStringLiteral("layoutTrial")) {
++    const auto key = qEnvironmentVariable(kLayoutTrialKey);
++    if (key.size() == 64 && parts.size() == 3 && parts[1] == key)
++      Q_EMIT layoutTrialRequested(parts[2]);
++    return;
++  }
+   if (command == QStringLiteral("stop")) {
+     LOG_DEBUG("core ipc server got stop message");
+     writeToClientSocket(clientSocket, QStringLiteral("ok"));
+--- a/src/lib/deskflow/ipc/CoreIpcServer.h
++++ b/src/lib/deskflow/ipc/CoreIpcServer.h
+@@ -24,6 +24,9 @@
+
+   static CoreIpcServer &instance();
+
++Q_SIGNALS:
++  void layoutTrialRequested(const QString &action);
++
+ private:
+   void processCommand(QLocalSocket *clientSocket, const QString &command, const QStringList &parts) override;
+ };
+--- a/src/lib/deskflow/ipc/IpcServer.cpp
++++ b/src/lib/deskflow/ipc/IpcServer.cpp
+@@ -71,7 +71,7 @@
+
+   // we don't handle incomplete messages yet; each socket read must have delimiters.
+   if (!data.contains('\n')) {
+-    LOG_WARN("%s ipc server got incomplete message: %s", m_typeName.constData(), data.constData());
++    LOG_WARN("%s ipc server got an incomplete message", m_typeName.constData());
+     return;
+   }
+
+@@ -108,7 +108,8 @@
+
+ void IpcServer::processMessage(QLocalSocket *clientSocket, const QString &message)
+ {
+-  LOG_VERBOSE("%s ipc server got message: %s", m_typeName.constData(), message.toUtf8().constData());
++  LOG_VERBOSE("%s ipc server got command: %s", m_typeName.constData(),
++              message.section('=', 0, 0).toUtf8().constData());
+   const auto parts = message.split('=');
+   if (parts.isEmpty()) {
+     LOG_ERR("%s ipc server got invalid message: %s", m_typeName.constData(), message.toUtf8().constData());
+--- a/src/lib/gui/ComputerSetupModel.cpp
++++ b/src/lib/gui/ComputerSetupModel.cpp
+@@ -158,6 +158,20 @@
+   Q_EMIT computersChanged();
+ }
+
++QModelIndex ComputerSetupModel::moveComputer(const QModelIndex &from, int rowOffset, int columnOffset)
++{
++  if (!from.isValid() || computer(from).isNull())
++    return {};
++  const auto to = index(from.row() + rowOffset, from.column() + columnOffset);
++  if (!to.isValid())
++    return {};
++  std::swap(computer(from), computer(to));
++  Q_EMIT dataChanged(from, from);
++  Q_EMIT dataChanged(to, to);
++  Q_EMIT computersChanged();
++  return to;
++}
++
+ bool ComputerSetupModel::isFull() const
+ {
+   auto emptyComputer = std::ranges::find_if(m_computers, [](const Computer &item) { return item.isNull(); });
+--- a/src/lib/gui/ComputerSetupModel.h
++++ b/src/lib/gui/ComputerSetupModel.h
+@@ -52,6 +52,7 @@
+   Qt::ItemFlags flags(const QModelIndex &index) const override;
+   QStringList mimeTypes() const override;
+   QMimeData *mimeData(const QModelIndexList &indexes) const override;
++  QModelIndex moveComputer(const QModelIndex &from, int rowOffset, int columnOffset);
+   bool isFull() const;
+
+ Q_SIGNALS:
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -1123,11 +1123,15 @@
+
+ void MainWindow::showConfigureServer(const QString &message)
+ {
+-  ServerConfigDialog dialog(this, serverConfig());
+-  dialog.message(message);
+-  if ((dialog.exec() == QDialog::Accepted) && m_coreProcess.isStarted()) {
++  ServerConfigDialog dialog(this, serverConfig(), &m_coreProcess);
++  m_serverConfigDialogVisible = true;
++  const auto result = dialog.exec();
++  m_serverConfigDialogVisible = false;
++  if (result != QDialog::Accepted)
++    return;
++  Settings::save();
++  if (m_coreProcess.isStarted() && !dialog.trialCommitted())
+     m_coreProcess.restart();
+-  }
+ }
+
+ void MainWindow::showConfigureClient()
+--- a/src/lib/gui/MainWindow.ui
++++ b/src/lib/gui/MainWindow.ui
+@@ -177,8 +177,7 @@
+              </sizepolicy>
+             </property>
+             <property name="text">
+-             <string>Use this computer's keyboard and mouse
+-(make this computer the server)</string>
++             <string>Share this &amp;keyboard and mouse</string>
+             </property>
+            </widget>
+           </item>
+@@ -191,8 +190,7 @@
+              </sizepolicy>
+             </property>
+             <property name="text">
+-             <string>Use another computer’s mouse and keyboard
+-(make this computer the client)</string>
++             <string>Use &amp;another device’s keyboard and mouse</string>
+             </property>
+            </widget>
+           </item>
+@@ -313,7 +311,7 @@
+           <item>
+            <widget class="QLabel" name="lblNoMode">
+             <property name="text">
+-             <string>You must select a mode</string>
++             <string>Choose which device has the keyboard and mouse.</string>
+             </property>
+             <property name="alignment">
+              <set>Qt::AlignmentFlag::AlignCenter</set>
+--- a/src/lib/gui/config/ServerConfig.cpp
++++ b/src/lib/gui/config/ServerConfig.cpp
+@@ -12,6 +12,7 @@
+ #include "common/Settings.h"
+
+ #include <QAbstractButton>
++#include <QSet>
+ #include <QPushButton>
+
+ using enum ComputerConfig::SwitchCorner;
+@@ -183,6 +184,39 @@
+   return outStream;
+ }
+
++bool ServerConfig::allScreensReachable() const
++{
++  int primary = -1;
++  QSet<QString> names;
++  for (qsizetype i = 0; i < computers().size(); ++i) {
++    const auto &screen = computers()[i];
++    if (screen.isNull())
++      continue;
++    const auto name = screen.name().toCaseFolded();
++    if (names.contains(name))
++      return false;
++    names.insert(name);
++    if (screen.isServer())
++      primary = static_cast<int>(i);
++  }
++  if (primary < 0)
++    return false;
++
++  QSet<int> reached{primary};
++  QList<int> toVisit{primary};
++  while (!toVisit.empty()) {
++    const int current = toVisit.takeLast();
++    for (const auto &direction : neighbourDirs) {
++      const int next = adjacentComputerIndex(current, direction.x, direction.y);
++      if (next < 0 || computers()[next].isNull() || reached.contains(next))
++        continue;
++      reached.insert(next);
++      toVisit.append(next);
++    }
++  }
++  return reached.size() == names.size();
++}
++
+ int ServerConfig::numComputers() const
+ {
+   int rval = 0;
+--- a/src/lib/gui/config/ServerConfig.h
++++ b/src/lib/gui/config/ServerConfig.h
+@@ -23,6 +23,7 @@
+
+ class ServerConfig : public ComputerConfig
+ {
++  friend class LayoutTrialTests;
+   friend class ServerConfigDialog;
+   friend QTextStream &operator<<(QTextStream &outStream, const ServerConfig &config);
+
+@@ -45,6 +46,7 @@
+     return m_Hotkeys;
+   }
+
++  bool allScreensReachable() const;
+   bool save(const QString &fileName) const;
+   bool computerExists(const QString &computerName) const;
+   void save(QFile &file) const;
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -8,6 +8,7 @@
+ #include "CoreProcess.h"
+
+ #include "common/ExitCodes.h"
++#include "common/LayoutTrial.h"
+ #include "gui/ipc/CoreIpcClient.h"
+ #include "gui/ipc/DaemonIpcClient.h"
+
+@@ -25,6 +26,9 @@
+ #include <QFile>
+ #include <QMetaEnum>
+ #include <QMutexLocker>
++#include <QProcessEnvironment>
++#include <QRandomGenerator>
++#include <QSaveFile>
+ #include <QRegularExpression>
+
+ namespace deskflow::gui {
+@@ -232,6 +236,16 @@
+   });
+ #endif
+
++  m_trialPending = false;
++  if (!m_layoutTrialKey.isEmpty())
++    QFile::remove(deskflow::layoutTrialPath(Settings::settingsPath()));
++  quint32 randomWords[8];
++  QRandomGenerator::system()->fillRange(randomWords);
++  const auto trialSecret = QByteArray::fromRawData(reinterpret_cast<const char *>(randomWords), sizeof(randomWords));
++  m_layoutTrialKey = QString::fromLatin1(trialSecret.toHex());
++  auto environment = QProcessEnvironment::systemEnvironment();
++  environment.insert(deskflow::kLayoutTrialKey, m_layoutTrialKey);
++  m_process->setProcessEnvironment(environment);
+   m_process->start(m_appPath, args);
+
+   if (m_process->waitForStarted()) {
+@@ -240,6 +254,37 @@
+     setProcessState(Stopped);
+     Q_EMIT error(Error::StartFailed);
+   }
++}
++
++bool CoreProcess::canTryLayout() const
++{
++  return m_mode == Settings::CoreMode::Server && isStarted() &&
++         m_lastProcessMode == ProcessMode::Desktop && !m_layoutTrialKey.isEmpty() &&
++         m_coreIpcClient && m_coreIpcClient->isConnected() && !m_trialPending;
++}
++
++bool CoreProcess::startLayoutTrial(const ServerConfig &candidate)
++{
++  if (!canTryLayout())
++    return false;
++  QSaveFile file(deskflow::layoutTrialPath(Settings::settingsPath()));
++  if (!file.open(QIODevice::WriteOnly))
++    return false;
++  file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
++  QTextStream stream(&file);
++  stream << candidate;
++  stream.flush();
++  if (stream.status() != QTextStream::Ok || !file.commit())
++    return false;
++  m_trialPending = true;
++  m_coreIpcClient->sendLayoutTrial(m_layoutTrialKey, "start");
++  return true;
++}
++
++void CoreProcess::endLayoutTrial(bool keep)
++{
++  if (m_coreIpcClient && m_coreIpcClient->isConnected() && m_trialPending)
++    m_coreIpcClient->sendLayoutTrial(m_layoutTrialKey, keep ? "keep" : "cancel");
+ }
+
+ void CoreProcess::startProcessFromDaemon()
+@@ -674,6 +719,12 @@
+     Q_EMIT retryIn(args.toInt());
+   } else if (command == "inputSessionGenerations") {
+     qDebug().noquote() << "Authenticated input session generations:" << args;
++  } else if (command == "layoutTrial") {
++    if (args == "invalid" || args == "kept" || args == "restored") {
++      m_trialPending = false;
++      QFile::remove(deskflow::layoutTrialPath(Settings::settingsPath()));
++    }
++    Q_EMIT layoutTrialState(args);
+   } else if (command == "extensionChannel") {
+     Q_EMIT logLine(tr("Extension channel: %1").arg(args));
+   } else if (command == "peerFingerprint") {
+--- a/src/lib/gui/core/CoreProcess.h
++++ b/src/lib/gui/core/CoreProcess.h
+@@ -42,6 +42,9 @@
+
+   void start(std::optional<ProcessMode> processMode = std::nullopt);
+   void stop(std::optional<ProcessMode> processMode = std::nullopt);
++  bool canTryLayout() const;
++  bool startLayoutTrial(const ServerConfig &candidate);
++  void endLayoutTrial(bool keep);
+   void restart();
+   void cleanup();
+   void applyLogLevel();
+@@ -82,6 +85,7 @@
+
+ Q_SIGNALS:
+   void error(deskflow::gui::CoreProcess::Error error);
++  void layoutTrialState(const QString &state);
+   void logLine(const QString &line);
+   void connectionStateChanged(deskflow::core::ConnectionState state);
+   void processStateChanged(deskflow::core::ProcessState state);
+@@ -132,6 +136,8 @@
+   deskflow::gui::ipc::CoreIpcClient *m_coreIpcClient = nullptr;
+   deskflow::gui::ipc::DaemonIpcClient *m_daemonIpcClient = nullptr;
+   FileTail *m_daemonFileTail = nullptr;
++  bool m_trialPending = false;
++  QString m_layoutTrialKey;
+   QProcess *m_process = nullptr;
+   QString m_appPath;
+ };
+--- a/src/lib/gui/dialogs/ServerConfigDialog.cpp
++++ b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+@@ -9,6 +9,7 @@
+ #include "ServerConfigDialog.h"
+ #include "ui_ServerConfigDialog.h"
+
++#include "common/LayoutTrial.h"
+ #include "common/Constants.h"
+ #include "common/NetworkProtocol.h"
+ #include "common/PlatformInfo.h"
+@@ -16,14 +17,21 @@
+ #include "dialogs/ActionDialog.h"
+ #include "dialogs/ComputerSettingsDialog.h"
+ #include "dialogs/HotkeyDialog.h"
++#include "gui/core/CoreProcess.h"
+ #include "gui/widgets/SettingsDialogButtonBox.h"
+
++#include <QDialogButtonBox>
++#include <QLabel>
++#include <QPushButton>
++#include <QHBoxLayout>
++#include <QVBoxLayout>
++#include <QTimer>
+ #include <QFileDialog>
+ #include <QMessageBox>
+
+ using enum ComputerConfig::SwitchCorner;
+
+-ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config)
++ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config, deskflow::gui::CoreProcess *core)
+     : QDialog(parent, Qt::WindowTitleHint | Qt::WindowSystemMenuHint),
+       ui{std::make_unique<Ui::ServerConfigDialog>()},
+       m_columns{Settings::value(Settings::Server::GridWidth).toInt()},
+@@ -33,11 +41,37 @@
+       m_originalServerConfigUsesExternalFile(config.configFile()),
+       m_serverConfig(config),
+       m_computerSetupModel(m_serverConfig.computers(), m_columns, m_rows),
++      m_core(core),
+       m_buttonBox{new SettingsDialogButtonBox(this)}
+ {
+   ui->setupUi(this);
+   ui->tabWidget->setCurrentIndex(0);
+   layout()->addWidget(m_buttonBox);
++
++  auto *screenTools = new QHBoxLayout;
++  const struct {
++    QString label;
++    int row, column;
++  } directions[] = {{tr("Move &left"), 0, -1}, {tr("Move &right"), 0, 1},
++                    {tr("Move &up"), -1, 0}, {tr("Move &down"), 1, 0}};
++  for (const auto &direction : directions) {
++    auto *button = new QPushButton(direction.label, ui->tabComputers);
++    screenTools->addWidget(button);
++    connect(button, &QPushButton::clicked, this, [this, direction] {
++      const auto selected = ui->computerSetupView->selectionModel()->selectedIndexes();
++      if (selected.isEmpty())
++        return;
++      const auto target = m_computerSetupModel.moveComputer(selected.front(), direction.row, direction.column);
++      if (target.isValid())
++        ui->computerSetupView->setCurrentIndex(target);
++    });
++  }
++  screenTools->addStretch();
++  m_tryLayout = new QPushButton(tr("&Try layout"), ui->tabComputers);
++  m_tryLayout->setVisible(m_core && m_core->canTryLayout());
++  connect(m_tryLayout, &QPushButton::clicked, this, &ServerConfigDialog::tryLayout);
++  screenTools->addWidget(m_tryLayout);
++  static_cast<QVBoxLayout *>(ui->tabComputers->layout())->addLayout(screenTools);
+
+   loadFromConfig();
+
+@@ -58,6 +92,65 @@
+   return addComputer(clientName, true);
+ }
+
++void ServerConfigDialog::tryLayout()
++{
++  if (ui->groupExternalConfig->isChecked() || isGeneralConfigModified()) {
++    QMessageBox::information(this, tr("Try layout"), tr("Apply the connection settings before trying a screen layout."));
++    return;
++  }
++  if (!m_serverConfig.allScreensReachable()) {
++    QMessageBox::warning(this, tr("Try layout"), tr("Place every screen next to another screen with a path to the primary device."));
++    return;
++  }
++
++  QDialog trial(this);
++  trial.setWindowTitle(tr("Try layout"));
++  auto *layout = new QVBoxLayout(&trial);
++  auto *feedback = new QLabel(tr("Waiting for the primary device…"), &trial);
++  feedback->setWordWrap(true);
++  layout->addWidget(feedback);
++  auto *buttons = new QDialogButtonBox(&trial);
++  auto *keep = buttons->addButton(tr("Keep layout"), QDialogButtonBox::AcceptRole);
++  auto *cancel = buttons->addButton(tr("Restore previous layout"), QDialogButtonBox::RejectRole);
++  keep->setEnabled(false);
++  cancel->setDefault(true);
++  layout->addWidget(buttons);
++
++  connect(keep, &QPushButton::clicked, &trial, [keep, feedback, this] {
++    keep->setEnabled(false);
++    feedback->setText(tr("Keeping the tested layout…"));
++    m_core->endLayoutTrial(true);
++  });
++  connect(cancel, &QPushButton::clicked, &trial, &QDialog::reject);
++  QTimer deadline;
++  deadline.setSingleShot(true);
++  connect(&deadline, &QTimer::timeout, &trial, &QDialog::reject);
++  connect(m_core, &deskflow::gui::CoreProcess::layoutTrialState, &trial,
++          [&trial, keep, feedback, this](const QString &state) {
++    if (state == "kept") {
++      m_trialCommitted = true;
++      trial.accept();
++    } else if (state == "restored" || state == "invalid") {
++      trial.reject();
++    } else {
++      const bool ready = state == "ready";
++      keep->setEnabled(ready);
++      feedback->setText(ready ? tr("You switched out and back. You can now keep this layout.")
++                             : tr("Move to another screen and back. The previous layout returns in 30 seconds."));
++    }
++  });
++  if (!m_core->startLayoutTrial(m_serverConfig)) {
++    QMessageBox::warning(this, tr("Try layout"), tr("Could not start a layout trial. Check the connection on the primary device."));
++    return;
++  }
++  deadline.start((deskflow::kLayoutTrialSeconds + 3) * 1000);
++  trial.exec();
++  if (m_trialCommitted)
++    save();
++  else
++    m_core->endLayoutTrial(false);
++}
++
+ void ServerConfigDialog::save()
+ {
+   if (ui->groupExternalConfig->isChecked() && !QFile::exists(ui->lineConfigFile->text())) {
+@@ -69,6 +162,11 @@
+     if (selectedButton != QMessageBox::Ok || !browseConfigFile()) {
+       return;
+     }
++  }
++  if (!ui->groupExternalConfig->isChecked() && m_serverConfig.computers() != m_originalServerConfig.computers() &&
++      !m_serverConfig.allScreensReachable()) {
++    QMessageBox::warning(this, tr("Screen layout"), tr("Give every screen a path to the primary device and a unique name."));
++    return;
+   }
+   // now that the dialog has been accepted, copy the new server config to the
+   // original one, which is a reference to the one in MainWindow.
+@@ -361,7 +459,6 @@
+   ui->widgetExternalConfigControls->setEnabled(checked);
+   ui->tabWidget->setTabEnabled(0, !checked);
+   ui->tabWidget->setTabEnabled(1, !checked);
+-  serverConfig().setUseExternalConfig(checked);
+   setButtonBoxEnabledButtons();
+ }
+
+@@ -569,7 +666,6 @@
+     m_buttonBox->enableSave(false);
+     return;
+   }
+-  serverConfig().setConfigFile(configFile);
+   setButtonBoxEnabledButtons();
+ }
+
+--- a/src/lib/gui/dialogs/ServerConfigDialog.h
++++ b/src/lib/gui/dialogs/ServerConfigDialog.h
+@@ -14,6 +14,10 @@
+
+ #include <QDialog>
+
++namespace deskflow::gui {
++class CoreProcess;
++}
++class QPushButton;
+ class SettingsDialogButtonBox;
+ class QItemSelection;
+
+@@ -26,7 +30,8 @@
+   Q_OBJECT
+
+ public:
+-  ServerConfigDialog(QWidget *parent, ServerConfig &config);
++  ServerConfigDialog(QWidget *parent, ServerConfig &config, deskflow::gui::CoreProcess *core = nullptr);
++  bool trialCommitted() const { return m_trialCommitted; }
+   ~ServerConfigDialog() override;
+   bool addClient(const QString &clientName);
+   void message(const QString &message)
+@@ -85,6 +90,7 @@
+   }
+
+ private:
++  void tryLayout();
+   void save();
+   void cancel();
+   void loadFromConfig();
+@@ -119,5 +125,8 @@
+   QString m_originalServerConfigUsesExternalFile;
+   ServerConfig m_serverConfig;
+   ComputerSetupModel m_computerSetupModel;
++  deskflow::gui::CoreProcess *m_core = nullptr;
++  QPushButton *m_tryLayout = nullptr;
++  bool m_trialCommitted = false;
+   SettingsDialogButtonBox *m_buttonBox = nullptr;
+ };
+--- a/src/lib/gui/ipc/CoreIpcClient.cpp
++++ b/src/lib/gui/ipc/CoreIpcClient.cpp
+@@ -17,6 +17,11 @@
+   // do nothing
+ }
+
++void CoreIpcClient::sendLayoutTrial(const QString &key, const QString &action)
++{
++  sendMessage(QStringLiteral("layoutTrial=%1=%2").arg(key, action));
++}
++
+ void CoreIpcClient::sendStop()
+ {
+   sendMessage(QStringLiteral("stop"));
+--- a/src/lib/gui/ipc/CoreIpcClient.h
++++ b/src/lib/gui/ipc/CoreIpcClient.h
+@@ -19,6 +19,7 @@
+ public:
+   explicit CoreIpcClient(QObject *parent = nullptr);
+
++  void sendLayoutTrial(const QString &key, const QString &action);
+   void sendStop();
+
+ Q_SIGNALS:
+--- a/src/lib/gui/ipc/IpcClient.cpp
++++ b/src/lib/gui/ipc/IpcClient.cpp
+@@ -211,7 +211,7 @@
+   }
+
+   m_socket->write(message.toUtf8() + "\n");
+-  qDebug().noquote() << QStringLiteral("%1 ipc client sent message: %2").arg(m_typeName, message);
++  qDebug().noquote() << QStringLiteral("%1 ipc client sent command: %2").arg(m_typeName, message.section('=', 0, 0));
+ }
+
+ } // namespace deskflow::gui::ipc
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -246,6 +246,12 @@
+   return true;
+ }
+
++void Server::returnToPrimary()
++{
++  if (m_active != m_primaryClient)
++    jumpToComputer(m_primaryClient);
++}
++
+ void Server::adoptClient(BaseClientProxy *client)
+ {
+   assert(client != nullptr);
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -169,6 +169,7 @@
+     return m_inputSessions.containsGeneration(generation);
+   }
+
++  void returnToPrimary();
+   void adoptClient(BaseClientProxy *client);
+
+   //! Disconnect clients
+--- a/src/unittests/gui/config/CMakeLists.txt
++++ b/src/unittests/gui/config/CMakeLists.txt
+@@ -7,3 +7,10 @@
+   SOURCE ComputerTests.cpp
+   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/gui"
+ )
++
++create_test(
++  NAME LayoutTrialTests
++  DEPENDS gui
++  SOURCE LayoutTrialTests.cpp
++  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/gui"
++)
+diff --git a/src/unittests/gui/config/LayoutTrialTests.cpp b/src/unittests/gui/config/LayoutTrialTests.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/unittests/gui/config/LayoutTrialTests.cpp
+@@ -0,0 +1,57 @@
++/*
++ * DeskSkim -- mouse and keyboard sharing utility
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#include "common/LayoutTrial.h"
++#include "common/Settings.h"
++#include "gui/ComputerSetupModel.h"
++#include "gui/config/ServerConfig.h"
++
++#include <QTemporaryDir>
++#include <QTest>
++
++class LayoutTrialTests : public QObject
++{
++  Q_OBJECT
++
++private Q_SLOTS:
++  void switchOutAndBackIsRequiredEachTime()
++  {
++    deskflow::LayoutTrial trial("primary");
++    QVERIFY(!trial.canKeep());
++    QVERIFY(!trial.observe("primary"));
++    QVERIFY(!trial.observe("client"));
++    QVERIFY(trial.observe("primary"));
++    QVERIFY(!trial.observe("other"));
++    QVERIFY(trial.observe("primary"));
++  }
++
++  void keyboardMoveAndReachability()
++  {
++    QTemporaryDir profile;
++    QVERIFY(profile.isValid());
++    Settings::setSettingsFile(profile.filePath("profile.ini"));
++    const auto columns = Settings::value(Settings::Server::GridWidth).toInt();
++    const auto rows = Settings::value(Settings::Server::GridHeight).toInt();
++    QVERIFY(columns >= 3);
++    ServerConfig config(columns, rows);
++    auto &screens = config.computers();
++    screens[0] = Computer("primary");
++    screens[0].markAsServer();
++    screens[2] = Computer("target");
++    QVERIFY(!config.allScreensReachable());
++
++    ComputerSetupModel model(screens, columns, rows);
++    const auto moved = model.moveComputer(model.index(0, 2), 0, -1);
++    QCOMPARE(moved, model.index(0, 1));
++    QCOMPARE(screens[1].name(), QString("target"));
++    QVERIFY(config.allScreensReachable());
++    QVERIFY(!model.moveComputer(model.index(0, 0), -1, 0).isValid());
++    screens[2] = Computer("Target");
++    QVERIFY(!config.allScreensReachable());
++  }
++};
++
++QTEST_MAIN(LayoutTrialTests)
++#include "LayoutTrialTests.moc"

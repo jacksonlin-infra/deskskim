@@ -1,0 +1,966 @@
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -191,6 +191,9 @@
+   bool clipboardExtensionAllowed() const { return m_enableClipboard && m_maximumClipboardSize > 0; }
+   QUuid activeInputGeneration() const { return m_inputSessions.generation(m_active); }
+   bool primaryHasFocus() const;
++  QString primaryScreenName() const;
++  QString activeScreenName() const;
++  void setMicrophoneMode(InputFilter::MicrophoneAction::Mode mode);
+
+   void returnToPrimary();
+   void adoptClient(BaseClientProxy *client);
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -146,8 +146,8 @@
+   });
+   m_events->addHandler(EventTypes::ServerAdjustMicrophone, m_inputFilter, [this](const auto &event) {
+     const auto *info = static_cast<const MicrophoneInfo *>(event.getDataObject());
+-    if (m_clientListener && info)
+-      m_clientListener->adjustMicrophone(info->mode);
++    if (info)
++      setMicrophoneMode(info->mode);
+   });
+   m_events->addHandler(EventTypes::ServerLockCursorToComputer, m_inputFilter, [this](const auto &e) {
+     handleLockCursorToComputerEvent(e);
+@@ -389,6 +389,22 @@
+                        online, false});
+   }
+   return targets;
++}
++
++QString Server::primaryScreenName() const
++{
++  return QString::fromStdString(getName(m_primaryClient));
++}
++
++QString Server::activeScreenName() const
++{
++  return m_active ? QString::fromStdString(getName(m_active)) : QString{};
++}
++
++void Server::setMicrophoneMode(InputFilter::MicrophoneAction::Mode mode)
++{
++  if (m_clientListener)
++    m_clientListener->adjustMicrophone(mode);
+ }
+
+ void Server::publishLockResults(const QJsonObject &results) const
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -14,6 +14,7 @@
+ #include "net/KeyAction.h"
+
+ #include <QDeadlineTimer>
++#include <QJsonObject>
+ #include <QUuid>
+
+ #include <chrono>
+@@ -110,6 +111,8 @@
+   bool readAudio(SecureSocket *socket);
+   bool readLock(SecureSocket *socket);
+   void updateLock();
++  void publishLockResults(qint64 now);
++  void updateWorkbench();
+   SecureSocket *audioSocket(const QUuid &generation, deskskim::AudioStream kind) const;
+   void sendAudioCommands(const std::vector<deskskim::AudioRouteCommand> &commands);
+   bool readClipboard(SecureSocket *socket);
+@@ -151,6 +154,10 @@
+   EventQueueTimer *m_lockTimer = nullptr;
+   std::unique_ptr<deskskim::LockBatch> m_lockBatch;
+   QDeadlineTimer m_localLockDue;
++  QJsonObject m_lastLockResults;
++  EventQueueTimer *m_workbenchTimer = nullptr;
++  QDeadlineTimer m_workbenchRefresh;
++  QByteArray m_lastWorkbenchSnapshot;
+   bool m_localLockRequested = false;
+   EventQueueTimer *m_audioTimer = nullptr;
+   std::unique_ptr<deskskim::AudioSender> m_audioSender;
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -13,6 +13,11 @@
+ #include "desktopcapture.h"
+ #include "wire.h"
+ #include "net/LockAction.h"
++#include "workbench.h"
++#include "deskflow/ipc/CoreIpc.h"
++
++#include <QJsonArray>
++#include <QJsonDocument>
+
+ #include <QDateTime>
+ #ifdef Q_OS_WIN
+@@ -94,6 +99,8 @@
+     m_clipboardTimer = m_events->newTimer(0.05, nullptr);
+     m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { updateClipboard(); });
+   }
++  m_workbenchTimer = m_events->newTimer(0.25, nullptr);
++  m_events->addHandler(EventTypes::Timer, m_workbenchTimer, [this](const auto &) { updateWorkbench(); });
+ }
+
+ ClientProxy *ClientListener::getNextClient()
+@@ -126,6 +133,11 @@
+   using enum EventTypes;
+   LOG_VERBOSE("stop listening for clients");
+   cancelCapture();
++  if (m_workbenchTimer) {
++    m_events->removeHandlers(m_workbenchTimer);
++    m_events->deleteTimer(m_workbenchTimer);
++    m_workbenchTimer = nullptr;
++  }
+   if (m_lockTimer) {
+     m_events->removeHandlers(m_lockTimer);
+     m_events->deleteTimer(m_lockTimer);
+@@ -514,6 +526,80 @@
+   }
+ }
+
++void ClientListener::updateWorkbench()
++{
++  using namespace deskskim;
++  using Mode = InputFilter::MicrophoneAction::Mode;
++  const auto now = std::chrono::steady_clock::now();
++  const auto localKeys = enabledKeyActions();
++  const bool gestures = qEnvironmentVariableIntValue("DESKSKIM_KEY_GESTURES") == 1;
++  WorkbenchDevice primary;
++  primary.name = m_server->primaryScreenName();
++  primary.primary = primary.input = true;
++  primary.clipboard = m_clipboardEnabled && DesktopClipboard::supported();
++  primary.capture = m_desktopCapture && m_server->clipboardExtensionAllowed();
++  primary.microphone = bool(m_audioSender);
++  primary.lock = true;
++  primary.ime = localKeys & keyActionIme;
++  primary.voice = localKeys & keyActionVoice;
++  primary.lockState = m_lastLockResults.value("local").toString();
++  QJsonArray devices{primary.toJson()};
++  const auto lockResults = m_lastLockResults.value("devices").toObject();
++  for (const auto &peer : m_server->lockTargets()) {
++    WorkbenchDevice device;
++    device.name = peer.name;
++    device.input = peer.online;
++    const auto &generation = peer.inputSession;
++    if (peer.online && !generation.isNull()) {
++      for (const auto &[socket, channel] : m_extensions) {
++        if (channel.generation != generation)
++          continue;
++        if (channel.clipboard && m_clipboardEnabled) {
++          device.clipboard = true;
++          device.capture = channel.supportsCapture;
++        }
++        if (channel.lock) {
++          device.lock = !channel.keyCapabilities || (channel.keyCapabilities & keyActionLock);
++          device.ime = channel.keyCapabilities & keyActionIme;
++          device.voice = gestures && (channel.keyCapabilities & keyActionVoice);
++        }
++      }
++      auto *control = audioSocket(generation, AudioStream::Control);
++      device.microphone = m_audioSender && control && audioSocket(generation, AudioStream::Media);
++      device.audioSuspended = device.microphone && m_extensions.at(control).audioSuspended;
++      device.receivingAudio = device.microphone && !device.audioSuspended && m_audioSender->sendingTo(generation, now);
++    }
++    device.lockState = lockResults.value(peer.name).toString();
++    devices.append(device.toJson());
++  }
++
++  QString mode = QStringLiteral("unavailable");
++  if (m_audioSender) {
++    switch (m_microphoneMode) {
++    case Mode::Follow: mode = QStringLiteral("follow"); break;
++    case Mode::FixCurrent: mode = QStringLiteral("fixed"); break;
++    case Mode::Pause: mode = QStringLiteral("paused"); break;
++    case Mode::Off: mode = QStringLiteral("off"); break;
++    }
++  }
++  const QJsonObject snapshot{
++      {"version", 1}, {"devices", devices}, {"focus", m_server->activeScreenName()}, {"microphoneMode", mode}
++  };
++  const auto bytes = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
++  if (bytes != m_lastWorkbenchSnapshot || m_workbenchRefresh.hasExpired()) {
++    m_lastWorkbenchSnapshot = bytes;
++    m_workbenchRefresh = QDeadlineTimer(2000);
++    const auto payload = bytes.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
++    ipcSendSnapshotToClient("workbenchSnapshot", QString::fromLatin1(payload));
++  }
++}
++
++void ClientListener::publishLockResults(qint64 now)
++{
++  m_lastLockResults = m_lockBatch->results(now);
++  m_server->publishLockResults(m_lastLockResults);
++}
++
+ void ClientListener::lockGroup()
+ {
+   if (m_lockBatch)
+@@ -539,7 +625,7 @@
+         socket->write(bytes.constData(), bytes.size());
+     }
+   }
+-  m_server->publishLockResults(m_lockBatch->results(now));
++  publishLockResults(now);
+   m_localLockDue = QDeadlineTimer(250);
+   m_localLockRequested = false;
+   m_lockTimer = m_events->newTimer(0.1, nullptr);
+@@ -556,14 +642,14 @@
+       m_lockBatch->reportLocal(LockCode::Locked);
+     else
+       m_lockBatch->reportLocal(deskskim::requestDesktopLock() ? LockCode::Requested : LockCode::Failed);
+-    m_server->publishLockResults(m_lockBatch->results(now));
++    publishLockResults(now);
+   }
+   if (now < m_lockBatch->message().expires)
+     return;
+
+   if (m_localLockRequested && deskskim::desktopLocked().value_or(false))
+     m_lockBatch->reportLocal(LockCode::Locked);
+-  m_server->publishLockResults(m_lockBatch->results(now));
++  publishLockResults(now);
+   m_events->removeHandlers(m_lockTimer);
+   m_events->deleteTimer(m_lockTimer);
+   m_lockTimer = nullptr;
+@@ -584,7 +670,7 @@
+       return false;
+     const auto now = QDateTime::currentMSecsSinceEpoch();
+     if (m_lockBatch && m_lockBatch->report(channel.generation, *status, now))
+-      m_server->publishLockResults(m_lockBatch->results(now));
++      publishLockResults(now);
+   }
+   return true;
+ }
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -63,6 +63,8 @@
+   dialogs/HotkeyDialog.cpp
+   dialogs/HotkeyDialog.h
+   dialogs/HotkeyDialog.ui
++  dialogs/WorkbenchDialog.cpp
++  dialogs/WorkbenchDialog.h
+   dialogs/ServerConfigDialog.cpp
+   dialogs/ServerConfigDialog.h
+   dialogs/ServerConfigDialog.ui
+@@ -118,6 +120,7 @@
+ )
+
+ target_link_libraries(${target}
++  PRIVATE deskskim-actions
+   PUBLIC
+     common
+     platform
+--- a/src/lib/gui/ipc/IpcClient.cpp
++++ b/src/lib/gui/ipc/IpcClient.cpp
+@@ -139,7 +139,8 @@
+     const auto message = QString::fromUtf8(data.left(index));
+     data.remove(0, index + 1);
+
+-    qDebug().noquote() << QStringLiteral("%1 ipc client message: %2").arg(m_typeName, message);
++    if (!message.startsWith(QStringLiteral("workbenchSnapshot=")))
++      qDebug().noquote() << QStringLiteral("%1 ipc client message: %2").arg(m_typeName, message);
+     const auto parts = message.split('=');
+     if (parts.isEmpty()) {
+       qWarning().noquote() << QStringLiteral("%1 ipc client got invalid message: %2").arg(m_typeName, message);
+--- a/src/lib/gui/core/CoreProcess.h
++++ b/src/lib/gui/core/CoreProcess.h
+@@ -12,6 +12,7 @@
+ #include "gui/FileTail.h"
+ #include "gui/config/ServerConfig.h"
+
++#include <QJsonObject>
+ #include <QMutex>
+ #include <QObject>
+ #include <QProcess>
+@@ -43,6 +44,8 @@
+   void start(std::optional<ProcessMode> processMode = std::nullopt);
+   void stop(std::optional<ProcessMode> processMode = std::nullopt);
+   bool canTryLayout() const;
++  bool canControlWorkbench() const;
++  void sendWorkbenchAction(const QString &action);
+   bool startLayoutTrial(const ServerConfig &candidate);
+   void endLayoutTrial(bool keep);
+   void restart();
+@@ -92,6 +95,7 @@
+   void secureSocket(bool enabled);
+   void daemonIpcClientConnectionFailed();
+   void connectedClientsChanged(const QStringList &clients);
++  void workbenchSnapshotChanged(const QJsonObject &snapshot);
+   void groupLockSummary(const QString &summary);
+   void securityLevelChanged(QString securityLevel);
+   void unrecognisedClient(const QString &clientName);
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -260,9 +260,20 @@
+
+ bool CoreProcess::canTryLayout() const
+ {
++  return canControlWorkbench() && !m_trialPending;
++}
++
++bool CoreProcess::canControlWorkbench() const
++{
+   return m_mode == Settings::CoreMode::Server && isStarted() &&
+          m_lastProcessMode == ProcessMode::Desktop && !m_layoutTrialKey.isEmpty() &&
+-         m_coreIpcClient && m_coreIpcClient->isConnected() && !m_trialPending;
++         m_coreIpcClient && m_coreIpcClient->isConnected();
++}
++
++void CoreProcess::sendWorkbenchAction(const QString &action)
++{
++  if (canControlWorkbench())
++    m_coreIpcClient->sendWorkbenchAction(m_layoutTrialKey, action);
+ }
+
+ bool CoreProcess::startLayoutTrial(const ServerConfig &candidate)
+@@ -699,6 +710,14 @@
+   } else if (command == "connectedClients") {
+     const auto clients = args.isEmpty() ? QStringList() : args.split(",");
+     Q_EMIT connectedClientsChanged(clients);
++  } else if (command == "workbenchSnapshot") {
++    if (m_mode != Settings::CoreMode::Server || !isStarted() || args.size() > 96 * 1024)
++      return;
++    const auto decoded = QByteArray::fromBase64(args.toLatin1(), QByteArray::Base64UrlEncoding |
++                                                               QByteArray::AbortOnBase64DecodingErrors);
++    const auto snapshot = QJsonDocument::fromJson(decoded).object();
++    if (snapshot.value("version").toInt() == 1)
++      Q_EMIT workbenchSnapshotChanged(snapshot);
+   } else if (command == "groupLockResults") {
+     const auto receipt = QJsonDocument::fromJson(args.toUtf8()).object();
+     if (receipt.isEmpty())
+--- a/src/lib/gui/ipc/CoreIpcClient.h
++++ b/src/lib/gui/ipc/CoreIpcClient.h
+@@ -20,6 +20,7 @@
+   explicit CoreIpcClient(QObject *parent = nullptr);
+
+   void sendLayoutTrial(const QString &key, const QString &action);
++  void sendWorkbenchAction(const QString &key, const QString &action);
+   void sendStop();
+
+ Q_SIGNALS:
+--- a/src/lib/gui/ipc/CoreIpcClient.cpp
++++ b/src/lib/gui/ipc/CoreIpcClient.cpp
+@@ -22,6 +22,11 @@
+   sendMessage(QStringLiteral("layoutTrial=%1=%2").arg(key, action));
+ }
+
++void CoreIpcClient::sendWorkbenchAction(const QString &key, const QString &action)
++{
++  sendMessage(QStringLiteral("workbenchAction=%1=%2").arg(key, action));
++}
++
+ void CoreIpcClient::sendStop()
+ {
+   sendMessage(QStringLiteral("stop"));
+--- a/src/lib/deskflow/ipc/CoreIpcServer.h
++++ b/src/lib/deskflow/ipc/CoreIpcServer.h
+@@ -26,6 +26,7 @@
+
+ Q_SIGNALS:
+   void layoutTrialRequested(const QString &action);
++  void workbenchActionRequested(const QString &action);
+
+ private:
+   void processCommand(QLocalSocket *clientSocket, const QString &command, const QStringList &parts) override;
+--- a/src/lib/deskflow/ipc/CoreIpcServer.cpp
++++ b/src/lib/deskflow/ipc/CoreIpcServer.cpp
+@@ -36,6 +36,12 @@
+       Q_EMIT layoutTrialRequested(parts[2]);
+     return;
+   }
++  if (command == QStringLiteral("workbenchAction")) {
++    const auto key = qEnvironmentVariable(kLayoutTrialKey);
++    if (key.size() == 64 && parts.size() == 3 && parts[1] == key)
++      Q_EMIT workbenchActionRequested(parts[2]);
++    return;
++  }
+   if (command == QStringLiteral("stop")) {
+     LOG_DEBUG("core ipc server got stop message");
+     writeToClientSocket(clientSocket, QStringLiteral("ok"));
+--- a/src/apps/deskflow-core/deskflow-core.cpp
++++ b/src/apps/deskflow-core/deskflow-core.cpp
+@@ -125,9 +125,12 @@
+   QObject::connect(
+       ipcServer, &deskflow::core::ipc::IpcServer::stopProcessRequested, coreApp, &App::quit, Qt::DirectConnection
+   );
+-  if (auto *serverApp = dynamic_cast<ServerApp *>(coreApp))
++  if (auto *serverApp = dynamic_cast<ServerApp *>(coreApp)) {
+     QObject::connect(ipcServer, &deskflow::core::ipc::CoreIpcServer::layoutTrialRequested, serverApp,
+                      &ServerApp::requestLayoutTrial, Qt::DirectConnection);
++    QObject::connect(ipcServer, &deskflow::core::ipc::CoreIpcServer::workbenchActionRequested, serverApp,
++                     &ServerApp::requestWorkbenchAction, Qt::DirectConnection);
++  }
+   ipcServer->listen();
+
+   QThread coreThread;
+--- a/src/lib/base/EventTypes.h
++++ b/src/lib/base/EventTypes.h
+@@ -159,6 +159,7 @@
+   ServerComputerSwitched,
+
+   ServerAppLayoutTrial,
++  ServerAppWorkbenchAction,
+   ServerAppReloadConfig,
+   ServerAppForceReconnect,
+   ServerAppResetServer,
+--- a/src/lib/deskflow/ServerApp.h
++++ b/src/lib/deskflow/ServerApp.h
+@@ -69,6 +69,7 @@
+   //
+
+   void requestLayoutTrial(const QString &action);
++  void requestWorkbenchAction(const QString &action);
+   void reloadConfig();
+   void forceReconnect();
+   void resetServer();
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -86,10 +86,10 @@
+ }
+
+ namespace {
+-class LayoutTrialRequest final : public EventData
++class GuiActionRequest final : public EventData
+ {
+ public:
+-  explicit LayoutTrialRequest(const QString &value) : action(value) {}
++  explicit GuiActionRequest(const QString &value) : action(value) {}
+   QString action;
+ };
+ }
+@@ -97,7 +97,15 @@
+ void ServerApp::requestLayoutTrial(const QString &action)
+ {
+   auto *events = getEvents();
+-  events->addEvent(Event(EventTypes::ServerAppLayoutTrial, events->getSystemTarget(), new LayoutTrialRequest(action)));
++  events->addEvent(Event(EventTypes::ServerAppLayoutTrial, events->getSystemTarget(), new GuiActionRequest(action)));
++}
++
++void ServerApp::requestWorkbenchAction(const QString &action)
++{
++  if (action != "returnPrimary" && action != "follow" && action != "fixed" && action != "pause" && action != "off")
++    return;
++  auto *events = getEvents();
++  events->addEvent(Event(EventTypes::ServerAppWorkbenchAction, events->getSystemTarget(), new GuiActionRequest(action)));
+ }
+
+ void ServerApp::handleLayoutTrial(const QString &action)
+@@ -626,7 +634,24 @@
+   });
+
+   getEvents()->addHandler(EventTypes::ServerAppLayoutTrial, getEvents()->getSystemTarget(), [this](const auto &event) {
+-    handleLayoutTrial(static_cast<const LayoutTrialRequest *>(event.getDataObject())->action);
++    handleLayoutTrial(static_cast<const GuiActionRequest *>(event.getDataObject())->action);
++  });
++
++  getEvents()->addHandler(EventTypes::ServerAppWorkbenchAction, getEvents()->getSystemTarget(), [this](const auto &event) {
++    if (!m_server)
++      return;
++    const auto &action = static_cast<const GuiActionRequest *>(event.getDataObject())->action;
++    using Mode = InputFilter::MicrophoneAction::Mode;
++    if (action == "returnPrimary")
++      m_server->returnToPrimary();
++    else if (action == "follow")
++      m_server->setMicrophoneMode(Mode::Follow);
++    else if (action == "fixed")
++      m_server->setMicrophoneMode(Mode::FixCurrent);
++    else if (action == "pause")
++      m_server->setMicrophoneMode(Mode::Pause);
++    else if (action == "off")
++      m_server->setMicrophoneMode(Mode::Off);
+   });
+
+   // handle force reconnect event by disconnecting clients.  they'll
+@@ -649,6 +674,7 @@
+   // close down
+   finishLayoutTrial(false);
+   getEvents()->removeHandler(EventTypes::ServerAppLayoutTrial, getEvents()->getSystemTarget());
++  getEvents()->removeHandler(EventTypes::ServerAppWorkbenchAction, getEvents()->getSystemTarget());
+   LOG_DEBUG("stopping server");
+   getEvents()->removeHandler(EventTypes::ServerAppForceReconnect, getEvents()->getSystemTarget());
+   getEvents()->removeHandler(EventTypes::ServerAppReloadConfig, getEvents()->getSystemTarget());
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -32,6 +32,7 @@
+ class DeskflowApplication;
+ class LogDock;
+ class StatusBar;
++class WorkbenchDialog;
+
+ namespace Ui {
+ class MainWindow;
+@@ -129,7 +130,11 @@
+   void updateFingerprintButton();
+   void updateComputerName();
+   void saveSettings() const;
+-  void showConfigureServer(const QString &message);
++  void showConfigureServer(const QString &message, bool shortcuts = false);
++  void openWorkbench();
++  void updateWorkbench(const QJsonObject &snapshot);
++  void refreshWorkbenchShortcuts();
++  void undoWorkbenchShortcuts();
+   void showConfigureClient();
+   void restoreWindow();
+   void setupControls();
+@@ -173,6 +178,11 @@
+   bool m_clientErrorVisible = false;
+   ServerConfig m_serverConfig;
+   deskflow::gui::CoreProcess m_coreProcess;
++  WorkbenchDialog *m_workbench = nullptr;
++  QJsonObject m_workbenchSnapshot;
++  QTimer m_workbenchFreshness;
++  std::optional<HotkeyList> m_previousWorkbenchHotkeys;
++  HotkeyList m_appliedWorkbenchHotkeys;
+   QSet<QString> m_ignoredClients;
+   bool m_newClientPromptShowing = false;
+   bool m_serverConfigDialogVisible = false;
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -21,6 +21,7 @@
+ #include "dialogs/HelpDialog.h"
+ #include "dialogs/ServerConfigDialog.h"
+ #include "dialogs/SettingsDialog.h"
++#include "dialogs/WorkbenchDialog.h"
+
+ #include "common/PlatformInfo.h"
+ #include "common/Settings.h"
+@@ -286,6 +287,10 @@
+     connect(m_trayIcon, &QSystemTrayIcon::activated, this, &MainWindow::trayIconActivated);
+
+   connect(&m_coreProcess, &CoreProcess::connectedClientsChanged, this, &MainWindow::serverClientsChanged);
++  m_workbenchFreshness.setSingleShot(true);
++  m_workbenchFreshness.setInterval(5500);
++  connect(&m_workbenchFreshness, &QTimer::timeout, this, [this] { updateWorkbench({}); });
++  connect(&m_coreProcess, &CoreProcess::workbenchSnapshotChanged, this, &MainWindow::updateWorkbench);
+   connect(&m_coreProcess, &CoreProcess::groupLockSummary, this, [this](const QString &summary) {
+     m_statusBar->showMessage(summary);
+   });
+@@ -526,6 +531,10 @@
+   if (m_coreProcess.isStarted() && m_coreProcess.mode() != mode)
+     m_coreProcess.stop();
+   m_coreProcess.setMode(mode);
++  if (mode != CoreMode::Server) {
++    updateWorkbench({});
++    refreshWorkbenchShortcuts();
++  }
+
+   Settings::setValue(Settings::Core::CoreMode, mode);
+   Settings::save();
+@@ -670,6 +679,7 @@
+
+
+   m_menuView->addAction(m_logDock->toggleViewAction());
++  m_menuView->addAction(tr("设备工作台…"), this, &MainWindow::openWorkbench);
+
+   m_menuHelp->addAction(m_actionAbout);
+   m_menuHelp->addAction(m_actionShowHelp);
+@@ -690,6 +700,19 @@
+       {m_actionStartCore, m_actionRestartCore, m_actionStopCore, m_actionMinimize, m_actionRestore, m_actionTrayQuit}
+   );
+   trayMenu->insertSeparator(m_actionMinimize);
++  auto *workbench = trayMenu->addAction(tr("设备工作台…"), this, &MainWindow::openWorkbench);
++  trayMenu->insertAction(m_actionTrayQuit, workbench);
++  auto *stopAudio = trayMenu->addAction(tr("停止发送麦克风"), this, [this] { m_coreProcess.sendWorkbenchAction("off"); });
++  trayMenu->insertAction(m_actionTrayQuit, stopAudio);
++  auto *returnPrimary = trayMenu->addAction(tr("返回主控"), this, [this] {
++    m_coreProcess.sendWorkbenchAction("returnPrimary");
++  });
++  trayMenu->insertAction(m_actionTrayQuit, returnPrimary);
++  connect(trayMenu, &QMenu::aboutToShow, this, [this, stopAudio, returnPrimary] {
++    const bool controls = m_coreProcess.canControlWorkbench() && !m_workbenchSnapshot.isEmpty();
++    stopAudio->setEnabled(controls && m_workbenchSnapshot.value("microphoneMode").toString() != "unavailable");
++    returnPrimary->setEnabled(controls);
++  });
+   trayMenu->insertSeparator(m_actionTrayQuit);
+   m_trayIcon->setContextMenu(trayMenu);
+
+@@ -989,6 +1012,8 @@
+ void MainWindow::coreProcessStateChanged(ProcessState state)
+ {
+   using enum ProcessState;
++  if (state != Started && !m_coreProcess.isStarted())
++    updateWorkbench({});
+   updateStatus();
+   if (state == Started) {
+     if (m_coreProcess.mode() == CoreMode::Server &&
+@@ -1124,14 +1149,79 @@
+   }
+ }
+
+-void MainWindow::showConfigureServer(const QString &message)
+-{
+-  ServerConfigDialog dialog(this, serverConfig(), &m_coreProcess);
++void MainWindow::openWorkbench()
++{
++  if (!m_workbench) {
++    m_workbench = new WorkbenchDialog(this);
++    connect(m_workbench, &WorkbenchDialog::editShortcuts, this, [this] { showConfigureServer("", true); });
++    connect(m_workbench, &WorkbenchDialog::restoreShortcuts, this, &MainWindow::undoWorkbenchShortcuts);
++    connect(m_workbench, &WorkbenchDialog::controlRequested, &m_coreProcess, &CoreProcess::sendWorkbenchAction);
++  }
++  updateWorkbench(m_workbenchSnapshot);
++  refreshWorkbenchShortcuts();
++  m_workbench->show();
++  m_workbench->raise();
++  m_workbench->activateWindow();
++}
++
++void MainWindow::updateWorkbench(const QJsonObject &snapshot)
++{
++  if (&snapshot != &m_workbenchSnapshot) {
++    m_workbenchSnapshot = snapshot;
++    if (snapshot.isEmpty())
++      m_workbenchFreshness.stop();
++    else
++      m_workbenchFreshness.start();
++  }
++  if (m_workbench) {
++    m_workbench->updateSnapshot(m_workbenchSnapshot);
++    m_workbench->setControlsEnabled(m_coreProcess.canControlWorkbench() && !m_workbenchSnapshot.isEmpty());
++  }
++}
++
++void MainWindow::refreshWorkbenchShortcuts()
++{
++  if (!m_workbench)
++    return;
++  const auto &config = std::as_const(m_serverConfig);
++  const bool editable = coreMode() == CoreMode::Server && !config.useExternalConfig();
++  const bool restorable = m_previousWorkbenchHotkeys.has_value() && config.hotkeys() == m_appliedWorkbenchHotkeys;
++  m_workbench->setShortcuts(editable ? config.hotkeys() : HotkeyList{}, editable, restorable);
++}
++
++void MainWindow::undoWorkbenchShortcuts()
++{
++  const auto &config = std::as_const(m_serverConfig);
++  if (coreMode() != CoreMode::Server || config.useExternalConfig() || !m_previousWorkbenchHotkeys ||
++      config.hotkeys() != m_appliedWorkbenchHotkeys)
++    return;
++  m_serverConfig.replaceHotkeys(*m_previousWorkbenchHotkeys);
++  m_previousWorkbenchHotkeys.reset();
++  m_appliedWorkbenchHotkeys.clear();
++  m_serverConfig.commit();
++  Settings::save();
++  refreshWorkbenchShortcuts();
++  if (m_coreProcess.isStarted())
++    m_coreProcess.restart();
++}
++
++void MainWindow::showConfigureServer(const QString &message, bool shortcuts)
++{
++  const auto previous = std::as_const(m_serverConfig).hotkeys();
++  ServerConfigDialog dialog(shortcuts ? static_cast<QWidget *>(m_workbench) : this, serverConfig(), &m_coreProcess);
++  if (shortcuts)
++    dialog.showHotkeys();
+   m_serverConfigDialogVisible = true;
+   const auto result = dialog.exec();
+   m_serverConfigDialogVisible = false;
+   if (result != QDialog::Accepted)
+     return;
++  const auto &applied = std::as_const(m_serverConfig).hotkeys();
++  if (shortcuts && previous != applied) {
++    m_previousWorkbenchHotkeys = previous;
++    m_appliedWorkbenchHotkeys = applied;
++  }
++  refreshWorkbenchShortcuts();
+   Settings::save();
+   if (m_coreProcess.isStarted() && !dialog.trialCommitted())
+     m_coreProcess.restart();
+--- a/src/lib/gui/config/ServerConfig.h
++++ b/src/lib/gui/config/ServerConfig.h
+@@ -46,6 +46,7 @@
+     return m_Hotkeys;
+   }
+
++  void replaceHotkeys(const HotkeyList &hotkeys) { m_Hotkeys = hotkeys; }
+   bool allScreensReachable() const;
+   bool save(const QString &fileName) const;
+   bool computerExists(const QString &computerName) const;
+--- a/src/lib/gui/dialogs/ServerConfigDialog.h
++++ b/src/lib/gui/dialogs/ServerConfigDialog.h
+@@ -34,6 +34,7 @@
+   bool trialCommitted() const { return m_trialCommitted; }
+   ~ServerConfigDialog() override;
+   bool addClient(const QString &clientName);
++  void showHotkeys();
+   void message(const QString &message)
+   {
+     m_message = message;
+@@ -90,6 +91,7 @@
+   }
+
+ private:
++  bool isNewHotkey(const Hotkey &hotkey, int originalRow = -1);
+   void tryLayout();
+   void save();
+   void cancel();
+--- a/src/lib/gui/dialogs/ServerConfigDialog.cpp
++++ b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+@@ -212,11 +212,29 @@
+   QDialog::reject();
+ }
+
++void ServerConfigDialog::showHotkeys()
++{
++  ui->tabWidget->setCurrentWidget(ui->tabHotkeys);
++}
++
++bool ServerConfigDialog::isNewHotkey(const Hotkey &hotkey, int originalRow)
++{
++  const auto &existing = std::as_const(m_serverConfig).hotkeys();
++  for (int row = 0; row < existing.size(); ++row) {
++    if (row == originalRow || !existing.at(row).keySequence().sameTrigger(hotkey.keySequence()))
++      continue;
++    QMessageBox::warning(this, tr("Shortcut conflict"),
++                         tr("%1 is already assigned. Use a different shortcut or edit its existing actions.").arg(hotkey.text()));
++    return false;
++  }
++  return true;
++}
++
+ void ServerConfigDialog::addHotkey()
+ {
+   Hotkey hotkey;
+   HotkeyDialog dlg(this, hotkey);
+-  if (dlg.exec() == QDialog::Accepted) {
++  if (dlg.exec() == QDialog::Accepted && isNewHotkey(hotkey)) {
+     serverConfig().hotkeys().append(hotkey);
+     ui->listHotkeys->addItem(hotkey.text());
+     setButtonBoxEnabledButtons();
+@@ -231,9 +249,10 @@
+     return;
+   }
+
+-  Hotkey &hotkey = serverConfig().hotkeys()[row];
++  auto hotkey = serverConfig().hotkeys().at(row);
+   HotkeyDialog dlg(this, hotkey);
+-  if (dlg.exec() == QDialog::Accepted) {
++  if (dlg.exec() == QDialog::Accepted && isNewHotkey(hotkey, row)) {
++    serverConfig().hotkeys()[row] = hotkey;
+     ui->listHotkeys->currentItem()->setText(hotkey.text());
+     setButtonBoxEnabledButtons();
+   }
+--- a/src/lib/common/Action.h
++++ b/src/lib/common/Action.h
+@@ -51,6 +51,10 @@
+     captureRegion,
+     lockGroup,
+     imeToggle,
++    microphoneFollow,
++    microphoneFix,
++    microphonePause,
++    microphoneOff,
+   };
+   enum class SwitchDirection
+   {
+@@ -114,7 +118,7 @@
+   int m_lockCursorMode = static_cast<int>(LockCursorMode::toggle);
+   bool m_activeOnRelease = false;
+   bool m_hasComputers = false;
+-  bool m_restartServer;
++  bool m_restartServer = false;
+
+   inline static const QString m_commandTemplate = QStringLiteral("(%1)");
+   inline static const QStringList m_actionTypeNames{
+@@ -131,7 +135,11 @@
+       QStringLiteral("mousebutton"),
+       QStringLiteral("captureRegion"),
+       QStringLiteral("lockGroup"),
+-      QStringLiteral("imeToggle")
++      QStringLiteral("imeToggle"),
++      QStringLiteral("microphone(follow)"),
++      QStringLiteral("microphone(fixCurrent)"),
++      QStringLiteral("microphone(pause)"),
++      QStringLiteral("microphone(off)")
+   };
+
+   inline static const QStringList m_switchDirectionNames{
+--- a/src/lib/gui/dialogs/ActionDialog.cpp
++++ b/src/lib/gui/dialogs/ActionDialog.cpp
+@@ -28,6 +28,10 @@
+   ui->comboActionType->addItem(tr("Capture a region on the focused device"), static_cast<int>(Action::Type::captureRegion));
+   ui->comboActionType->addItem(tr("Lock all paired desktops"), static_cast<int>(Action::Type::lockGroup));
+   ui->comboActionType->addItem(tr("Switch Chinese and English input"), static_cast<int>(Action::Type::imeToggle));
++  ui->comboActionType->addItem(tr("Follow focus with microphone"), static_cast<int>(Action::Type::microphoneFollow));
++  ui->comboActionType->addItem(tr("Keep microphone on focused device"), static_cast<int>(Action::Type::microphoneFix));
++  ui->comboActionType->addItem(tr("Pause microphone"), static_cast<int>(Action::Type::microphonePause));
++  ui->comboActionType->addItem(tr("Stop microphone"), static_cast<int>(Action::Type::microphoneOff));
+   connect(ui->keySequenceWidget, &KeySequenceWidget::keySequenceChanged, this, &ActionDialog::keySequenceChanged);
+   connect(
+       ui->comboActionType, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &ActionDialog::actionTypeChanged
+--- a/src/lib/gui/widgets/KeySequenceWidget.cpp
++++ b/src/lib/gui/widgets/KeySequenceWidget.cpp
+@@ -98,8 +98,11 @@
+ {
+   event->accept();
+
+-  if (status() == Stopped)
++  if (status() == Stopped) {
++    if (hasFocus() && (event->key() == Qt::Key_Space || event->key() == Qt::Key_Return))
++      startRecording();
+     return;
++  }
+
+   if (m_KeySequence.appendKey(event->key(), event->modifiers()))
+     stopRecording();
+--- a/src/lib/deskflow/ipc/IpcServer.h
++++ b/src/lib/deskflow/ipc/IpcServer.h
+@@ -24,6 +24,7 @@
+
+   void listen();
+   void broadcastCommand(const QString &command, const QString &args = "");
++  void broadcastSnapshot(const QString &command, const QString &args);
+
+ Q_SIGNALS:
+   void logLevelChanged(const QString &logLevel);
+@@ -51,6 +52,7 @@
+
+   QLocalServer *m_server;
+   QSet<QLocalSocket *> m_clients;
++  QSet<QLocalSocket *> m_readyClients;
+   QString m_serverName;
+   QStringList m_pendingMessages;
+   QByteArray m_typeName;
+--- a/src/lib/deskflow/ipc/IpcServer.cpp
++++ b/src/lib/deskflow/ipc/IpcServer.cpp
+@@ -89,6 +89,7 @@
+ {
+   const auto clientSocket = qobject_cast<QLocalSocket *>(sender());
+   LOG_DEBUG("%s ipc server client disconnected", m_typeName.constData());
++  m_readyClients.remove(clientSocket);
+   m_clients.remove(clientSocket);
+   clientSocket->deleteLater();
+ }
+@@ -102,6 +103,7 @@
+     LOG_ERR("%s ipc server client error: %s", m_typeName.constData(), clientSocket->errorString().toUtf8().constData());
+   }
+
++  m_readyClients.remove(clientSocket);
+   m_clients.remove(clientSocket);
+   clientSocket->deleteLater();
+ }
+@@ -140,6 +142,7 @@
+       return;
+     }
+
++    m_readyClients.insert(clientSocket);
+     LOG_DEBUG("%s ipc server sending hello back", m_typeName.constData());
+     writeToClientSocket(clientSocket, QStringLiteral("hello=%1").arg(versionId));
+
+@@ -182,6 +185,22 @@
+   }
+ }
+
++void IpcServer::broadcastSnapshot(const QString &command, const QString &args)
++{
++  constexpr qsizetype maxFrameSize = 96 * 1024;
++  const auto frame = QStringLiteral("%1=%2\n").arg(command, args).toUtf8();
++  if (frame.size() > maxFrameSize)
++    return;
++
++  // A stalled GUI may skip snapshots and pick up the next heartbeat.
++  for (auto *client : std::as_const(m_readyClients)) {
++    if (client->bytesToWrite() < maxFrameSize) {
++      client->write(frame);
++      client->flush();
++    }
++  }
++}
++
+ void IpcServer::writeToClientSocket(QLocalSocket *&clientSocket, const QString &message) const
+ {
+   QByteArray messageData = message.toUtf8() + '\n';
+--- a/src/lib/deskflow/ipc/CoreIpc.h
++++ b/src/lib/deskflow/ipc/CoreIpc.h
+@@ -11,4 +11,5 @@
+ #include <QString>
+
+ void ipcSendToClient(const QString &command, const QString &args = "");
++void ipcSendSnapshotToClient(const QString &command, const QString &args);
+ void ipcSendConnectionState(deskflow::core::ConnectionState state);
+--- a/src/lib/deskflow/ipc/CoreIpc.cpp
++++ b/src/lib/deskflow/ipc/CoreIpc.cpp
+@@ -21,6 +21,15 @@
+   );
+ }
+
++void ipcSendSnapshotToClient(const QString &command, const QString &args)
++{
++  auto &server = deskflow::core::ipc::CoreIpcServer::instance();
++  QMetaObject::invokeMethod(
++      &server, [command, args] { deskflow::core::ipc::CoreIpcServer::instance().broadcastSnapshot(command, args); },
++      Qt::QueuedConnection
++  );
++}
++
+ void ipcSendConnectionState(deskflow::core::ConnectionState state)
+ {
+   const auto metaEnum = QMetaEnum::fromType<deskflow::core::ConnectionState>();
+--- a/src/lib/common/KeySequence.h
++++ b/src/lib/common/KeySequence.h
+@@ -18,7 +18,8 @@
+   KeySequence() = default;
+
+   QString toString() const;
+-  bool appendKey(int modifiers, int key);
++  bool appendKey(int key, int modifiers);
++  bool sameTrigger(const KeySequence &other) const;
+   bool appendMouseButton(int button);
+   bool isMouseButton() const;
+   bool valid() const
+--- a/src/lib/common/KeySequence.cpp
++++ b/src/lib/common/KeySequence.cpp
+@@ -88,6 +88,21 @@
+   return result;
+ }
+
++bool KeySequence::sameTrigger(const KeySequence &other) const
++{
++  if (!valid() || !other.valid() || m_Sequence.isEmpty() || other.m_Sequence.isEmpty())
++    return false;
++
++  // Saved sequences store the modifiers in the key list, in press order.
++  const auto modifierMask = [](const QList<int> &keys) {
++    int mask = 0;
++    for (qsizetype i = 0; i + 1 < keys.size(); ++i)
++      mask |= keys.at(i);
++    return mask;
++  };
++  return m_Sequence.constLast() == other.m_Sequence.constLast() && modifierMask(m_Sequence) == modifierMask(other.m_Sequence);
++}
++
+ bool KeySequence::appendMouseButton(int button)
+ {
+   return appendKey(button, 0);
+--- a/src/unittests/common/KeySequenceTests.h
++++ b/src/unittests/common/KeySequenceTests.h
+@@ -11,4 +11,5 @@
+   Q_OBJECT
+ private Q_SLOTS:
+   void toString_controlShiftPlus_usesNamedPlus();
++  void sameTriggerIgnoresModifierOrder();
+ };
+--- a/src/unittests/common/KeySequenceTests.cpp
++++ b/src/unittests/common/KeySequenceTests.cpp
+@@ -19,4 +19,25 @@
+   QCOMPARE(sequence.toString(), QStringLiteral("Control+Shift+Plus"));
+ }
+
++void KeySequenceTests::sameTriggerIgnoresModifierOrder()
++{
++  KeySequence ctrlThenAlt;
++  ctrlThenAlt.appendKey(Qt::Key_Control, Qt::ControlModifier);
++  ctrlThenAlt.appendKey(Qt::Key_Alt, Qt::ControlModifier | Qt::AltModifier);
++  QVERIFY(ctrlThenAlt.appendKey(Qt::Key_F9, Qt::ControlModifier | Qt::AltModifier));
++
++  KeySequence altThenCtrl;
++  altThenCtrl.appendKey(Qt::Key_Alt, Qt::AltModifier);
++  altThenCtrl.appendKey(Qt::Key_Control, Qt::ControlModifier | Qt::AltModifier);
++  QVERIFY(altThenCtrl.appendKey(Qt::Key_F9, Qt::ControlModifier | Qt::AltModifier));
++
++  KeySequence ctrlOnly;
++  ctrlOnly.appendKey(Qt::Key_Control, Qt::ControlModifier);
++  QVERIFY(ctrlOnly.appendKey(Qt::Key_F9, Qt::ControlModifier));
++
++  QVERIFY(ctrlThenAlt.sameTrigger(altThenCtrl));
++  QVERIFY(!ctrlThenAlt.sameTrigger(ctrlOnly));
++  QVERIFY(!ctrlThenAlt.sameTrigger(KeySequence{}));
++}
++
+ QTEST_MAIN(KeySequenceTests)

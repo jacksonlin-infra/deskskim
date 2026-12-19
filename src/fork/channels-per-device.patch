@@ -1,0 +1,86 @@
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -274,7 +274,8 @@
+ 
+ void ClientListener::acceptExtension(SecureSocket *socket)
+ {
+-  if (!m_server || !socket->verifiedPeer().isValid() || m_extensions.size() >= 16) {
++  if (!m_server || !socket->verifiedPeer().isValid() ||
++      !deskflow::server::hasChannelRoom(m_extensions, socket->verifiedPeer())) {
+     removeClientSocket(socket);
+     return;
+   }
+--- a/src/lib/server/InputSessions.h
++++ b/src/lib/server/InputSessions.h
+@@ -15,10 +15,22 @@
+ #include <QHash>
+ #include <QUuid>
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ namespace deskflow::server {
+ 
++// A device opens six channels: clipboard, two for sound, lock and two for files.
++// The limit is for each device, so that none of them can take the places of the others.
++inline constexpr int maximumDeviceChannels = 16;
++
++template <typename Channels, typename Peer> bool hasChannelRoom(const Channels &channels, const Peer &peer)
++{
++  return std::count_if(channels.begin(), channels.end(), [&](const auto &channel) {
++           return channel.first->verifiedPeer() == peer;
++         }) < maximumDeviceChannels;
++}
++
+ class InputSessions
+ {
+ public:
+--- a/src/unittests/server/InputSessionTests.cpp
++++ b/src/unittests/server/InputSessionTests.cpp
+@@ -9,6 +9,9 @@
+ 
+ #include <QTest>
+ 
++#include <deque>
++#include <map>
++
+ class InputSessionTests : public QObject
+ {
+   Q_OBJECT
+@@ -90,6 +93,36 @@
+     QVERIFY(sessions.claimAudio(fingerprint, media, AudioStream::Media).isNull());
+   }
+ 
++  void channelsAreLimitedForEachDevice()
++  {
++    struct Socket
++    {
++      QByteArray peer;
++      const QByteArray &verifiedPeer() const
++      {
++        return peer;
++      }
++    };
++    using namespace deskflow::server;
++    std::deque<Socket> sockets;
++    std::map<const Socket *, int> channels;
++    const auto open = [&](const QByteArray &peer) {
++      if (!hasChannelRoom(channels, peer))
++        return false;
++      channels.emplace(&sockets.emplace_back(peer), 0);
++      return true;
++    };
++    // Sixteen devices with six channels each.
++    for (char device = 'A'; device < 'A' + 16; ++device) {
++      for (int channel = 0; channel < 6; ++channel)
++        QVERIFY(open(QByteArray(32, device)));
++    }
++    while (hasChannelRoom(channels, QByteArray(32, 'A')))
++      QVERIFY(open(QByteArray(32, 'A')));
++    QCOMPARE(channels.size(), size_t(15 * 6 + maximumDeviceChannels));
++    QVERIFY(open(QByteArray(32, 'B')));
++  }
++
+   void separatePeersStayActive()
+   {
+     deskflow::server::InputSessions sessions;

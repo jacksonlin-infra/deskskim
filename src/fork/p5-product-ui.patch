@@ -1,0 +1,569 @@
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -7,6 +7,8 @@
+  */
+ 
+ #include "client/Client.h"
++
++#include "gui/product/ProductSettings.h"
+ #include "clipboardsocket.h"
+ #include "desktopclipboard.h"
+ #include "desktopcapture.h"
+@@ -548,8 +550,12 @@
+         closeExtension("identity or protocol mismatch");
+         return;
+       }
+-      if (Settings::value(Settings::Security::ClipboardChannel).toBool() && deskskim::DesktopClipboard::supported())
+-        m_extensionOffered = deskskim::ClipboardSession::capability | deskskim::ClipboardSession::captureCapability;
++      if (Settings::value(Settings::Security::ClipboardChannel).toBool() && deskskim::DesktopClipboard::supported()) {
++        m_extensionOffered = deskskim::ClipboardSession::capability;
++        const auto capture = Settings::value(deskskim::product::kAllowCapture);
++        if (!capture.isValid() || capture.toBool())
++          m_extensionOffered |= deskskim::ClipboardSession::captureCapability;
++      }
+       const auto frame = deskflow::extension::offer(input->inputAssociationToken(), m_extensionOffered);
+       socket->write(frame.constData(), frame.size());
+     });
+@@ -637,7 +643,7 @@
+   if (ext::capabilities(frame, false) & deskskim::ClipboardSession::capability) {
+     m_extensionGeneration = QUuid::fromRfc4122(frame.mid(7, 16));
+     m_desktopClipboard = std::make_unique<deskskim::DesktopClipboard>();
+-    if (ext::capabilities(frame, false) & deskskim::ClipboardSession::captureCapability)
++    if ((ext::capabilities(frame, false) & m_extensionOffered) & deskskim::ClipboardSession::captureCapability)
+       m_desktopCapture = std::make_unique<deskskim::DesktopCapture>();
+     m_clipboardSocket = std::make_unique<deskskim::ClipboardSocket>(*m_extensionSocket, ext::payloadLimit(frame, false));
+     m_extensionTimer = m_events->newTimer(0.05, nullptr);
+diff --git a/src/lib/common/Settings.cpp b/src/lib/common/Settings.cpp
+--- a/src/lib/common/Settings.cpp
++++ b/src/lib/common/Settings.cpp
+@@ -12,6 +12,7 @@
+ #include "common/KeyboardModifier.h"
+ 
+ #include <QCoreApplication>
++#include <QDir>
+ #include <QFile>
+ #include <QFileSystemWatcher>
+ #include <QRect>
+@@ -70,6 +71,11 @@
+ Settings::Settings(QObject *parent) : QObject(parent), m_settingsWatcher{new QFileSystemWatcher(this)}
+ {
+   QString fileToLoad;
++  QString productProfile;
++#ifdef Q_OS_MAC
++  if (QFile::exists(QCoreApplication::applicationDirPath() + "/../Resources/deskskim-product-preview"))
++    productProfile = QDir::homePath() + "/Library/Application Support/DeskSkim Product Preview";
++#endif
+ #ifdef Q_OS_WIN
+   const auto portableFile = portableSettingsFile();
+   qDebug().noquote() << "checking for portable settings file at:" << portableFile;
+@@ -78,6 +84,8 @@
+ #else
+   if (const auto xdgConfigHome = qEnvironmentVariable("XDG_CONFIG_HOME"); !xdgConfigHome.isEmpty())
+     fileToLoad = QStringLiteral("%1/%2/%2.conf").arg(xdgConfigHome, kAppName);
++  else if (!productProfile.isEmpty())
++    fileToLoad = productProfile + "/DeskSkim.conf";
+ #endif
+   else if (QFile(UserSettingFile).exists())
+     fileToLoad = UserSettingFile;
+@@ -95,9 +103,11 @@
+   qInfo().noquote() << "initial settings file:" << m_settings->fileName();
+ 
+   const auto xdgStateHome = qEnvironmentVariable("XDG_STATE_HOME");
+-  const auto stateBase = !xdgStateHome.isEmpty()
+-                             ? xdgStateHome
+-                             : QStandardPaths::standardLocations(QStandardPaths::GenericStateLocation).at(0);
++  auto stateBase = xdgStateHome;
++  if (stateBase.isEmpty())
++    stateBase = productProfile;
++  if (stateBase.isEmpty())
++    stateBase = QStandardPaths::standardLocations(QStandardPaths::GenericStateLocation).at(0);
+   const auto stateFile = QStringLiteral("%1/%2.state").arg(stateBase, kAppName);
+ 
+   m_stateSettings = new QSettings(stateFile, QSettings::IniFormat, this);
+diff --git a/src/lib/gui/CMakeLists.txt b/src/lib/gui/CMakeLists.txt
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -26,6 +26,13 @@
+   MainWindow.cpp
+   MainWindow.h
+   MainWindow.ui
++  product/ProductView.cpp
++  product/ProductView.h
++  product/ProductSettings.h
++  product/SessionMonitor.cpp
++  product/SessionMonitor.h
++  product/SessionPolicy.cpp
++  product/SessionPolicy.h
+   Messages.cpp
+   Messages.h
+   StyleUtils.h
+@@ -119,6 +126,16 @@
+   widgets/SettingsDialogButtonBox.h
+ )
+ 
++qt_add_resources(${target} deskskim_product
++  PREFIX "/deskskim/product"
++  BASE "${CMAKE_CURRENT_SOURCE_DIR}/product"
++  FILES product/app-icon.png
++)
++
++if(WIN32)
++  target_link_libraries(${target} PRIVATE iphlpapi wtsapi32)
++endif()
++
+ target_link_libraries(${target}
+   PRIVATE deskskim-actions
+   PUBLIC
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -10,6 +10,10 @@
+  */
+ 
+ #include "MainWindow.h"
++
++#include "product/ProductSettings.h"
++#include "product/ProductView.h"
++#include "product/SessionMonitor.h"
+ #include "ui_MainWindow.h"
+ 
+ #include "Diagnostic.h"
+@@ -89,7 +93,8 @@
+ {
+   ui->setupUi(this);
+ 
+-  setWindowIcon(QIcon::fromTheme(kRevFqdnName));
++  setWindowIcon(ProductView::applicationIcon());
++  QApplication::setWindowIcon(windowIcon());
+ 
+   addDockWidget(Qt::BottomDockWidgetArea, m_logDock);
+ 
+@@ -164,7 +169,25 @@
+ 
+   applyConfig();
+   m_statusBar->setSecurityIcon(TlsUtility::isEnabled());
++  auto *legacyControls = takeCentralWidget();
++  legacyControls->setParent(this);
++  legacyControls->hide();
++  m_productSession = std::make_unique<deskskim::SessionMonitor>(this, [this](deskskim::SessionDecision decision) {
++    if (decision.action == deskskim::SessionAction::StopSharing && m_coreProcess.isStarted())
++      stopCore();
++    else if (decision.action == deskskim::SessionAction::StartSharing && !m_coreProcess.isStarted())
++      startCore();
++    if (m_product)
++      m_product->refresh();
++  });
++  m_product = new ProductView(*this);
++  setCentralWidget(m_product);
++  m_logDock->hide();
++  m_statusBar->hide();
++  setMinimumSize(710, 510);
+   restoreWindow();
++  configureProductSession();
++  m_product->refresh();
+ 
+ #ifdef Q_OS_MACOS
+   // Route native quits (Cmd+Q / Apple menu Quit / Dock "Quit") to the usual close-to-tray decision instead.
+@@ -187,7 +210,7 @@
+   auto windowGeometry = Settings::value(Settings::Gui::WindowGeometry).toRect();
+   const auto totalGeometry = QGuiApplication::primaryScreen()->availableGeometry();
+   if (!windowGeometry.isValid()) {
+-    adjustSize();
++    resize(1080, 760);
+     windowGeometry = geometry();
+   } else {
+     setGeometry(windowGeometry);
+@@ -199,8 +222,7 @@
+     move(screenGeometry.center() - rect().center());
+   }
+ 
+-  if (!Settings::value(Settings::Gui::LogExpanded).toBool())
+-    setFixedSize(size());
++
+ }
+ 
+ void MainWindow::setupControls()
+@@ -339,30 +361,16 @@
+     return;
+   }
+ 
+-  setFixedSize(16777215, 16777215);
+   Settings::setValue(Settings::Gui::LogExpanded, visible);
+-  if (visible) {
+-    if (m_logDock->isFloating()) {
+-      adjustSize();
+-      setFixedSize(size());
+-    } else {
+-      QTimer::singleShot(15, this, [&] { resize(m_expandedSize); });
+-    }
+-  } else {
+-    if (!m_logDock->isFloating()) {
+-      m_expandedSize = geometry().size();
+-    }
+-    m_logDock->hide();
+-    if (!m_logDock->isFloating()) {
+-      adjustSize();
+-    }
+-    setFixedSize(size());
+-  }
+-  Settings::setValue(Settings::Gui::WindowGeometry, geometry());
++  m_logDock->setVisible(visible);
+ }
+ 
+ void MainWindow::settingsChanged(const QString &key)
+ {
++  if (key == deskskim::product::kStartOnUnlock || key == deskskim::product::kYieldToUu) {
++    configureProductSession();
++    return;
++  }
+   if (key == Settings::Log::Level) {
+     m_coreProcess.applyLogLevel();
+     return;
+@@ -422,6 +430,8 @@
+ 
+ void MainWindow::startCore()
+ {
++  if (!canRunCore() || !productStartAllowed())
++    return;
+   // Save current IP state when server starts
+   if (m_coreProcess.mode() == CoreMode::Server && Settings::value(Settings::Core::Interface).toString().isEmpty()) {
+     m_serverStartIPs = NetworkMonitor::validAddresses();
+@@ -493,8 +503,9 @@
+     disconnect(&dialog, &SettingsDialog::requestRemoveAllSettings, nullptr, nullptr);
+ 
+     applyConfig();
+-
+-    if (m_coreProcess.isStarted()) {
++    configureProductSession();
++
++    if (m_coreProcess.isStarted() && productStartAllowed()) {
+       m_coreProcess.restart();
+     }
+   }
+@@ -502,7 +513,69 @@
+ 
+ void MainWindow::resetCore()
+ {
+-  m_coreProcess.restart();
++  if (productStartAllowed())
++    m_coreProcess.restart();
++}
++
++void MainWindow::setProductRole(CoreMode role)
++{
++  if (role == coreMode())
++    return;
++  if (role == CoreMode::Server)
++    ui->rbModeServer->setChecked(true);
++  else
++    ui->rbModeClient->setChecked(true);
++}
++
++void MainWindow::setProductAddress(const QString &address)
++{
++  ui->lineHostname->setText(address);
++}
++
++void MainWindow::configureProductSession()
++{
++  if (!m_productSession)
++    return;
++  m_productSession->configure(coreMode() == CoreMode::Server,
++    productAutomationAvailable() && Settings::value(deskskim::product::kStartOnUnlock).toBool(),
++    productUuAvailable() && Settings::value(deskskim::product::kYieldToUu).toBool());
++}
++
++bool MainWindow::productStartAllowed() const
++{
++  return coreMode() != CoreMode::Server || !m_productSession || m_productSession->startAllowed();
++}
++
++bool MainWindow::productAutomationAvailable() const
++{
++#ifdef Q_OS_WIN
++  return Settings::value(Settings::Core::ProcessMode).value<Settings::ProcessMode>() == Settings::ProcessMode::Desktop;
++#else
++  return false;
++#endif
++}
++
++bool MainWindow::productUuAvailable() const
++{
++  return productAutomationAvailable();
++}
++
++QString MainWindow::productSessionStatus() const
++{
++  using deskskim::SessionNotice;
++  if (!productAutomationAvailable())
++    return tr("当前平台或运行模式不支持解锁自动化。");
++  switch (m_productSession ? m_productSession->notice() : SessionNotice::Disabled) {
++  case SessionNotice::Disabled: return tr("自动控制已关闭");
++  case SessionNotice::Unsupported: return tr("当前会话无法监听解锁");
++  case SessionNotice::Watching: return tr("正在监听会话状态");
++  case SessionNotice::LocalUnlock: return tr("已确认本机解锁");
++  case SessionNotice::RemoteUnlock: return tr("远程解锁，未自动启动");
++  case SessionNotice::UuActive: return tr("因 UU 远程已暂停");
++  case SessionNotice::UuIdle: return tr("UU 未接入，等待本机解锁");
++  case SessionNotice::UuUnknown: return tr("UU 会话状态待确认");
++  }
++  return {};
+ }
+ 
+ void MainWindow::showMyFingerprint()
+@@ -539,7 +612,10 @@
+   Settings::setValue(Settings::Core::CoreMode, mode);
+   Settings::save();
+ 
++  configureProductSession();
+   updateModeControls();
++  if (m_product)
++    m_product->refresh();
+ }
+ 
+ void MainWindow::updateModeControls()
+@@ -756,17 +832,13 @@
+ 
+ void MainWindow::setTrayIcon()
+ {
++  if (!Settings::value(Settings::Gui::SymbolicTrayIcon).toBool()) {
++    m_trayIcon->setIcon(ProductView::applicationIcon());
++    return;
++  }
+   static const auto fallbackPath = QStringLiteral(":/icons/deskflow-%1/apps/64/%2.svg");
+ 
+   QString themeIcon = kRevFqdnName;
+-  if (!Settings::value(Settings::Gui::SymbolicTrayIcon).toBool()) {
+-    if (deskflow::platform::isMac())
+-      m_trayIcon->setIcon(QIcon::fromTheme(themeIcon));
+-    else
+-      m_trayIcon->setIcon(QIcon(fallbackPath.arg(QStringLiteral("dark"), themeIcon)));
+-    return;
+-  }
+-
+   themeIcon.append(QStringLiteral("-symbolic"));
+ 
+   if (deskflow::platform::isWindows()) {
+@@ -1007,6 +1079,8 @@
+     ui->btnEditName->setVisible(process == Stopped);
+   }
+   m_statusBar->setStatus(connection, process, isServer);
++  if (m_product)
++    m_product->refresh();
+ }
+ 
+ void MainWindow::coreProcessStateChanged(ProcessState state)
+@@ -1019,7 +1093,8 @@
+     if (m_coreProcess.mode() == CoreMode::Server &&
+         !Settings::value(Settings::Gui::ShownServerFirstStartMessage).toBool()) {
+       qDebug() << "starting core server for first time";
+-      messages::showFirstServerStartMessage(this);
++      if (!m_product)
++        messages::showFirstServerStartMessage(this);
+       Settings::setValue(Settings::Gui::ShownServerFirstStartMessage, true);
+     }
+   }
+@@ -1151,6 +1226,11 @@
+ 
+ void MainWindow::openWorkbench()
+ {
++  if (m_product) {
++    showAndActivate();
++    m_product->showDevices();
++    return;
++  }
+   if (!m_workbench) {
+     m_workbench = new WorkbenchDialog(this);
+     connect(m_workbench, &WorkbenchDialog::editShortcuts, this, [this] { showConfigureServer("", true); });
+@@ -1173,6 +1253,8 @@
+     else
+       m_workbenchFreshness.start();
+   }
++  if (m_product)
++    m_product->refresh();
+   if (m_workbench) {
+     m_workbench->updateSnapshot(m_workbenchSnapshot);
+     m_workbench->setControlsEnabled(m_coreProcess.canControlWorkbench() && !m_workbenchSnapshot.isEmpty());
+@@ -1208,7 +1290,7 @@
+ void MainWindow::showConfigureServer(const QString &message, bool shortcuts)
+ {
+   const auto previous = std::as_const(m_serverConfig).hotkeys();
+-  ServerConfigDialog dialog(shortcuts ? static_cast<QWidget *>(m_workbench) : this, serverConfig(), &m_coreProcess);
++  ServerConfigDialog dialog((shortcuts && m_workbench) ? static_cast<QWidget *>(m_workbench) : this, serverConfig(), &m_coreProcess);
+   if (shortcuts)
+     dialog.showHotkeys();
+   m_serverConfigDialogVisible = true;
+diff --git a/src/lib/gui/MainWindow.h b/src/lib/gui/MainWindow.h
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -33,6 +33,8 @@
+ class LogDock;
+ class StatusBar;
+ class WorkbenchDialog;
++class ProductView;
++namespace deskskim { class SessionMonitor; }
+ 
+ namespace Ui {
+ class MainWindow;
+@@ -44,6 +46,7 @@
+ 
+ class MainWindow : public QMainWindow
+ {
++  friend class ProductView;
+   using ConnectionState = deskflow::core::ConnectionState;
+   using CoreMode = Settings::CoreMode;
+   using CoreProcess = deskflow::gui::CoreProcess;
+@@ -132,6 +135,13 @@
+   void saveSettings() const;
+   void showConfigureServer(const QString &message, bool shortcuts = false);
+   void openWorkbench();
++  void setProductRole(CoreMode role);
++  void setProductAddress(const QString &address);
++  void configureProductSession();
++  bool productStartAllowed() const;
++  bool productAutomationAvailable() const;
++  bool productUuAvailable() const;
++  QString productSessionStatus() const;
+   void updateWorkbench(const QJsonObject &snapshot);
+   void refreshWorkbenchShortcuts();
+   void undoWorkbenchShortcuts();
+@@ -179,6 +189,8 @@
+   ServerConfig m_serverConfig;
+   deskflow::gui::CoreProcess m_coreProcess;
+   WorkbenchDialog *m_workbench = nullptr;
++  ProductView *m_product = nullptr;
++  std::unique_ptr<deskskim::SessionMonitor> m_productSession;
+   QJsonObject m_workbenchSnapshot;
+   QTimer m_workbenchFreshness;
+   std::optional<HotkeyList> m_previousWorkbenchHotkeys;
+diff --git a/src/lib/gui/config/ServerConfig.h b/src/lib/gui/config/ServerConfig.h
+--- a/src/lib/gui/config/ServerConfig.h
++++ b/src/lib/gui/config/ServerConfig.h
+@@ -32,6 +32,8 @@
+   ~ServerConfig() = default;
+ 
+   bool operator==(const ServerConfig &sc) const;
++
++  friend class ProductView;
+ 
+   const ComputerList &computers() const
+   {
+diff --git a/src/lib/gui/core/CoreProcess.cpp b/src/lib/gui/core/CoreProcess.cpp
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -6,6 +6,8 @@
+  */
+ 
+ #include "CoreProcess.h"
++
++#include "gui/product/ProductSettings.h"
+ 
+ #include "common/ExitCodes.h"
+ #include "common/LayoutTrial.h"
+@@ -247,6 +249,7 @@
+   m_layoutTrialKey = QString::fromLatin1(trialSecret.toHex());
+   auto environment = QProcessEnvironment::systemEnvironment();
+   environment.insert(deskflow::kLayoutTrialKey, m_layoutTrialKey);
++  deskskim::product::applyProcessEnvironment(environment, m_mode);
+   m_process->setProcessEnvironment(environment);
+   m_process->start(m_appPath, args);
+ 
+diff --git a/src/lib/gui/widgets/ComputerSetupView.cpp b/src/lib/gui/widgets/ComputerSetupView.cpp
+--- a/src/lib/gui/widgets/ComputerSetupView.cpp
++++ b/src/lib/gui/widgets/ComputerSetupView.cpp
+@@ -53,6 +53,8 @@
+ 
+ void ComputerSetupView::setTableSize()
+ {
++  if (!model())
++    return;
+   for (int i = 0; i < model()->columnCount(); i++)
+     setColumnWidth(i, width() / model()->columnCount());
+ 
+@@ -72,7 +74,7 @@
+     int col = columnAt(event->pos().x());
+     int row = rowAt(event->pos().y());
+ 
+-    if (!model()->computer(col, row).isNull()) {
++    if (col >= 0 && row >= 0 && !model()->computer(col, row).isNull()) {
+       showComputerConfig(col, row);
+     }
+   } else
+@@ -103,7 +105,7 @@
+       int row = rowAt(point.y());
+ 
+       // a drop from outside is not allowed if there's a computer already there.
+-      if (!model()->computer(col, row).isNull())
++      if (col < 0 || row < 0 || !model()->computer(col, row).isNull())
+         event->ignore();
+       else {
+         event->acceptProposedAction();
+diff --git a/src/lib/server/ClientListener.cpp b/src/lib/server/ClientListener.cpp
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -7,6 +7,8 @@
+  */
+ 
+ #include "server/ClientListener.h"
++
++#include "gui/product/ProductSettings.h"
+ #include "clipboardrelay.h"
+ #include "clipboardsocket.h"
+ #include "desktopclipboard.h"
+@@ -537,7 +539,9 @@
+   primary.name = m_server->primaryScreenName();
+   primary.primary = primary.input = true;
+   primary.clipboard = m_clipboardEnabled && DesktopClipboard::supported();
+-  primary.capture = m_desktopCapture && m_server->clipboardExtensionAllowed();
++  const auto localCapture = Settings::value(deskskim::product::kAllowCapture);
++  primary.capture = m_desktopCapture && m_server->clipboardExtensionAllowed() &&
++                    (!localCapture.isValid() || localCapture.toBool());
+   primary.microphone = bool(m_audioSender);
+   primary.lock = true;
+   primary.ime = localKeys & keyActionIme;
+@@ -605,6 +609,8 @@
+   if (m_lockBatch)
+     return;
+   auto peers = m_server->lockTargets();
++  const auto excluded = Settings::value(deskskim::product::kLockExcluded).toStringList();
++  std::erase_if(peers, [&excluded](const auto &peer) { return excluded.contains(peer.name); });
+   for (auto &peer : peers) {
+     for (const auto &[socket, channel] : m_extensions) {
+       if (channel.lock && (!channel.keyCapabilities || (channel.keyCapabilities & deskskim::keyActionLock)) &&
+@@ -779,6 +785,9 @@
+   const auto epoch = m_clipboardRelay->focusEpoch();
+   const ClipboardCapture request{QUuid::createUuid(), epoch, ClipboardCapture::Phase::Begin, 90000};
+   if (target.isNull()) {
++    const auto localCapture = Settings::value(deskskim::product::kAllowCapture);
++    if (localCapture.isValid() && !localCapture.toBool())
++      return;
+     m_desktopCapture->start(request);
+   } else {
+     auto peer = std::find_if(m_extensions.begin(), m_extensions.end(), [&](const auto &entry) {
+diff --git a/src/lib/server/Server.cpp b/src/lib/server/Server.cpp
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -1666,7 +1666,9 @@
+ {
+   const auto session = m_inputSessions.generation(client);
+   const auto capabilities = m_clientListener && !session.isNull() ? m_clientListener->keyCapabilities(session) : 0;
+-  return {session, client == m_primaryClient, bool(capabilities & deskskim::keyActionIme),
++  const bool caps = !qEnvironmentVariableIsSet("DESKSKIM_ENABLE_CAPS_GESTURE") ||
++                    qEnvironmentVariableIntValue("DESKSKIM_ENABLE_CAPS_GESTURE") == 1;
++  return {session, client == m_primaryClient, caps && bool(capabilities & deskskim::keyActionIme),
+           bool(capabilities & deskskim::keyActionVoice)};
+ }
+ 
+diff --git a/src/lib/gui/Logger.cpp b/src/lib/gui/Logger.cpp
+--- a/src/lib/gui/Logger.cpp
++++ b/src/lib/gui/Logger.cpp
+@@ -43,6 +43,8 @@
+   // the debug output API, because it's difficult to view stdout and stderr from
+   // a Windows GUI app.
+   OutputDebugStringA(terminatedLogLine.toLocal8Bit().constData());
++  if (qEnvironmentVariableIntValue("QT_FORCE_STDERR_LOGGING") == 1)
++    QTextStream(stderr) << terminatedLogLine;
+ #else
+   QTextStream(out) << terminatedLogLine;
+ #endif

@@ -1,0 +1,632 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -73,10 +73,10 @@
+ }
+ static void syn_clip_cb(uSynergyCookie cookie, enum uSynergyClipboardId id, uint32_t format, const uint8_t *data, uint32_t size)
+ {
+-	//XXX: Only text makes any sense to process here.
+-	if (format == 0) {
+-		clipWlCopy(id, data, size);
+-	}
++	if (format == USYNERGY_CLIPBOARD_FORMAT_TEXT)
++		clipWlCopy(id, data, size, "text/plain;charset=utf-8");
++	else if (format == USYNERGY_CLIPBOARD_FORMAT_BITMAP)
++		clipPublishBitmap(id, data, size);
+ }
+ static void syn_screensaver_cb(uSynergyCookie cookie, bool state)
+ {
+@@ -143,20 +143,6 @@
+ 	strfreev(cmd);
+ }
+ 
+-static void uinput_fd_open(int res[static 2])
+-{
+-	if ((res[0] = open("/dev/uinput", O_WRONLY | O_CLOEXEC)) == -1) {
+-		/* can't use normal logs yet, still privileged */
+-		perror("uinput fd open failed (this is normal if not using uinput backend)");
+-		return;
+-	}
+-	if ((res[1] = open("/dev/uinput", O_WRONLY | O_CLOEXEC)) == -1) {
+-		perror("uinput fd open failed (this is normal if not using uinput backend)");
+-		close(res[0]);
+-		res[0] = -1;
+-	}
+-}
+-
+ int main(int argc, char **argv)
+ {
+ 	int ret = EXIT_SUCCESS;
+@@ -175,7 +161,7 @@
+ 	bool enable_tofu = false;
+ 
+ 	/* deal with privileged operations first */
+-	uinput_fd_open(wlContext.uinput_fd);
++	wlContext.uinput_fd[0] = wlContext.uinput_fd[1] = -1;
+ 	/* and drop said privileges */
+ 	osDropPriv();
+ 
+@@ -195,7 +181,7 @@
+ 	host = configTryString("host", "localhost");
+ 	name = configTryString("name", hostname);
+ 	backend = configTryString("backend", NULL);
+-	enable_crypto = configTryBool("tls/enable", false);
++	enable_crypto = configTryBool("tls/enable", true);
+ 	enable_tofu = configTryBool("tls/tofu", false);
+ 	synContext.m_clientWidth = configTryLong("width", 0);
+ 	synContext.m_clientHeight = configTryLong("height", 0);
+@@ -296,6 +282,10 @@
+ 	synContext.m_screenActiveCallback = syn_active_cb;
+ 	/* wayland context events */
+ 	wlContext.on_output_update = man_geom ? NULL : wl_output_update_cb;
++	if (!enable_crypto || enable_tofu) {
++		logErr("DeskSkim clipboard requires a pinned TLS server");
++		return EXIT_FAILURE;
++	}
+ 	/* set up clipboard */
+ 	if (clipHaveWlClipboard() && use_clipboard) {
+ 		synContext.m_clipboardCallback = syn_clip_cb;
+--- a/include/clip.h
++++ b/include/clip.h
+@@ -22,7 +22,7 @@
+ #define CLIP_UPDATER_FD_COUNT 8
+ extern int clipMonitorFd;
+ extern struct sockaddr_un clipMonitorAddr;
+-extern pid_t clipMonitorPid[2];
++extern pid_t clipMonitorPid[4];
+ 
+ /* check if wl-clipboard is even present */
+ bool clipHaveWlClipboard(void);
+@@ -34,6 +34,7 @@
+ /* process poll data */
+ void clipMonitorPollProc(struct pollfd *pfd);
+ /* run wl-copy, with given data */
+-bool clipWlCopy(enum uSynergyClipboardId id, const unsigned char *data, size_t len);
++bool clipWlCopy(enum uSynergyClipboardId id, const unsigned char *data, size_t len, const char *mime);
++void clipPublishBitmap(enum uSynergyClipboardId id, const unsigned char *data, size_t len);
+ /* write all of stdin to the clipboard monitor FIFO */
+ int clipWriteToSocket(char *path, char cid);
+--- a/include/uSynergy.h
++++ b/include/uSynergy.h
+@@ -86,8 +86,8 @@
+ enum uSynergyClipboardFormat
+ {
+ 	USYNERGY_CLIPBOARD_FORMAT_TEXT					= 0,			/* Text format, UTF-8, newline is LF */
+-	USYNERGY_CLIPBOARD_FORMAT_BITMAP				= 1,			/* Bitmap format, BMP 24/32bpp, BI_RGB */
+-	USYNERGY_CLIPBOARD_FORMAT_HTML					= 2,			/* HTML format, HTML fragment, UTF-8, newline is LF */
++	USYNERGY_CLIPBOARD_FORMAT_BITMAP				= 2,			/* Bitmap format, BMP 24/32bpp, BI_RGB */
++	USYNERGY_CLIPBOARD_FORMAT_HTML					= 1,			/* HTML format, HTML fragment, UTF-8, newline is LF */
+ };
+ 
+ 
+@@ -103,8 +103,8 @@
+ #define				USYNERGY_IDLE_TIMEOUT			10000			/* Timeout in milliseconds before reconnecting */
+ 
+ #define				USYNERGY_TRACE_BUFFER_SIZE		1024			/* Maximum length of traced message */
+-#define				USYNERGY_REPLY_BUFFER_SIZE		1024			/* Maximum size of a reply packet */
+-#define				USYNERGY_RECEIVE_BUFFER_SIZE	0xFFFF			/* Maximum size of an incoming packet */
++#define				USYNERGY_REPLY_BUFFER_SIZE		32768			/* Maximum size of a reply packet */
++#define				USYNERGY_RECEIVE_BUFFER_SIZE	(512 * 1024 + 18)			/* Maximum size of an incoming packet */
+ 
+ 
+ 
+@@ -428,7 +428,7 @@
+ @param len 		Length of clipboard data
+ @param text		Text to set to the clipboard
+ **/
+-extern void 		uSynergyUpdateClipBuf(uSynergyContext *context, enum uSynergyClipboardId id, uint32_t len, const char *data);
++extern void 		uSynergyUpdateClipBuf(uSynergyContext *context, enum uSynergyClipboardId id, uint32_t format, uint32_t len, const char *data);
+ 
+ /**
+ @brief Update screen resolution
+--- a/src/clip.c
++++ b/src/clip.c
+@@ -1,3 +1,4 @@
++#include "bitmap.h"
+ #include "clip.h"
+ #include "wayland.h"
+ #include "net.h"
+@@ -7,7 +8,9 @@
+ 
+ int clipMonitorFd;
+ struct sockaddr_un clipMonitorAddr;
+-pid_t clipMonitorPid[2];
++pid_t clipMonitorPid[4];
++static uint8_t *publishedPng[2];
++static size_t publishedSize[2];
+ 
+ /* check for wl-clipboard's presence */
+ bool clipHaveWlClipboard(void)
+@@ -54,7 +57,10 @@
+ {
+ 	char *path;
+ 
+-	path = osGetRuntimePath("waynergy-clip-sock");
++	const char *runtime = getenv("XDG_RUNTIME_DIR");
++	struct stat st;
++	if (!runtime || stat(runtime, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077)) return false;
++	path = osGetRuntimePath("deskskim-waynergy-clip-sock");
+ 	strncpy(clipMonitorAddr.sun_path, path, sizeof(clipMonitorAddr.sun_path) - 1);
+ 	free(path);
+ 	unlink(clipMonitorAddr.sun_path);
+@@ -80,39 +86,19 @@
+ /* spawn wl-paste watchers */
+ bool clipSpawnMonitors(void)
+ {
+-	char *argv_0[] = {
+-			"wl-paste",
+-			"-n",
+-			"-w",
+-			"waynergy-clip-update",
+-			"c",
+-			clipMonitorAddr.sun_path,
+-			NULL
+-	};
+-	char *argv_1[] = {
+-			"wl-paste",
+-			"-n",
+-			"--primary",
+-			"-w",
+-			"waynergy-clip-update",
+-			"p",
+-			clipMonitorAddr.sun_path,
+-			NULL
+-	};
+-	char **argv[] = { argv_0, argv_1 };
+-	/* kill the other crap on our socket */
+-	char *killcmd;
+-	int killret;
+-	xasprintf(&killcmd, "pkill -f 'wlpaste.*%s'", clipMonitorAddr.sun_path);
+-	if ((killret = system(killcmd))) {
+-		logWarn("Could not kill lingering wlpaste instances: %d\n", killret);
+-	}
+-	free(killcmd);
+-	for (int i = 0; i < 2; ++i) {
+-		if (posix_spawnp(clipMonitorPid + i,"wl-paste",NULL,NULL,argv[i],environ)) {
+-			logPErr("spawn");
++	static char *const selections[] = {"c", "p"};
++	static char *const types[] = {"image/png", "text"};
++	for (int i = 0; i < 4; ++i) {
++		char *argv[10] = {"wl-paste", "-n", "-t", types[i / 2], NULL};
++		int n = 4;
++		if (i % 2) argv[n++] = "--primary";
++		argv[n++] = "-w";
++		argv[n++] = "deskskim-waynergy-update";
++		argv[n++] = selections[i % 2];
++		argv[n++] = clipMonitorAddr.sun_path;
++		argv[n] = NULL;
++		if (posix_spawnp(&clipMonitorPid[i], argv[0], NULL, NULL, argv, environ))
+ 			return false;
+-		}
+ 	}
+ 	return true;
+ }
+@@ -156,6 +142,7 @@
+ 				logPErr("Could not read clipboard data length");
+ 				goto done;
+ 			}
++			if (!len || len > DESKSKIM_CLIP_LIMIT - 12) goto done;
+ 			buf = xmalloc(len);
+ 			if (!read_full(pfd->fd, buf, len, 0)) {
+ 				logPErr("Could not read clipboard data");
+@@ -170,7 +157,20 @@
+ 				goto done;
+ 			}
+ 			logDbg("Clipboard data read for %c: %zd bytes", c_id, len);
+-			uSynergyUpdateClipBuf(&synContext, id , len, buf);
++			if (publishedPng[id] && len == publishedSize[id] && !memcmp(buf, publishedPng[id], len))
++				goto done;
++			free(publishedPng[id]);
++			publishedPng[id] = NULL;
++			if (bitmap_is_png((uint8_t *)buf, len)) {
++				uint8_t *dib = NULL;
++				size_t dibLen = 0;
++				if (bitmap_from_png((uint8_t *)buf, len, &dib, &dibLen)) {
++					uSynergyUpdateClipBuf(&synContext, id, USYNERGY_CLIPBOARD_FORMAT_BITMAP, dibLen, (char *)dib);
++					free(dib);
++				}
++			} else if (!memchr(buf, 0, len)) {
++				uSynergyUpdateClipBuf(&synContext, id, USYNERGY_CLIPBOARD_FORMAT_TEXT, len, buf);
++			}
+ done:
+ 			shutdown(pfd->fd, SHUT_RDWR);
+ 			close(pfd->fd);
+@@ -183,17 +183,19 @@
+ 
+ 
+ /* set wayland clipboard with wl-copy */
+-bool clipWlCopy(enum uSynergyClipboardId id, const unsigned char *data, size_t len)
++bool clipWlCopy(enum uSynergyClipboardId id, const unsigned char *data, size_t len, const char *mime)
+ {
+ 	pid_t pid;
+ 	posix_spawn_file_actions_t fa;
+ 	char *argv_0[] = {
+ 			"wl-copy",
++			"--type", (char *)mime,
+ 			"-f",
+ 			NULL};
+ 
+ 	char *argv_1[] = {
+ 			"wl-copy",
++			"--type", (char *)mime,
+ 			"-f",
+ 			"--primary",
+ 			NULL
+@@ -221,8 +223,26 @@
+ 	posix_spawn_file_actions_destroy(&fa);
+ 	close(fd[0]);
+ 	/* write to child process */
+-	write_full(fd[1], data, len, 0);
++	bool ok = write_full(fd[1], data, len, 0);
+ 	close(fd[1]);
+-	return true;
+-}
+-
++	return ok;
++}
++
++
++void clipPublishBitmap(enum uSynergyClipboardId id, const unsigned char *data, size_t len)
++{
++	uint8_t *png = NULL;
++	size_t size = 0;
++	if (!bitmap_to_png(data, len, &png, &size)) {
++		logWarn("Unsupported DeskSkim DIB (%zu bytes)", len);
++		return;
++	}
++	logInfo("Publishing decoded DIB (%zu bytes) as PNG (%zu bytes)", len, size);
++	if (clipWlCopy(id, png, size, "image/png")) {
++		free(publishedPng[id]);
++		publishedPng[id] = png;
++		publishedSize[id] = size;
++	} else {
++		free(png);
++	}
++}
+--- a/include/net.h
++++ b/include/net.h
+@@ -25,7 +25,7 @@
+ #define CLIP_UPDATER_FD_COUNT 8
+ extern int clipMonitorFd;
+ extern struct sockaddr_un clipMonitorAddr;
+-extern pid_t clipMonitorPid[2];
++extern pid_t clipMonitorPid[4];
+ 
+ enum net_pollfd_id {
+ 	POLLFD_SYN,
+--- a/src/sig.c
++++ b/src/sig.c
+@@ -17,8 +17,8 @@
+ static void cleanup(enum sigExitStatus status)
+ {
+ 	/* stop clipboard monitors */
+-	for (int i = 0; i < 2; ++i) {
+-		if (clipMonitorPid[i] != -1) {
++	for (int i = 0; i < 4; ++i) {
++		if (clipMonitorPid[i] > 0) {
+ 			kill(clipMonitorPid[i], SIGTERM);
+ 		}
+ 	}
+--- a/src/uSynergy.c
++++ b/src/uSynergy.c
+@@ -1,3 +1,4 @@
++#include "bitmap.h"
+ /*
+ uSynergy client -- Implementation for the embedded Synergy client library
+ Heavily modified from the original version
+@@ -138,6 +139,11 @@
+ 	context->m_replyCur			= context->m_replyBuffer + 4;
+ 	context->m_sequenceNumber	= 0;
+ 	context->m_lastError = err;
++	for (int id = 0; id < 2; ++id) {
++		context->m_clipInStream[id] = false;
++		context->m_clipGrabbed[id] = false;
++		context->m_clipPos[id] = 0;
++	}
+ }
+ 
+ /**
+@@ -593,6 +599,7 @@
+ 		if (!(sspUChar(msg, &id) && sspNetU32(msg, &seq))) {
+ 			PARSE_ERROR();
+ 		}
++		if (id > SYNERGY_CLIPBOARD_SELECTION) PARSE_ERROR();
+ 		/* XXX: I think the sequence number is always zero on receive?*/
+ 		context->m_clipGrabbed[id] = false;
+ 	}
+@@ -620,25 +627,36 @@
+ 		      sspNetU32(msg, &len))) {
+ 			PARSE_ERROR();
+ 		}
+-		if (mark ==  SYN_DATA_START) {
++		if (id > SYNERGY_CLIPBOARD_SELECTION || len != msg->len - msg->pos)
++			PARSE_ERROR();
++		if (mark == SYN_DATA_START) {
++			context->m_clipInStream[id] = false;
++			if (!len || len > 8) PARSE_ERROR();
++			size_t expected = 0;
++			for (uint32_t i = 0; i < len; ++i) {
++				unsigned digit = msg->data[msg->pos + i] - '0';
++				if (digit > 9) PARSE_ERROR();
++				expected = expected * 10 + digit;
++			}
++			if (expected < 4 || expected > DESKSKIM_CLIP_LIMIT) PARSE_ERROR();
+ 			context->m_clipGrabbed[id] = false;
++			context->m_clipPos[id] = 0;
++			context->m_clipPosExpect[id] = expected;
++			if (expected > context->m_clipLen[id]) {
++				context->m_clipBuf[id] = xrealloc(context->m_clipBuf[id], expected);
++				context->m_clipLen[id] = expected;
++			}
+ 			context->m_clipInStream[id] = true;
+-			context->m_clipPos[id] = 0;
+-			char expected_len[len + 1];
+-			sspMemMove(expected_len, msg, len);
+-			expected_len[len] = '\0';
+-			context->m_clipPosExpect[id] = atoi(expected_len);
+-			if (context->m_clipPosExpect[id] > context->m_clipLen[id]) {
+-				context->m_clipBuf[id] = xrealloc(context->m_clipBuf[id], context->m_clipPosExpect[id]);
++		} else if (mark == SYN_DATA_CHUNK && context->m_clipInStream[id]) {
++			if (len > context->m_clipPosExpect[id] - context->m_clipPos[id] ||
++			    !sspMemMove(context->m_clipBuf[id] + context->m_clipPos[id], msg, len)) {
++				context->m_clipInStream[id] = false;
++				PARSE_ERROR();
+ 			}
+-		} else if (mark == SYN_DATA_CHUNK && context->m_clipInStream[id]) {
+-			if ((context->m_clipPos[id] + len) > context->m_clipPosExpect[id]) {
+-				logErr("Packet too long!");
+-				return;
+-			}
+-			sspMemMove(context->m_clipBuf[id] + context->m_clipPos[id], msg, len);
+ 			context->m_clipPos[id] += len;
+-		} else if (mark ==  SYN_DATA_END && context->m_clipInStream[id]) {
++		} else if (mark == SYN_DATA_END && context->m_clipInStream[id]) {
++			context->m_clipInStream[id] = false;
++			if (len || context->m_clipPos[id] != context->m_clipPosExpect[id]) PARSE_ERROR();
+ 			struct sspBuf clipmsg = {
+ 				.data = context->m_clipBuf[id],
+ 				.pos = 0,
+@@ -648,27 +666,22 @@
+ 			if (!sspNetU32(&clipmsg, &num_formats)) {
+ 				PARSE_ERROR();
+ 			}
+-			for (; num_formats; num_formats--)
+-			{
+-				// Parse clipboard format header
+-				if (!(sspNetU32(&clipmsg, &format) &&
+-				      sspNetU32(&clipmsg, &size))) {
+-					PARSE_ERROR();
++			const uint8_t *chosen = NULL;
++			uint32_t chosenFormat = 0, chosenSize = 0;
++			for (; num_formats; --num_formats) {
++				if (!sspNetU32(&clipmsg, &format) || !sspNetU32(&clipmsg, &size) ||
++				    size > clipmsg.len - clipmsg.pos) PARSE_ERROR();
++				if (format == USYNERGY_CLIPBOARD_FORMAT_BITMAP ||
++				    (!chosen && format == USYNERGY_CLIPBOARD_FORMAT_TEXT)) {
++					chosen = clipmsg.data + clipmsg.pos;
++					chosenFormat = format;
++					chosenSize = size;
+ 				}
+-
+-				// Call callback
+-				if (context->m_clipboardCallback) {
+-					//First check size against buffer
+-					if (clipmsg.pos + size > clipmsg.len) {
+-						PARSE_ERROR();
+-					}
+-					context->m_clipboardCallback(context->m_cookie, id, format, clipmsg.data + clipmsg.pos, size);
+-				}
+-				if (!sspSeek(&clipmsg, size)) {
+-					PARSE_ERROR();
+-				}
++				clipmsg.pos += size;
+ 			}
+-			context->m_clipInStream[id] = false;
++			if (clipmsg.pos != clipmsg.len) PARSE_ERROR();
++			if (chosen && context->m_clipboardCallback)
++				context->m_clipboardCallback(context->m_cookie, id, chosenFormat, chosen, chosenSize);
+ 		}
+ 	}
+ 	else if (!strcmp(pkt_id, "CBYE")) {
+@@ -760,9 +773,14 @@
+ 	for (;;)
+ 	{
+ 		/* Grab packet length and bail out if the packet goes beyond the end of the buffer */
++		if (context->m_receiveOfs < 4) return;
+ 		packlen = sNetToNative32(context->m_receiveBuffer);
+-		if (packlen+4 > context->m_receiveOfs)
+-			break;
++		if (packlen > USYNERGY_RECEIVE_BUFFER_SIZE - 4) {
++			logErr("Frame exceeds negotiated implementation limit");
++			sSetDisconnected(context, USYNERGY_ERROR_EBAD);
++			return;
++		}
++		if (packlen > (uint32_t)(context->m_receiveOfs - 4)) return;
+ 
+ 		/* Process message */
+ 		struct sspBuf msg = {
+@@ -782,33 +800,6 @@
+ 		context->m_receiveOfs -= packlen+4;
+ 	}
+ 
+-	/* Throw away over-sized packets */
+-	if (packlen > USYNERGY_RECEIVE_BUFFER_SIZE)
+-	{
+-		/* Oversized packet, ditch tail end */
+-		logWarn("Oversized packet: '%c%c%c%c' (length %d)", context->m_receiveBuffer[4], context->m_receiveBuffer[5], context->m_receiveBuffer[6], context->m_receiveBuffer[7], packlen);
+-		num_received = context->m_receiveOfs-4; // 4 bytes for the size field
+-		while (num_received != packlen)
+-		{
+-			int buffer_left = packlen - num_received;
+-			int to_receive = buffer_left < USYNERGY_RECEIVE_BUFFER_SIZE ? buffer_left : USYNERGY_RECEIVE_BUFFER_SIZE;
+-			int ditch_received = 0;
+-			if (context->m_receiveFunc(context->m_cookie, context->m_receiveBuffer, to_receive, &ditch_received) == false)
+-			{
+-				/* Receive failed, let's try to reconnect */
+-				logErr("Receive failed, trying to reconnect in a second");
+-				/* this only happens with timeout*/
+-				sSetDisconnected(context, USYNERGY_ERROR_TIMEOUT);
+-				context->m_sleepFunc(context->m_cookie, 1000);
+-				break;
+-			}
+-			else
+-			{
+-				num_received += ditch_received;
+-			}
+-		}
+-		context->m_receiveOfs = 0;
+-	}
+ }
+ 
+ 
+@@ -863,13 +854,13 @@
+ 
+ 
+ /* check all formats in the clipboard message buffer */
+-static bool uSynergyClipBufContains(uSynergyContext *context, enum uSynergyClipboardId id, uint32_t len, const char *data)
+-{
+-	uint32_t formats, flen;
++static bool uSynergyClipBufContains(uSynergyContext *context, enum uSynergyClipboardId id, uint32_t format, uint32_t len, const char *data)
++{
++	uint32_t formats, storedFormat, flen;
+ 	struct sspBuf buf = {
+ 		.data = context->m_clipBuf[id],
+ 		.pos = 0,
+-		.len = context->m_clipLen[id]
++		.len = context->m_clipPos[id]
+ 	};
+ 	if (!buf.data)
+ 		return false;
+@@ -881,15 +872,17 @@
+ 	}
+ 	for (int i = 0; i < formats; ++i) {
+ 		//skip the format, only check the raw data
+-		if (!(sspNetU32(&buf, NULL) && sspNetU32(&buf, &flen))) {
++		if (!(sspNetU32(&buf, &storedFormat) && sspNetU32(&buf, &flen))) {
+ 			logErr("Clipboard format parse error");
+ 			return false;
+ 		}
+-		if (flen == len) {
++		if (flen > buf.len - buf.pos) return false;
++		if (format == storedFormat && flen == len) {
+ 			if (!memcmp(data, buf.data + buf.pos, len)) {
+ 				return true;
+ 			}
+ 		}
++		buf.pos += flen;
+ 	}
+ 	return false;
+ }
+@@ -904,11 +897,11 @@
+ 	return buf + 4;
+ }
+ /* Update clipboard buffer from local clipboard */
+-void uSynergyUpdateClipBuf(uSynergyContext *context, enum uSynergyClipboardId id, uint32_t len, const char *data)
++void uSynergyUpdateClipBuf(uSynergyContext *context, enum uSynergyClipboardId id, uint32_t format, uint32_t len, const char *data)
+ {
+ 	/* to prevent feedback loops, check to make sure the data is actually
+ 	 * different from what we've already got */
+-	if (uSynergyClipBufContains(context, id, len, data))
++	if (uSynergyClipBufContains(context, id, format, len, data))
+ 		return;
+ 	/* grab the clipboard, initialize the buffer */
+ 	context->m_clipInStream[id] = false;
+@@ -921,7 +914,7 @@
+ 	/*populate buffer*/
+ 	uint8_t *buf = context->m_clipBuf[id];
+ 	buf = buf_add_int32(buf, 1); //formats
+-	buf = buf_add_int32(buf, USYNERGY_CLIPBOARD_FORMAT_TEXT); //type, text only for now
++	buf = buf_add_int32(buf, format);
+ 	buf = buf_add_int32(buf, len); //length of actual data
+ 	memmove(buf, data, len);
+ 	/* send CCLP  -- CCLP%1i%4i */
+--- a/src/clip-update.c
++++ b/src/clip-update.c
+@@ -4,20 +4,35 @@
+ #include <stdbool.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+-#include "ssb.h"
++#include "bitmap.h"
++#include <stdint.h>
+ #include "xmem.h"
+ #include "fdio_full.h"
+ 
+ int main(int argc, char **argv)
+ {
++	if (argc != 3) return EXIT_FAILURE;
+ 	char *path = argv[2];
+ 	char cid = argv[1][0];
+-	struct ssb s = {0};
++	uint8_t *bytes = NULL;
++	size_t length = 0;
++	uint8_t chunk[16384];
+ 	struct sockaddr_un sa = {0};
+ 	int sock;
+-	if (!ssb_readfile(&s, stdin)) {
+-		return EXIT_FAILURE;
++	size_t count;
++	size_t capacity = 0;
++	while ((count = fread(chunk, 1, sizeof(chunk), stdin))) {
++		if (length + count > DESKSKIM_CLIP_LIMIT - 12) return EXIT_FAILURE;
++		if (length + count > capacity) {
++			capacity = capacity ? capacity * 2 : sizeof(chunk);
++			uint8_t *grown = realloc(bytes, capacity);
++			if (!grown) return EXIT_FAILURE;
++			bytes = grown;
++		}
++		memcpy(bytes + length, chunk, count);
++		length += count;
+ 	}
++	if (ferror(stdin) || !length) return EXIT_FAILURE;
+ 	/* write out the clipboard sequence -- char for ID, size_t for size, then data */
+ 	strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
+ 	sa.sun_family = AF_UNIX;
+@@ -30,10 +45,10 @@
+ 	if (!write_full(sock, &cid, 1, 0)) {
+ 		return EXIT_FAILURE;
+ 	}
+-	if (!write_full(sock, &(s.pos), sizeof(s.pos), 0)) {
++	if (!write_full(sock, &length, sizeof(length), 0)) {
+ 		return EXIT_FAILURE;
+ 	}
+-	if (!write_full(sock, s.buf, s.pos, 0)) {
++	if (!write_full(sock, bytes, length, 0)) {
+ 		return EXIT_FAILURE;
+ 	}
+ 	shutdown(sock, SHUT_RDWR);
+--- a/src/os.c
++++ b/src/os.c
+@@ -80,11 +80,11 @@
+ 	if (osConfigPathOverride) {
+ 		xasprintf(&res, "%s/%s", osConfigPathOverride, name);
+ 	} else if ((env = getenv("XDG_CONFIG_HOME"))) {
+-		xasprintf(&res,"%s/waynergy/%s", env, name);
++		xasprintf(&res,"%s/deskskim-waynergy/%s", env, name);
+ 	} else {
+ 		if (!(env = getenv("HOME")))
+ 			return NULL;
+-		xasprintf(&res, "%s/.config/waynergy/%s",env, name);
++		xasprintf(&res, "%s/.config/deskskim-waynergy/%s",env, name);
+ 	}
+ 	return res;
+ }
+--- a/src/net.c
++++ b/src/net.c
+@@ -68,6 +68,7 @@
+ 		if (!(snet_ctx->tls_hash = load_cert_hash(snet_ctx->host))) {
+ 			if (!snet_ctx->tls_tofu) {
+ 				logErr("No certificate hash available");
++				tls_config_free(cfg);
+ 				return false;
+ 			}
+ 			/* if we are trusting on first use we just defer this
+@@ -309,7 +310,8 @@
+ 		return false;
+ 	if (snet_ctx->tls_ctx) {
+ 		if (tls_close(snet_ctx->tls_ctx)) {
+-			logErr("tls_close error: %s", snet_ctx->tls_ctx);
++			const char *message = tls_error(snet_ctx->tls_ctx);
++			logErr("tls_close error: %s", message ? message : "TLS shutdown incomplete");
+ 		}
+ 		free(snet_ctx->tls_hash);
+ 		snet_ctx->tls_hash = NULL;

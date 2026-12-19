@@ -1,0 +1,111 @@
+--- a/src/lib/common/Settings.cpp
++++ b/src/lib/common/Settings.cpp
+@@ -138,7 +138,7 @@
+   m_settings->endArray();
+   m_settings->endGroup();
+
+-  for (int i = 1; i <= screenArraySize; i++) {
++  for (int i = 0; i < screenArraySize; i++) {
+     m_settings->beginGroup("internalConfig");
+     m_settings->beginReadArray("screens");
+     m_settings->setArrayIndex(i);
+@@ -206,33 +206,33 @@
+     if (!m_settings->contains(Settings::Computer::SwitchCornerSize.arg(name)))
+       m_settings->setValue(Settings::Computer::SwitchCornerSize.arg(name), switchCornerSize);
+     if (!m_settings->contains(Settings::Computer::HalfDuplexCapsLock.arg(name)))
+-      m_settings->setValue(Settings::Computer::HalfDuplexCapsLock.arg(name), fixTemp.at(0));
++      m_settings->setValue(Settings::Computer::HalfDuplexCapsLock.arg(name), fixTemp.value(0, false));
+     if (!m_settings->contains(Settings::Computer::HalfDuplexNumLock.arg(name)))
+-      m_settings->setValue(Settings::Computer::HalfDuplexNumLock.arg(name), fixTemp.at(1));
++      m_settings->setValue(Settings::Computer::HalfDuplexNumLock.arg(name), fixTemp.value(1, false));
+     if (!m_settings->contains(Settings::Computer::HalfDuplexScrollLock.arg(name)))
+-      m_settings->setValue(Settings::Computer::HalfDuplexScrollLock.arg(name), fixTemp.at(2));
++      m_settings->setValue(Settings::Computer::HalfDuplexScrollLock.arg(name), fixTemp.value(2, false));
+     if (!m_settings->contains(Settings::Computer::XtestIsXineramaUnaware.arg(name)))
+-      m_settings->setValue(Settings::Computer::XtestIsXineramaUnaware.arg(name), fixTemp.at(3));
++      m_settings->setValue(Settings::Computer::XtestIsXineramaUnaware.arg(name), fixTemp.value(3, false));
+     if (!m_settings->contains(Settings::Computer::SwitchCornerTopLeft.arg(name)))
+-      m_settings->setValue(Settings::Computer::SwitchCornerTopLeft.arg(name), cornerTemp.at(0));
++      m_settings->setValue(Settings::Computer::SwitchCornerTopLeft.arg(name), cornerTemp.value(0, false));
+     if (!m_settings->contains(Settings::Computer::SwitchCornerTopRight.arg(name)))
+-      m_settings->setValue(Settings::Computer::SwitchCornerTopRight.arg(name), cornerTemp.at(1));
++      m_settings->setValue(Settings::Computer::SwitchCornerTopRight.arg(name), cornerTemp.value(1, false));
+     if (!m_settings->contains(Settings::Computer::SwitchCornerBottomLeft.arg(name)))
+-      m_settings->setValue(Settings::Computer::SwitchCornerBottomLeft.arg(name), cornerTemp.at(2));
++      m_settings->setValue(Settings::Computer::SwitchCornerBottomLeft.arg(name), cornerTemp.value(2, false));
+     if (!m_settings->contains(Settings::Computer::SwitchCornerBottomRight.arg(name)))
+-      m_settings->setValue(Settings::Computer::SwitchCornerBottomRight.arg(name), cornerTemp.at(3));
++      m_settings->setValue(Settings::Computer::SwitchCornerBottomRight.arg(name), cornerTemp.value(3, false));
+     if (!m_settings->contains(Settings::Computer::ModifierShift.arg(name)))
+-      m_settings->setValue(Settings::Computer::ModifierShift.arg(name), modifierTemp.at(0));
++      m_settings->setValue(Settings::Computer::ModifierShift.arg(name), modifierTemp.value(0, defaultValue(Settings::Computer::ModifierShift.arg(name)).toString()));
+     if (!m_settings->contains(Settings::Computer::ModifierCtrl.arg(name)))
+-      m_settings->setValue(Settings::Computer::ModifierCtrl.arg(name), modifierTemp.at(1));
++      m_settings->setValue(Settings::Computer::ModifierCtrl.arg(name), modifierTemp.value(1, defaultValue(Settings::Computer::ModifierCtrl.arg(name)).toString()));
+     if (!m_settings->contains(Settings::Computer::ModifierAlt.arg(name)))
+-      m_settings->setValue(Settings::Computer::ModifierAlt.arg(name), modifierTemp.at(2));
++      m_settings->setValue(Settings::Computer::ModifierAlt.arg(name), modifierTemp.value(2, defaultValue(Settings::Computer::ModifierAlt.arg(name)).toString()));
+     if (!m_settings->contains(Settings::Computer::ModifierMeta.arg(name)))
+-      m_settings->setValue(Settings::Computer::ModifierMeta.arg(name), modifierTemp.at(3));
++      m_settings->setValue(Settings::Computer::ModifierMeta.arg(name), modifierTemp.value(3, defaultValue(Settings::Computer::ModifierMeta.arg(name)).toString()));
+     if (!m_settings->contains(Settings::Computer::ModifierSuper.arg(name)))
+-      m_settings->setValue(Settings::Computer::ModifierSuper.arg(name), modifierTemp.at(4));
++      m_settings->setValue(Settings::Computer::ModifierSuper.arg(name), modifierTemp.value(4, defaultValue(Settings::Computer::ModifierSuper.arg(name)).toString()));
+     if (!m_settings->contains(Settings::Computer::ModifierAltGr.arg(name)))
+-      m_settings->setValue(Settings::Computer::ModifierAltGr.arg(name), modifierTemp.at(5));
++      m_settings->setValue(Settings::Computer::ModifierAltGr.arg(name), modifierTemp.value(5, defaultValue(Settings::Computer::ModifierAltGr.arg(name)).toString()));
+     if (!m_settings->contains(Settings::Computer::Aliases.arg(name))) {
+       m_settings->setValue(Settings::Computer::Aliases.arg(name), aliases);
+     }
+--- a/src/unittests/common/SettingsTests.cpp
++++ b/src/unittests/common/SettingsTests.cpp
+@@ -7,6 +7,7 @@
+ #include "SettingsTests.h"
+
+ #include <QFile>
++#include <QTemporaryDir>
+ #include <QSignalSpy>
+
+ void SettingsTests::initTestCase()
+@@ -112,4 +113,31 @@
+   QVERIFY(!Settings::value(Settings::Gui::WindowGeometry).toRect().isValid());
+ }
+
++void SettingsTests::migratePartialLayout()
++{
++  QTemporaryDir folder;
++  QVERIFY(folder.isValid());
++  const auto path = folder.filePath("layout.ini");
++  QFile fixture(path);
++  QVERIFY(fixture.open(QIODevice::WriteOnly));
++  fixture.write(
++      "[internalConfig]\n"
++      "screens\\size=2\n"
++      "screens\\1\\name=primary\n"
++      "screens\\1\\fixArray\\size=1\n"
++      "screens\\1\\fixArray\\1\\fix=true\n"
++      "screens\\2\\name=target\n"
++  );
++  fixture.close();
++
++  Settings::setSettingsFile(path);
++  QCOMPARE(Settings::value(Settings::Computer::Name.arg("primary")).toString(), QString("primary"));
++  QCOMPARE(Settings::value(Settings::Computer::Name.arg("target")).toString(), QString("target"));
++  QVERIFY(Settings::value(Settings::Computer::HalfDuplexCapsLock.arg("primary")).toBool());
++  QVERIFY(!Settings::value(Settings::Computer::SwitchCornerTopRight.arg("target")).toBool());
++  QCOMPARE(Settings::value(Settings::Computer::ModifierShift.arg("target")),
++           Settings::defaultValue(Settings::Computer::ModifierShift.arg("target")));
++  Settings::setSettingsFile(m_settingsFile);
++}
++
+ QTEST_MAIN(SettingsTests)
+--- a/src/unittests/common/SettingsTests.h
++++ b/src/unittests/common/SettingsTests.h
+@@ -25,6 +25,7 @@
+   void checkCleanComputerName();
+   void checkCleanComputerName_LongName();
+   void checkClearState();
++  void migratePartialLayout();
+
+ private:
+   inline static const QString m_settingsPathTemp = QStringLiteral("tmp/test");

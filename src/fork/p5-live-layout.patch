@@ -1,0 +1,263 @@
+diff --git a/src/lib/deskflow/ServerApp.cpp b/src/lib/deskflow/ServerApp.cpp
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -125,6 +125,10 @@
+ 
+ void ServerApp::handleLayoutTrial(const QString &action)
+ {
++  if (action == "reload") {
++    reloadConfig();
++    return;
++  }
+   if (action == "cancel") {
+     finishLayoutTrial(false);
+     return;
+diff --git a/src/lib/gui/config/ServerConfig.cpp b/src/lib/gui/config/ServerConfig.cpp
+--- a/src/lib/gui/config/ServerConfig.cpp
++++ b/src/lib/gui/config/ServerConfig.cpp
+@@ -12,6 +12,7 @@
+ #include "common/Settings.h"
+ 
+ #include <QAbstractButton>
++#include <QSaveFile>
+ #include <QSet>
+ #include <QPushButton>
+ 
+@@ -40,14 +41,14 @@
+ 
+ bool ServerConfig::save(const QString &fileName) const
+ {
+-  QFile file(fileName);
++  QSaveFile file(fileName);
+   if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+     return false;
+ 
+-  save(file);
+-  file.close();
+-
+-  return true;
++  QTextStream stream(&file);
++  stream << *this;
++  stream.flush();
++  return stream.status() == QTextStream::Ok && file.commit();
+ }
+ 
+ bool ServerConfig::operator==(const ServerConfig &sc) const
+diff --git a/src/lib/gui/core/CoreProcess.cpp b/src/lib/gui/core/CoreProcess.cpp
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -264,6 +264,19 @@
+ bool CoreProcess::canTryLayout() const
+ {
+   return canControlWorkbench() && !m_trialPending;
++}
++
++bool CoreProcess::saveServerLayout(const ServerConfig &candidate) const
++{
++  return !candidate.useExternalConfig() && candidate.save(Settings::serverConfigFile());
++}
++
++bool CoreProcess::reloadServerLayout()
++{
++  if (!canControlWorkbench())
++    return false;
++  m_coreIpcClient->sendLayoutTrial(m_layoutTrialKey, "reload");
++  return true;
+ }
+ 
+ bool CoreProcess::canControlWorkbench() const
+diff --git a/src/lib/gui/core/CoreProcess.h b/src/lib/gui/core/CoreProcess.h
+--- a/src/lib/gui/core/CoreProcess.h
++++ b/src/lib/gui/core/CoreProcess.h
+@@ -44,6 +44,8 @@
+   void start(std::optional<ProcessMode> processMode = std::nullopt);
+   void stop(std::optional<ProcessMode> processMode = std::nullopt);
+   bool canTryLayout() const;
++  bool saveServerLayout(const ServerConfig &candidate) const;
++  bool reloadServerLayout();
+   bool canControlWorkbench() const;
+   void sendWorkbenchAction(const QString &action);
+   bool startLayoutTrial(const ServerConfig &candidate);
+diff --git a/src/lib/gui/dialogs/ServerConfigDialog.cpp b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+--- a/src/lib/gui/dialogs/ServerConfigDialog.cpp
++++ b/src/lib/gui/dialogs/ServerConfigDialog.cpp
+@@ -9,7 +9,6 @@
+ #include "ServerConfigDialog.h"
+ #include "ui_ServerConfigDialog.h"
+ 
+-#include "common/LayoutTrial.h"
+ #include "common/Constants.h"
+ #include "common/NetworkProtocol.h"
+ #include "common/PlatformInfo.h"
+@@ -17,23 +16,20 @@
+ #include "dialogs/ActionDialog.h"
+ #include "dialogs/ComputerSettingsDialog.h"
+ #include "dialogs/HotkeyDialog.h"
+-#include "gui/core/CoreProcess.h"
+ #include "gui/product/ProductView.h"
+ #include "gui/widgets/SettingsDialogButtonBox.h"
+ 
+-#include <QDialogButtonBox>
+ #include <QLabel>
+ #include <QPushButton>
+ #include <QHBoxLayout>
+ #include <QVBoxLayout>
+-#include <QTimer>
+ #include <QStyle>
+ #include <QFileDialog>
+ #include <QMessageBox>
+ 
+ using enum ComputerConfig::SwitchCorner;
+ 
+-ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config, deskflow::gui::CoreProcess *core)
++ServerConfigDialog::ServerConfigDialog(QWidget *parent, ServerConfig &config)
+     : QDialog(parent, Qt::WindowTitleHint | Qt::WindowSystemMenuHint),
+       ui{std::make_unique<Ui::ServerConfigDialog>()},
+       m_columns{Settings::value(Settings::Server::GridWidth).toInt()},
+@@ -43,7 +39,6 @@
+       m_originalServerConfigUsesExternalFile(config.configFile()),
+       m_serverConfig(config),
+       m_computerSetupModel(m_serverConfig.computers(), m_columns, m_rows),
+-      m_core(core),
+       m_buttonBox{new SettingsDialogButtonBox(this)}
+ {
+   ui->setupUi(this);
+@@ -75,10 +70,6 @@
+     });
+   }
+   screenTools->addStretch();
+-  m_tryLayout = new QPushButton(tr("&Try layout"), ui->tabComputers);
+-  m_tryLayout->setVisible(m_core && m_core->canTryLayout());
+-  connect(m_tryLayout, &QPushButton::clicked, this, &ServerConfigDialog::tryLayout);
+-  screenTools->addWidget(m_tryLayout);
+   static_cast<QVBoxLayout *>(ui->tabComputers->layout())->addLayout(screenTools);
+ 
+   loadFromConfig();
+@@ -106,65 +97,6 @@
+ bool ServerConfigDialog::addClient(const QString &clientName)
+ {
+   return addComputer(clientName, true);
+-}
+-
+-void ServerConfigDialog::tryLayout()
+-{
+-  if (ui->groupExternalConfig->isChecked() || isGeneralConfigModified()) {
+-    QMessageBox::information(this, tr("Try layout"), tr("Apply the connection settings before trying a screen layout."));
+-    return;
+-  }
+-  if (!m_serverConfig.allScreensReachable()) {
+-    QMessageBox::warning(this, tr("Try layout"), tr("Place every screen next to another screen with a path to the primary device."));
+-    return;
+-  }
+-
+-  QDialog trial(this);
+-  trial.setWindowTitle(tr("Try layout"));
+-  auto *layout = new QVBoxLayout(&trial);
+-  auto *feedback = new QLabel(tr("Waiting for the primary device…"), &trial);
+-  feedback->setWordWrap(true);
+-  layout->addWidget(feedback);
+-  auto *buttons = new QDialogButtonBox(&trial);
+-  auto *keep = buttons->addButton(tr("Keep layout"), QDialogButtonBox::AcceptRole);
+-  auto *cancel = buttons->addButton(tr("Restore previous layout"), QDialogButtonBox::RejectRole);
+-  keep->setEnabled(false);
+-  cancel->setDefault(true);
+-  layout->addWidget(buttons);
+-
+-  connect(keep, &QPushButton::clicked, &trial, [keep, feedback, this] {
+-    keep->setEnabled(false);
+-    feedback->setText(tr("Keeping the tested layout…"));
+-    m_core->endLayoutTrial(true);
+-  });
+-  connect(cancel, &QPushButton::clicked, &trial, &QDialog::reject);
+-  QTimer deadline;
+-  deadline.setSingleShot(true);
+-  connect(&deadline, &QTimer::timeout, &trial, &QDialog::reject);
+-  connect(m_core, &deskflow::gui::CoreProcess::layoutTrialState, &trial,
+-          [&trial, keep, feedback, this](const QString &state) {
+-    if (state == "kept") {
+-      m_trialCommitted = true;
+-      trial.accept();
+-    } else if (state == "restored" || state == "invalid") {
+-      trial.reject();
+-    } else {
+-      const bool ready = state == "ready";
+-      keep->setEnabled(ready);
+-      feedback->setText(ready ? tr("You switched out and back. You can now keep this layout.")
+-                             : tr("Move to another screen and back. The previous layout returns in 30 seconds."));
+-    }
+-  });
+-  if (!m_core->startLayoutTrial(m_serverConfig)) {
+-    QMessageBox::warning(this, tr("Try layout"), tr("Could not start a layout trial. Check the connection on the primary device."));
+-    return;
+-  }
+-  deadline.start((deskflow::kLayoutTrialSeconds + 3) * 1000);
+-  trial.exec();
+-  if (m_trialCommitted)
+-    save();
+-  else
+-    m_core->endLayoutTrial(false);
+ }
+ 
+ void ServerConfigDialog::save()
+diff --git a/src/lib/gui/dialogs/ServerConfigDialog.h b/src/lib/gui/dialogs/ServerConfigDialog.h
+--- a/src/lib/gui/dialogs/ServerConfigDialog.h
++++ b/src/lib/gui/dialogs/ServerConfigDialog.h
+@@ -14,10 +14,6 @@
+ 
+ #include <QDialog>
+ 
+-namespace deskflow::gui {
+-class CoreProcess;
+-}
+-class QPushButton;
+ class SettingsDialogButtonBox;
+ class QItemSelection;
+ 
+@@ -30,8 +26,7 @@
+   Q_OBJECT
+ 
+ public:
+-  ServerConfigDialog(QWidget *parent, ServerConfig &config, deskflow::gui::CoreProcess *core = nullptr);
+-  bool trialCommitted() const { return m_trialCommitted; }
++  ServerConfigDialog(QWidget *parent, ServerConfig &config);
+   ~ServerConfigDialog() override;
+   bool addClient(const QString &clientName);
+   void showHotkeys();
+@@ -92,7 +87,6 @@
+ 
+ private:
+   bool isNewHotkey(const Hotkey &hotkey, int originalRow = -1);
+-  void tryLayout();
+   void save();
+   void cancel();
+   void loadFromConfig();
+@@ -127,8 +121,5 @@
+   QString m_originalServerConfigUsesExternalFile;
+   ServerConfig m_serverConfig;
+   ComputerSetupModel m_computerSetupModel;
+-  deskflow::gui::CoreProcess *m_core = nullptr;
+-  QPushButton *m_tryLayout = nullptr;
+-  bool m_trialCommitted = false;
+   SettingsDialogButtonBox *m_buttonBox = nullptr;
+ };
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -1308,7 +1308,7 @@
+ void MainWindow::showConfigureServer(const QString &message, bool shortcuts)
+ {
+   const auto previous = std::as_const(m_serverConfig).hotkeys();
+-  ServerConfigDialog dialog((shortcuts && m_workbench) ? static_cast<QWidget *>(m_workbench) : this, serverConfig(), &m_coreProcess);
++  ServerConfigDialog dialog((shortcuts && m_workbench) ? static_cast<QWidget *>(m_workbench) : this, serverConfig());
+   if (shortcuts)
+     dialog.showHotkeys();
+   m_serverConfigDialogVisible = true;
+@@ -1323,7 +1323,7 @@
+   }
+   refreshWorkbenchShortcuts();
+   Settings::save();
+-  if (m_coreProcess.isStarted() && !dialog.trialCommitted())
++  if (m_coreProcess.isStarted())
+     m_coreProcess.restart();
+ }
+ 

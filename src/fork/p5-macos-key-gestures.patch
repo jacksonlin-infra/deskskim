@@ -1,0 +1,13 @@
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -248,6 +248,10 @@
+   QRandomGenerator::system()->fillRange(randomWords);
+   const auto trialSecret = QByteArray::fromRawData(reinterpret_cast<const char *>(randomWords), sizeof(randomWords));
+   m_layoutTrialKey = QString::fromLatin1(trialSecret.toHex());
++  if (!Settings::value(Settings::Security::ExtensionChannel).isValid() &&
++      deskskim::product::extensionPermission(m_mode))
++    Settings::setValue(Settings::Security::ExtensionChannel, true);
++
+   auto environment = QProcessEnvironment::systemEnvironment();
+   environment.insert(deskflow::kLayoutTrialKey, m_layoutTrialKey);
+   deskskim::product::applyProcessEnvironment(environment, m_mode);

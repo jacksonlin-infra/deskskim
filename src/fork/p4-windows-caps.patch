@@ -1,0 +1,194 @@
+--- a/src/lib/platform/MSWindowsComputer.cpp
++++ b/src/lib/platform/MSWindowsComputer.cpp
+@@ -605,6 +605,8 @@
+     m_hotKeyToIDMap[HotKeyItem(vk, modifiers)] = id;
+     if (vk == VK_SNAPSHOT)
+       m_hook.setPrintHotkey(modifiers, true);
++    else if (vk == VK_CAPITAL)
++      m_hook.setCapsHotkey(modifiers, true);
+   } else {
+     m_oldHotKeyIDs.push_back(id);
+     m_hotKeys.erase(id);
+@@ -645,6 +647,8 @@
+   // discard hot key from map and record old id for reuse
+   if (i->second.getVirtualKey() == VK_SNAPSHOT)
+     m_hook.setPrintHotkey(i->second.getModifierMask(), false);
++  else if (i->second.getVirtualKey() == VK_CAPITAL)
++    m_hook.setCapsHotkey(i->second.getModifierMask(), false);
+   m_hotKeyToIDMap.erase(i->second);
+   m_hotKeys.erase(i);
+   m_oldHotKeyIDs.push_back(id);
+@@ -1083,8 +1087,10 @@
+   KeyModifierMask state = pollActiveModifiers();
+   m_keyState->onKey(button, down, state);
+
+-  // check for hot keys
+-  if (oldState != state) {
++  // Caps Lock can change its toggle bit while handling the key. An explicit
++  // Caps Lock binding still has to match its virtual key in that case.
++  const bool capsLock = ((wParam >> 16) & 0xffu) == VK_CAPITAL;
++  if (oldState != state && !capsLock) {
+     // modifier key was pressed/released
+     if (onHotKey(0, lParam)) {
+       return true;
+--- a/src/lib/platform/MSWindowsHook.cpp
++++ b/src/lib/platform/MSWindowsHook.cpp
+@@ -46,6 +46,9 @@
+ static bool g_fakeServerInput = false;
+ static std::atomic<unsigned> g_printHotkeys{0};
+ static bool g_printConsumed = false;
++static std::atomic<bool> g_remoteCapsGesture{false};
++static std::atomic<unsigned> g_capsHotkeys{0};
++static bool g_capsGesturePress = false;
+ static BOOL g_isPrimary = TRUE;
+
+ MSWindowsHook::~MSWindowsHook()
+@@ -152,6 +155,11 @@
+   g_mode = mode;
+ }
+
++void MSWindowsHook::setRemoteCapsGesture(bool enabled)
++{
++  g_remoteCapsGesture.store(enabled, std::memory_order_relaxed);
++}
++
+ bool MSWindowsHook::getPhysicalKeyState(BYTE keys[256])
+ {
+   std::lock_guard<std::mutex> lock(g_keyStateMutex);
+@@ -228,19 +236,27 @@
+   }
+ }
+
+-void MSWindowsHook::setPrintHotkey(UINT modifiers, bool registered)
++static void setHotkey(std::atomic<unsigned> &registrations, UINT modifiers, bool registered)
+ {
+   const unsigned bit = 1u << (modifiers & (MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_WIN));
+   if (registered)
+-    g_printHotkeys.fetch_or(bit);
++    registrations.fetch_or(bit);
+   else
+-    g_printHotkeys.fetch_and(~bit);
+-}
+-
+-static bool consumePrintHotkey(const BYTE keys[256], bool released)
+-{
+-  if (released)
+-    return std::exchange(g_printConsumed, false);
++    registrations.fetch_and(~bit);
++}
++
++void MSWindowsHook::setPrintHotkey(UINT modifiers, bool registered)
++{
++  setHotkey(g_printHotkeys, modifiers, registered);
++}
++
++void MSWindowsHook::setCapsHotkey(UINT modifiers, bool registered)
++{
++  setHotkey(g_capsHotkeys, modifiers, registered);
++}
++
++static unsigned hotkeyModifiers(const BYTE keys[256])
++{
+   unsigned modifiers = 0;
+   if ((keys[VK_SHIFT] | keys[VK_LSHIFT] | keys[VK_RSHIFT]) & 0x80)
+     modifiers |= MOD_SHIFT;
+@@ -250,7 +266,14 @@
+     modifiers |= MOD_ALT;
+   if ((keys[VK_LWIN] | keys[VK_RWIN]) & 0x80)
+     modifiers |= MOD_WIN;
+-  g_printConsumed |= (g_printHotkeys.load() & (1u << modifiers)) != 0;
++  return modifiers;
++}
++
++static bool consumePrintHotkey(const BYTE keys[256], bool released)
++{
++  if (released)
++    return std::exchange(g_printConsumed, false);
++  g_printConsumed |= (g_printHotkeys.load() & (1u << hotkeyModifiers(keys))) != 0;
+   return g_printConsumed;
+ }
+
+@@ -293,6 +316,17 @@
+   keyboardGetState(keys, vkCode, kf_up);
+   // RegisterHotKey alone does not prevent the OS from copying a full-screen image.
+   const bool printHandled = vkCode == VK_SNAPSHOT && consumePrintHotkey(keys, kf_up);
++
++  // Still relay both edges to the DeskSkim action router. Windows should not
++  // toggle its local lock for a registered hotkey or an opted-in remote gesture.
++  bool capsHandled = false;
++  if (vkCode == VK_CAPITAL) {
++    const bool bound = (g_capsHotkeys.load() & (1u << hotkeyModifiers(keys))) != 0;
++    const bool remote = g_mode == kHOOK_RELAY_EVENTS && g_remoteCapsGesture.load(std::memory_order_relaxed);
++    if (!kf_up && (bound || remote))
++      g_capsGesturePress = true;
++    capsHandled = kf_up ? std::exchange(g_capsGesturePress, false) : g_capsGesturePress;
++  }
+
+   // Update the physical state before ignoring a dead key release so it cannot remain down in the resync snapshot.
+   if ((g_deadVirtKey == wParam || g_deadRelease == wParam) && (lParam & 0x80000000u) != 0) {
+@@ -475,7 +509,7 @@
+     }
+   }
+
+-  return printHandled;
++  return printHandled || capsHandled;
+ }
+
+ #if !NO_GRAB_KEYBOARD
+--- a/src/lib/platform/MSWindowsHook.h
++++ b/src/lib/platform/MSWindowsHook.h
+@@ -62,6 +62,8 @@
+
+   void setMode(EHookMode mode);
+   void setPrintHotkey(UINT modifiers, bool registered);
++  void setCapsHotkey(UINT modifiers, bool registered);
++  static void setRemoteCapsGesture(bool enabled);
+
+   //! Copy the hook's physical key state; false until it has observed an event.
+   static bool getPhysicalKeyState(BYTE keys[256]);
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -27,6 +27,7 @@
+ #include "server/PrimaryClient.h"
+
+ #ifdef _WIN32
++#include "platform/MSWindowsHook.h"
+ #include <algorithm>
+ #include <array>
+ #endif
+@@ -132,7 +133,11 @@
+   if (qEnvironmentVariableIntValue("DESKSKIM_KEY_GESTURES") == 1) {
+     m_keyActionTimer = m_events->newTimer(0.025, nullptr);
+     m_events->addHandler(EventTypes::Timer, m_keyActionTimer, [this](const auto &) {
+-      dispatchKeyActions(m_keyActions.tick(keyActionTarget(m_active), std::chrono::steady_clock::now()));
++      const auto target = keyActionTarget(m_active);
++#ifdef _WIN32
++      MSWindowsHook::setRemoteCapsGesture(!m_keyboardBroadcasting && target.ime);
++#endif
++      dispatchKeyActions(m_keyActions.tick(target, std::chrono::steady_clock::now()));
+     });
+   }
+   m_events->addHandler(EventTypes::ServerLockGroup, m_inputFilter, [this](const auto &) {
+@@ -205,6 +210,9 @@
+   m_events->removeHandler(ServerLockGroup, m_inputFilter);
+   m_events->removeHandler(ServerToggleIme, m_inputFilter);
+   if (m_keyActionTimer) {
++#ifdef _WIN32
++    MSWindowsHook::setRemoteCapsGesture(false);
++#endif
+     dispatchKeyActions(m_keyActions.focusChanged({}));
+     m_events->removeHandlers(m_keyActionTimer);
+     m_events->deleteTimer(m_keyActionTimer);
+@@ -569,6 +577,11 @@
+     }
+ #endif
+
+-    dispatchKeyActions(m_keyActions.focusChanged(keyActionTarget(dst)));
++    const auto keyTarget = keyActionTarget(dst);
++#ifdef _WIN32
++    if (m_keyActionTimer)
++      MSWindowsHook::setRemoteCapsGesture(!m_keyboardBroadcasting && keyTarget.ime);
++#endif
++    dispatchKeyActions(m_keyActions.focusChanged(keyTarget));
+     // cut over
+     m_active = dst;

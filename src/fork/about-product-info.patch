@@ -1,0 +1,587 @@
+diff --git a/src/lib/gui/dialogs/AboutDialog.cpp b/src/lib/gui/dialogs/AboutDialog.cpp
+--- a/src/lib/gui/dialogs/AboutDialog.cpp
++++ b/src/lib/gui/dialogs/AboutDialog.cpp
+@@ -15,10 +15,21 @@
+ #include "gui/product/ProductView.h"
+ 
+ #include <QClipboard>
++#include <QDialogButtonBox>
++#include <QTextBrowser>
++#include <QVBoxLayout>
+ 
+ AboutDialog::AboutDialog(QWidget *parent) : QDialog(parent), ui{std::make_unique<Ui::AboutDialog>()}
+ {
+   ui->setupUi(this);
++  setWindowTitle(tr("关于 DeskSkim"));
++  ui->lblVersionTitle->setText(tr("版本："));
++  ui->lblDescription->setText(tr("跨设备键鼠共享与文件传输"));
++  ui->btnCopyVersion->setToolTip(tr("复制版本信息"));
++  ui->btnCopyVersion->setAccessibleName(ui->btnCopyVersion->toolTip());
++  ui->linkProject->setText(QStringLiteral("<a href=\"https://github.com/jacksonlin-infra/deskskim\">%1</a>").arg(tr("项目主页").toHtmlEscaped()));
++  ui->btnLicenses->setText(tr("开源许可与致谢"));
++  ui->btnOk->setText(tr("关闭"));
+ 
+   const int px = (fontMetrics().height() * 6);
+   const QSize pixmapSize(px, px);
+@@ -32,21 +43,38 @@
+   connect(ui->btnCopyVersion, &QPushButton::clicked, this, &AboutDialog::copyVersionText);
+ 
+   ui->lblVersion->setText(kDisplayVersion);
+-  ui->lblDescription->setText(kAppDescription);
+-  ui->lblCopyright->setText(kCopyright);
+-
+-  // Use non-breaking space in each awesome dev name so names are not split across lines.
+-  QStringList devsNbsp;
+-  for (const auto &dev : s_awesomeDevs) {
+-    QString withNbsp = dev;
+-    devsNbsp.append(withNbsp.replace(" ", QStringLiteral("&nbsp;")));
+-  }
+-
+-  ui->lblImportantDevs->setTextFormat(Qt::RichText);
+-  ui->lblImportantDevs->setText(QStringLiteral("%1\n").arg(devsNbsp.join(", ")));
+-
++  connect(ui->btnLicenses, &QPushButton::clicked, this, &AboutDialog::showLicenses);
+   ui->btnOk->setDefault(true);
+   connect(ui->btnOk, &QPushButton::clicked, this, &AboutDialog::close);
++  adjustSize();
++}
++
++void AboutDialog::showLicenses()
++{
++  QDialog dialog(this);
++  dialog.setObjectName(QStringLiteral("openSourceNotices"));
++  dialog.setWindowTitle(tr("开源许可与致谢"));
++  dialog.setWindowIcon(ProductView::applicationIcon());
++  auto *layout = new QVBoxLayout(&dialog);
++  auto *notices = new QTextBrowser(&dialog);
++  notices->setObjectName(QStringLiteral("licenseNotices"));
++  notices->setOpenExternalLinks(true);
++  notices->setHtml(QStringLiteral(
++    "<p>%1</p><p><a href='https://www.gnu.org/licenses/old-licenses/gpl-2.0.html'>GNU GPL v2</a> "
++    "(%2)</p><p>%3</p><p>%4</p><p><a href='https://github.com/deskflow/deskflow'>Deskflow</a> · "
++    "<a href='https://github.com/deskflow/deskflow/graphs/contributors'>%5</a> · "
++    "<a href='https://develop.kde.org/frameworks/breeze-icons/'>KDE Breeze</a></p><p>%6</p>")
++    .arg(tr("DeskSkim 基于 Deskflow 开源项目。").toHtmlEscaped(),
++         tr("附 OpenSSL 例外").toHtmlEscaped(),
++         tr("完整开源许可文本随安装包提供。").toHtmlEscaped(),
++         QString::fromUtf8(kCopyright).toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")),
++         tr("上游贡献者").toHtmlEscaped(), s_awesomeDevs.join(QStringLiteral(", ")).toHtmlEscaped()));
++  layout->addWidget(notices);
++  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
++  connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
++  layout->addWidget(buttons);
++  dialog.resize(520, 390);
++  dialog.exec();
+ }
+ 
+ void AboutDialog::copyVersionText() const
+diff --git a/src/lib/gui/dialogs/AboutDialog.h b/src/lib/gui/dialogs/AboutDialog.h
+--- a/src/lib/gui/dialogs/AboutDialog.h
++++ b/src/lib/gui/dialogs/AboutDialog.h
+@@ -24,6 +24,7 @@
+ private:
+   std::unique_ptr<Ui::AboutDialog> ui;
+   void copyVersionText() const;
++  void showLicenses();
+ 
+   inline static const auto s_awesomeDevs = QStringList{
+       // Chris is the ultimate creator, and the one who started it all in 2001.
+diff --git a/src/lib/gui/dialogs/AboutDialog.ui b/src/lib/gui/dialogs/AboutDialog.ui
+--- a/src/lib/gui/dialogs/AboutDialog.ui
++++ b/src/lib/gui/dialogs/AboutDialog.ui
+@@ -5,441 +5,77 @@
+   <property name="windowModality">
+    <enum>Qt::WindowModality::ApplicationModal</enum>
+   </property>
+-  <property name="geometry">
+-   <rect>
+-    <x>0</x>
+-    <y>0</y>
+-    <width>525</width>
+-    <height>600</height>
+-   </rect>
++  <property name="minimumSize">
++   <size><width>400</width><height>0</height></size>
+   </property>
+-  <property name="sizePolicy">
+-   <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+-    <horstretch>0</horstretch>
+-    <verstretch>0</verstretch>
+-   </sizepolicy>
+-  </property>
+-  <property name="windowTitle">
+-   <string>About DeskSkim</string>
+-  </property>
+-  <property name="windowIcon">
+-   <iconset theme="help-about"/>
+-  </property>
+-  <property name="modal">
+-   <bool>true</bool>
+-  </property>
++  <property name="modal"><bool>true</bool></property>
+   <layout class="QVBoxLayout" name="verticalLayout">
+-   <property name="spacing">
+-    <number>12</number>
+-   </property>
++   <property name="spacing"><number>18</number></property>
++   <property name="leftMargin"><number>24</number></property>
++   <property name="topMargin"><number>24</number></property>
++   <property name="rightMargin"><number>24</number></property>
++   <property name="bottomMargin"><number>20</number></property>
+    <item>
+-    <widget class="QWidget" name="frameLogo" native="true">
+-     <property name="sizePolicy">
+-      <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+-       <horstretch>0</horstretch>
+-       <verstretch>0</verstretch>
+-      </sizepolicy>
+-     </property>
+-     <layout class="QGridLayout" name="gridLayout">
+-      <property name="verticalSpacing">
+-       <number>0</number>
+-      </property>
+-      <item row="4" column="1">
+-       <widget class="QLabel" name="linkGpl">
+-        <property name="sizePolicy">
+-         <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+-          <horstretch>0</horstretch>
+-          <verstretch>0</verstretch>
+-         </sizepolicy>
+-        </property>
+-        <property name="text">
+-         <string>&lt;!DOCTYPE HTML PUBLIC &quot;-//W3C//DTD HTML 4.0//EN&quot; &quot;http://www.w3.org/TR/REC-html40/strict.dtd&quot;&gt;
+-&lt;html&gt;&lt;head&gt;&lt;meta name=&quot;qrichtext&quot; content=&quot;1&quot; /&gt;&lt;style type=&quot;text/css&quot;&gt;
+-p, li { white-space: pre-wrap; }
+-&lt;/style&gt;&lt;/head&gt;&lt;body style=&quot; font-family:'Ubuntu'; font-size:10pt; font-weight:400; font-style:normal;&quot;&gt;
+-&lt;p style=&quot; margin-top:0px; margin-bottom:0px; margin-left:0px; margin-right:0px; -qt-block-indent:0; text-indent:0px;&quot;&gt;&lt;a href=&quot;https://www.gnu.org/licenses/old-licenses/gpl-2.0.html&quot;&gt;&lt;span style=&quot; text-decoration: underline; color:#508ed8;&quot;&gt;License: GNU GPL Version 2&lt;/a&gt;&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+-        </property>
+-        <property name="openExternalLinks">
+-         <bool>true</bool>
+-        </property>
+-       </widget>
+-      </item>
+-      <item row="6" column="1">
+-       <spacer name="verticalSpacer">
+-        <property name="orientation">
+-         <enum>Qt::Orientation::Vertical</enum>
+-        </property>
+-        <property name="sizeHint" stdset="0">
+-         <size>
+-          <width>20</width>
+-          <height>5</height>
+-         </size>
+-        </property>
+-       </spacer>
+-      </item>
+-      <item row="0" column="1">
+-       <spacer name="verticalSpacer_3">
+-        <property name="orientation">
+-         <enum>Qt::Orientation::Vertical</enum>
+-        </property>
+-        <property name="sizeHint" stdset="0">
+-         <size>
+-          <width>20</width>
+-          <height>10</height>
+-         </size>
+-        </property>
+-       </spacer>
+-      </item>
+-      <item row="1" column="1">
+-       <widget class="QLabel" name="lblName">
+-        <property name="sizePolicy">
+-         <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+-          <horstretch>0</horstretch>
+-          <verstretch>0</verstretch>
+-         </sizepolicy>
+-        </property>
+-        <property name="font">
+-         <font>
+-          <pointsize>28</pointsize>
+-          <bold>true</bold>
+-         </font>
+-        </property>
+-        <property name="text">
+-         <string notr="true">DeskSkim</string>
+-        </property>
+-        <property name="scaledContents">
+-         <bool>false</bool>
+-        </property>
+-        <property name="alignment">
+-         <set>Qt::AlignmentFlag::AlignBottom|Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft</set>
+-        </property>
+-        <property name="indent">
+-         <number>0</number>
+-        </property>
+-        <property name="program_name" stdset="0">
+-         <bool>false</bool>
+-        </property>
+-       </widget>
+-      </item>
+-      <item row="0" column="0" rowspan="9">
+-       <widget class="QLabel" name="lblIcon">
+-        <property name="sizePolicy">
+-         <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+-          <horstretch>0</horstretch>
+-          <verstretch>0</verstretch>
+-         </sizepolicy>
+-        </property>
+-        <property name="autoFillBackground">
+-         <bool>false</bool>
+-        </property>
+-       </widget>
+-      </item>
+-      <item row="3" column="1">
+-       <widget class="QWidget" name="widget_2" native="true">
+-        <property name="sizePolicy">
+-         <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+-          <horstretch>0</horstretch>
+-          <verstretch>0</verstretch>
+-         </sizepolicy>
+-        </property>
+-        <layout class="QHBoxLayout" name="horizontalLayout">
+-         <property name="spacing">
+-          <number>0</number>
+-         </property>
+-         <property name="leftMargin">
+-          <number>0</number>
+-         </property>
+-         <property name="topMargin">
+-          <number>0</number>
+-         </property>
+-         <property name="rightMargin">
+-          <number>0</number>
+-         </property>
+-         <property name="bottomMargin">
+-          <number>0</number>
+-         </property>
++    <layout class="QHBoxLayout" name="headerLayout">
++     <property name="spacing"><number>16</number></property>
++     <item>
++      <widget class="QLabel" name="lblIcon"/>
++     </item>
++     <item>
++      <layout class="QVBoxLayout" name="productLayout">
++       <property name="spacing"><number>6</number></property>
++       <item>
++        <widget class="QLabel" name="lblName">
++         <property name="font"><font><pointsize>20</pointsize><bold>true</bold></font></property>
++         <property name="text"><string notr="true">DeskSkim</string></property>
++        </widget>
++       </item>
++       <item>
++        <layout class="QHBoxLayout" name="versionLayout">
++         <property name="spacing"><number>4</number></property>
++         <item><widget class="QLabel" name="lblVersionTitle"/></item>
++         <item><widget class="QLabel" name="lblVersion"/></item>
+          <item>
+-          <widget class="QLabel" name="label">
+-           <property name="sizePolicy">
+-            <sizepolicy hsizetype="Maximum" vsizetype="Fixed">
+-             <horstretch>0</horstretch>
+-             <verstretch>0</verstretch>
+-            </sizepolicy>
+-           </property>
+-           <property name="text">
+-            <string>Version: </string>
+-           </property>
+-           <property name="alignment">
+-            <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+-           </property>
+-           <property name="indent">
+-            <number>0</number>
+-           </property>
++          <widget class="QPushButton" name="btnCopyVersion">
++           <property name="flat"><bool>true</bool></property>
++           <property name="maximumSize"><size><width>32</width><height>32</height></size></property>
+           </widget>
+          </item>
+          <item>
+-          <widget class="QLabel" name="lblVersion">
+-           <property name="sizePolicy">
+-            <sizepolicy hsizetype="Maximum" vsizetype="Fixed">
+-             <horstretch>0</horstretch>
+-             <verstretch>0</verstretch>
+-            </sizepolicy>
+-           </property>
+-           <property name="font">
+-            <font>
+-             <pointsize>11</pointsize>
+-            </font>
+-           </property>
+-           <property name="text">
+-            <string notr="true">lbl_version</string>
+-           </property>
+-           <property name="alignment">
+-            <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+-           </property>
+-           <property name="smaller_text" stdset="0">
+-            <bool>true</bool>
+-           </property>
+-          </widget>
+-         </item>
+-         <item>
+-          <widget class="QPushButton" name="btnCopyVersion">
+-           <property name="sizePolicy">
+-            <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
+-             <horstretch>0</horstretch>
+-             <verstretch>0</verstretch>
+-            </sizepolicy>
+-           </property>
+-           <property name="maximumSize">
+-            <size>
+-             <width>32</width>
+-             <height>16777215</height>
+-            </size>
+-           </property>
+-           <property name="toolTip">
+-            <string>Copy version info</string>
+-           </property>
+-           <property name="icon">
+-            <iconset>
+-             <normaloff>:/icons/64x64/copy-dark.png</normaloff>:/icons/64x64/copy-dark.png</iconset>
+-           </property>
+-           <property name="flat">
+-            <bool>true</bool>
+-           </property>
+-          </widget>
+-         </item>
+-         <item>
+-          <spacer name="horizontalSpacer">
+-           <property name="sizePolicy">
+-            <sizepolicy hsizetype="Minimum" vsizetype="Minimum">
+-             <horstretch>0</horstretch>
+-             <verstretch>0</verstretch>
+-            </sizepolicy>
+-           </property>
+-           <property name="orientation">
+-            <enum>Qt::Orientation::Horizontal</enum>
+-           </property>
+-           <property name="sizeHint" stdset="0">
+-            <size>
+-             <width>40</width>
+-             <height>10</height>
+-            </size>
+-           </property>
++          <spacer name="versionSpacer">
++           <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
++           <property name="sizeHint" stdset="0"><size><width>0</width><height>0</height></size></property>
+           </spacer>
+          </item>
+         </layout>
+-       </widget>
+-      </item>
+-      <item row="5" column="1">
+-       <widget class="QLabel" name="linkContributors">
+-        <property name="sizePolicy">
+-         <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+-          <horstretch>0</horstretch>
+-          <verstretch>0</verstretch>
+-         </sizepolicy>
+-        </property>
+-        <property name="text">
+-         <string>&lt;!DOCTYPE HTML PUBLIC &quot;-//W3C//DTD HTML 4.0//EN&quot; &quot;http://www.w3.org/TR/REC-html40/strict.dtd&quot;&gt;
+-&lt;html&gt;&lt;head&gt;&lt;meta name=&quot;qrichtext&quot; content=&quot;1&quot; /&gt;&lt;style type=&quot;text/css&quot;&gt;
+-p, li { white-space: pre-wrap; }
+-&lt;/style&gt;&lt;/head&gt;&lt;body style=&quot; font-family:'Ubuntu'; font-size:10pt; font-weight:400; font-style:normal;&quot;&gt;
+-&lt;p style=&quot; margin-top:0px; margin-bottom:0px; margin-left:0px; margin-right:0px; -qt-block-indent:0; text-indent:0px;&quot;&gt;&lt;a href=&quot;https://github.com/deskflow/deskflow/graphs/contributors&quot;&gt;&lt;span style=&quot; text-decoration: underline; color:#508ed8;&quot;&gt;Code Contributors&lt;/span&gt;&lt;/a&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+-        </property>
+-        <property name="openExternalLinks">
+-         <bool>true</bool>
+-        </property>
+-       </widget>
+-      </item>
+-     </layout>
+-    </widget>
+-   </item>
+-   <item>
+-    <widget class="QLabel" name="lblDescription">
+-     <property name="sizePolicy">
+-      <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+-       <horstretch>0</horstretch>
+-       <verstretch>0</verstretch>
+-      </sizepolicy>
+-     </property>
+-     <property name="text">
+-      <string notr="true">lblDescription</string>
+-     </property>
+-     <property name="alignment">
+-      <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignTop</set>
+-     </property>
+-    </widget>
+-   </item>
+-   <item>
+-    <widget class="QLabel" name="lblCopyright">
+-     <property name="sizePolicy">
+-      <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+-       <horstretch>0</horstretch>
+-       <verstretch>0</verstretch>
+-      </sizepolicy>
+-     </property>
+-     <property name="text">
+-      <string notr="true">lblCopyright</string>
+-     </property>
+-    </widget>
+-   </item>
+-   <item>
+-    <spacer name="verticalSpacer_2">
+-     <property name="orientation">
+-      <enum>Qt::Orientation::Vertical</enum>
+-     </property>
+-     <property name="sizeType">
+-      <enum>QSizePolicy::Policy::Fixed</enum>
+-     </property>
+-     <property name="sizeHint" stdset="0">
+-      <size>
+-       <width>20</width>
+-       <height>6</height>
+-      </size>
+-     </property>
+-    </spacer>
+-   </item>
+-   <item>
+-    <widget class="QScrollArea" name="scrollArea">
+-     <property name="sizePolicy">
+-      <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+-       <horstretch>0</horstretch>
+-       <verstretch>0</verstretch>
+-      </sizepolicy>
+-     </property>
+-     <property name="sizeAdjustPolicy">
+-      <enum>QAbstractScrollArea::SizeAdjustPolicy::AdjustIgnored</enum>
+-     </property>
+-     <property name="widgetResizable">
+-      <bool>true</bool>
+-     </property>
+-     <widget class="QWidget" name="scrollAreaWidgetContents">
+-      <property name="geometry">
+-       <rect>
+-        <x>0</x>
+-        <y>0</y>
+-        <width>505</width>
+-        <height>294</height>
+-       </rect>
+-      </property>
+-      <property name="sizePolicy">
+-       <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+-        <horstretch>0</horstretch>
+-        <verstretch>0</verstretch>
+-       </sizepolicy>
+-      </property>
+-      <layout class="QVBoxLayout" name="verticalLayout_4">
+-       <property name="spacing">
+-        <number>6</number>
+-       </property>
+-       <property name="leftMargin">
+-        <number>3</number>
+-       </property>
+-       <property name="topMargin">
+-        <number>3</number>
+-       </property>
+-       <property name="rightMargin">
+-        <number>3</number>
+-       </property>
+-       <property name="bottomMargin">
+-        <number>3</number>
+-       </property>
+-       <item>
+-        <widget class="QLabel" name="label_2">
+-         <property name="sizePolicy">
+-          <sizepolicy hsizetype="Preferred" vsizetype="Maximum">
+-           <horstretch>0</horstretch>
+-           <verstretch>0</verstretch>
+-          </sizepolicy>
+-         </property>
+-         <property name="text">
+-          <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Icons from &lt;a href=&quot;https://develop.kde.org/frameworks/breeze-icons/&quot;&gt;&lt;span style=&quot; text-decoration: underline; color:#007af4;&quot;&gt;KDE Breeze&lt;/span&gt;&lt;/a&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+-         </property>
+-         <property name="openExternalLinks">
+-          <bool>true</bool>
+-         </property>
+-        </widget>
+        </item>
+        <item>
+-        <widget class="QGroupBox" name="groupBox">
+-         <property name="sizePolicy">
+-          <sizepolicy hsizetype="Preferred" vsizetype="Expanding">
+-           <horstretch>0</horstretch>
+-           <verstretch>0</verstretch>
+-          </sizepolicy>
+-         </property>
+-         <property name="title">
+-          <string>Important Developers</string>
+-         </property>
+-         <layout class="QVBoxLayout" name="verticalLayout_2">
+-          <property name="spacing">
+-           <number>0</number>
+-          </property>
+-          <property name="leftMargin">
+-           <number>3</number>
+-          </property>
+-          <property name="topMargin">
+-           <number>3</number>
+-          </property>
+-          <property name="rightMargin">
+-           <number>3</number>
+-          </property>
+-          <property name="bottomMargin">
+-           <number>3</number>
+-          </property>
+-          <item>
+-           <widget class="QLabel" name="lblImportantDevs">
+-            <property name="sizePolicy">
+-             <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+-              <horstretch>0</horstretch>
+-              <verstretch>0</verstretch>
+-             </sizepolicy>
+-            </property>
+-            <property name="frameShape">
+-             <enum>QFrame::Shape::NoFrame</enum>
+-            </property>
+-            <property name="text">
+-             <string notr="true">lblImportantDevs</string>
+-            </property>
+-            <property name="wordWrap">
+-             <bool>true</bool>
+-            </property>
+-           </widget>
+-          </item>
+-         </layout>
++        <widget class="QLabel" name="lblDescription">
+         </widget>
+        </item>
+       </layout>
+-     </widget>
+-    </widget>
++     </item>
++    </layout>
+    </item>
+    <item>
+-    <widget class="QPushButton" name="btnOk">
+-     <property name="text">
+-      <string>&amp;Close</string>
+-     </property>
+-     <property name="icon">
+-      <iconset theme="window-close"/>
+-     </property>
+-    </widget>
++    <layout class="QHBoxLayout" name="linksLayout">
++     <item>
++      <widget class="QLabel" name="linkProject">
++       <property name="openExternalLinks"><bool>true</bool></property>
++       <property name="textInteractionFlags"><set>Qt::TextInteractionFlag::LinksAccessibleByMouse|Qt::TextInteractionFlag::LinksAccessibleByKeyboard</set></property>
++      </widget>
++     </item>
++     <item>
++      <spacer name="linksSpacer">
++       <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
++       <property name="sizeHint" stdset="0"><size><width>0</width><height>0</height></size></property>
++      </spacer>
++     </item>
++     <item><widget class="QPushButton" name="btnLicenses"><property name="flat"><bool>true</bool></property></widget></item>
++    </layout>
++   </item>
++   <item>
++    <widget class="QPushButton" name="btnOk"/>
+    </item>
+   </layout>
+  </widget>

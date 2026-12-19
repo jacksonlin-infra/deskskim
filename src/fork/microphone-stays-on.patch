@@ -1,0 +1,57 @@
+diff --git a/src/lib/server/ClientListener.cpp b/src/lib/server/ClientListener.cpp
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -88,8 +88,10 @@
+   const bool useLegacyCapture = qEnvironmentVariableIntValue("DESKSKIM_ENABLE_MICROPHONE") == 1;
+   const bool useWorkbenchCapture = qEnvironmentVariableIntValue("DESKSKIM_AUDIO_CONTROLLED") == 1;
+   microphone = !m_syntheticAudio && (useLegacyCapture || useWorkbenchCapture);
++  // The app passes the user's last choice, so a restarted core keeps sharing the microphone.
+   if (useWorkbenchCapture && !useLegacyCapture && !m_syntheticAudio)
+-    m_microphoneMode = InputFilter::MicrophoneAction::Mode::Off;
++    m_microphoneMode = qgetenv("DESKSKIM_MICROPHONE_START") == "follow" ? InputFilter::MicrophoneAction::Mode::Follow
++                                                                        : InputFilter::MicrophoneAction::Mode::Off;
+ #endif
+   if (m_securityLevel != SecurityLevel::PlainText && (m_syntheticAudio || microphone)) {
+ #ifdef Q_OS_WIN
+@@ -506,17 +508,15 @@
+ #ifdef Q_OS_WIN
+   if (now >= m_nextAudioDesktopCheck) {
+     m_nextAudioDesktopCheck = now + std::chrono::milliseconds(100);
+-    if (!deskskim::WinCapture::interactiveDesktop()) {
+-      m_microphoneMode = Mode::Off;
+-      m_fixedAudioTarget = {};
+-      m_fixedAudioTargetName.clear();
+-    }
++    // The lock screen, UAC and Ctrl+Alt+Del run on a secure desktop. Stop capturing there, but keep the user's
++    // choice so the microphone comes back on with the normal desktop.
++    m_desktopAway = !deskskim::WinCapture::interactiveDesktop();
+   }
+ #endif
+   const auto focus = m_server->activeInputGeneration();
+   const bool fixed = m_microphoneMode == Mode::FixCurrent;
+   const bool paused = m_microphoneMode == Mode::Pause;
+-  const bool sending = !paused && m_microphoneMode != Mode::Off;
++  const bool sending = !paused && m_microphoneMode != Mode::Off && !m_desktopAway;
+   const auto target = fixed ? m_fixedAudioTarget : focus;
+   auto *media = audioSocket(target, AudioStream::Media);
+   auto *control = audioSocket(target, AudioStream::Control);
+@@ -524,7 +524,7 @@
+   // A suspended receiver may be probed again. The capture device stays idle
+   // and the sender cannot send frames until the receiver grants a fresh lease.
+   const bool online = canPrepare && !m_extensions.at(control).audioAvailability.suspended();
+-  m_captureActive = online || (paused && m_captureActive);
++  m_captureActive = online || (paused && m_captureActive && !m_desktopAway);
+   const AudioPeer peer{target, canPrepare, canPrepare};
+   const auto mode = paused ? AudioMode::Paused : fixed ? AudioMode::Fixed : AudioMode::FollowFocus;
+   sendAudioCommands(m_audioSender->select({canPrepare || m_captureActive, mode, peer, peer}, now));
+diff --git a/src/lib/server/ClientListener.h b/src/lib/server/ClientListener.h
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -179,6 +179,7 @@
+   QUuid m_fixedAudioTarget;
+   QString m_fixedAudioTargetName;
+   bool m_captureActive = false;
++  bool m_desktopAway = false;
+ #ifdef Q_OS_WIN
+   std::unique_ptr<deskskim::WinCapture> m_audioCapture;
+   std::chrono::steady_clock::time_point m_nextAudioDesktopCheck{};

@@ -1,0 +1,231 @@
+diff --git a/src/lib/deskflow/ServerApp.cpp b/src/lib/deskflow/ServerApp.cpp
+index b78cd8e..2270012 100644
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -117,7 +117,7 @@ void ServerApp::requestWorkbenchAction(const QString &action)
+ {
+   const bool audioChoice = action.size() <= 1024 && (action.startsWith("source:") || action.startsWith("fixed:"));
+   if (!audioChoice && action != "returnPrimary" && action != "follow" && action != "fixed" && action != "pause" &&
+-      action != "off" && action != "mouseShakeOn" && action != "mouseShakeOff")
++      action != "off" && action != "mouseShakeOn" && action != "mouseShakeOff" && action != "recheckTrust")
+     return;
+   auto *events = getEvents();
+   events->addEvent(Event(EventTypes::ServerAppWorkbenchAction, events->getSystemTarget(), new GuiActionRequest(action)));
+@@ -663,6 +663,8 @@ int ServerApp::mainLoop()
+     using Mode = InputFilter::MicrophoneAction::Mode;
+     if (action == "returnPrimary")
+       m_server->returnToPrimary();
++    else if (action == "recheckTrust")
++      m_server->closeUntrustedClients();
+     else if (action == "mouseShakeOn" || action == "mouseShakeOff")
+       m_server->setCursorShakeEnabled(action == "mouseShakeOn");
+     else if (action == "follow")
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+index bca5610..daf8963 100644
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -1,3 +1,4 @@
++#include <QApplication>
+ #include <QProcess>
+ #include <QMessageBox>
+ /*
+@@ -64,6 +65,8 @@
+ #include <ApplicationServices/ApplicationServices.h>
+ #endif
+ 
++#include <algorithm>
++
+ using namespace deskflow::gui;
+ 
+ MainWindow::MainWindow()
+@@ -1012,6 +1015,11 @@ void MainWindow::handleMissingKeyboardLayouts(const QString &layouts)
+ }
+ 
+ void MainWindow::handlePeerFingerprint(const QString &fingerprint)
++{
++  confirmPeer(fingerprint, false);
++}
++
++void MainWindow::confirmPeer(const QString &fingerprint, bool reviewed)
+ {
+   const auto sha256Text = fingerprint.section(u' ', 0, 0).remove(':').toLower();
+   const auto peerName = fingerprint.section(u' ', 1, 1);
+@@ -1035,6 +1043,21 @@ void MainWindow::handlePeerFingerprint(const QString &fingerprint)
+     return;
+   }
+ 
++  // Anyone on the network can reach the port. Ask only when the user is adding
++  // a device; otherwise leave a notice on the devices page.
++  // One code at a time, so a second device cannot cover the one being compared.
++  const bool comparing = qobject_cast<FingerprintDialog *>(QApplication::activeModalWidget());
++  if (!isClient && !reviewed && (!m_pairingOpen || comparing)) {
++    const auto known = std::any_of(m_pendingPeers.cbegin(), m_pendingPeers.cend(), [&](const QString &peer) {
++      return peer.section(u' ', 0, 0) == sha256Text;
++    });
++    if (!known && m_pendingPeers.size() < 8) {
++      m_pendingPeers.append(sha256Text + u' ' + peerName);
++      if (m_product) m_product->refresh();
++    }
++    return;
++  }
++
+   if (isClient) {
+     m_checkedServers.append(sha256Text);
+     m_coreProcess.stop();
+@@ -1068,6 +1091,24 @@ void MainWindow::handlePeerFingerprint(const QString &fingerprint)
+   }
+ }
+ 
++void MainWindow::setPairingOpen(bool open)
++{
++  m_pairingOpen = open;
++  if (open) {
++    m_checkedClients.clear();
++    m_pendingPeers.clear();
++  }
++}
++
++void MainWindow::reviewPendingPeer()
++{
++  if (m_pendingPeers.isEmpty() || m_pairingOpen)
++    return;
++  const auto peer = m_pendingPeers.takeFirst();
++  confirmPeer(peer, true);
++  if (m_product) m_product->refresh();
++}
++
+ void MainWindow::revokeTrust()
+ {
+   const auto role = m_coreProcess.mode();
+@@ -1093,7 +1134,8 @@ void MainWindow::revokeTrust()
+ 
+   bool accepted = false;
+   const auto selected = QInputDialog::getItem(
+-      this, title, tr("选择要移除的设备。撤销配对会停止当前共享。"), entries, 0, false, &accepted
++      this, title, role == CoreMode::Server ? tr("选择要移除的设备。只有这台设备会断开。")
++                                        : tr("选择要移除的主控。当前连接会断开。"), entries, 0, false, &accepted
+   );
+   if (!accepted || role != m_coreProcess.mode() || path != trustedFingerprintDatabase())
+     return;
+@@ -1110,8 +1152,12 @@ void MainWindow::revokeTrust()
+   if (m_product) { m_product->recordEvent("revoked", name); m_product->refresh(); }
+   m_checkedServers.removeAll(QString::fromLatin1(fingerprint.data.toHex()));
+   m_checkedClients.removeAll(QString::fromLatin1(fingerprint.data.toHex()));
+-  if (m_coreProcess.processState() != deskflow::core::ProcessState::Stopped)
+-    m_coreProcess.stop();
++  if (m_coreProcess.processState() == deskflow::core::ProcessState::Stopped)
++    return;
++  if (role == CoreMode::Server && m_coreProcess.canControlWorkbench())
++    m_coreProcess.sendWorkbenchAction("recheckTrust");
++  else
++    m_coreProcess.stop(); // No authenticated channel to the core: end the session to be safe.
+ }
+ 
+ bool MainWindow::maybeHideToTray()
+diff --git a/src/lib/gui/MainWindow.h b/src/lib/gui/MainWindow.h
+index 70e24a7..8cb1941 100644
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -49,6 +49,7 @@ class DaemonIpcClient;
+ class MainWindow : public QMainWindow
+ {
+   friend class ProductView;
++  friend class ProductViewTests;
+   using ConnectionState = deskflow::core::ConnectionState;
+   using CoreMode = Settings::CoreMode;
+   using CoreProcess = deskflow::gui::CoreProcess;
+@@ -127,6 +128,9 @@ private:
+   void handleUnrecognisedClient(const QString &clientName);
+   void handleConnectionRefused(deskflow::core::ConnectionRefusal reason);
+   void handlePeerFingerprint(const QString &fingerprint);
++  void setPairingOpen(bool open);
++  void reviewPendingPeer();
++  void confirmPeer(const QString &fingerprint, bool reviewed);
+   void revokeTrust();
+   Q_SLOT void handleMissingKeyboardLayouts(const QString &layouts);
+   void closeEvent(QCloseEvent *event) override;
+@@ -206,6 +210,9 @@ private:
+   bool m_newClientPromptShowing = false;
+   bool m_serverConfigDialogVisible = false;
+   QSize m_expandedSize = QSize();
++  bool m_pairingOpen = false;
++  // Unpaired devices that tried to connect while pairing was closed.
++  QStringList m_pendingPeers;
+   QStringList m_checkedClients;
+   QStringList m_checkedServers;
+   QSystemTrayIcon *m_trayIcon = nullptr;
+diff --git a/src/lib/server/Server.cpp b/src/lib/server/Server.cpp
+index 5cf5b6f..ce7bbba 100644
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -21,6 +21,7 @@
+ #include "deskflow/StreamChunker.h"
+ #include "deskflow/ipc/CoreIpc.h"
+ #include "gui/product/ProductSettings.h"
++#include "net/FingerprintDatabase.h"
+ #include "net/SecureSocket.h"
+ #include "net/TCPSocket.h"
+ #include "server/ClientListener.h"
+@@ -2193,6 +2194,15 @@ bool Server::addClient(BaseClientProxy *client)
+   if (const auto *filter = dynamic_cast<const PacketStreamFilter *>(stream))
+     stream = filter->getStream();
+ 
++  if (const auto *secure = dynamic_cast<const SecureSocket *>(stream); secure && secure->verifiedPeer().isValid()) {
++    // The pairing may have been revoked after the TLS handshake.
++    FingerprintDatabase db;
++    if (!db.read(Settings::tlsTrustedClientsDb()) || !db.isTrusted(secure->verifiedPeer())) {
++      LOG_WARN("the device is no longer trusted");
++      return false;
++    }
++  }
++
+   if (const auto *secure = dynamic_cast<const SecureSocket *>(stream);
+       secure && secure->verifiedPeer().isValid() &&
+       !m_inputSessions.admit(client, secure->verifiedPeer().data, secure->inputAssociationToken())) {
+@@ -2284,6 +2294,31 @@ void Server::closeClient(BaseClientProxy *client, const char *msg)
+   forceLeaveClient(client);
+ }
+ 
++static const SecureSocket *secureSocket(const BaseClientProxy *client)
++{
++  const auto *stream = client->getStream();
++  if (const auto *filter = dynamic_cast<const PacketStreamFilter *>(stream))
++    stream = filter->getStream();
++  const auto *secure = dynamic_cast<const SecureSocket *>(stream);
++  return secure && secure->verifiedPeer().isValid() ? secure : nullptr;
++}
++
++void Server::closeUntrustedClients()
++{
++  // An unreadable database trusts nobody.
++  FingerprintDatabase db;
++  db.read(Settings::tlsTrustedClientsDb());
++  std::set<BaseClientProxy *> removed;
++  for (const auto &[name, client] : m_clients) {
++    if (client == m_primaryClient)
++      continue;
++    if (const auto *secure = secureSocket(client); secure && !db.isTrusted(secure->verifiedPeer()))
++      removed.insert(client);
++  }
++  for (auto *client : removed)
++    closeClient(client, kMsgCClose);
++}
++
+ void Server::closeClients(const ServerConfig &config)
+ {
+   // collect the clients that are connected but are being dropped
+diff --git a/src/lib/server/Server.h b/src/lib/server/Server.h
+index 9f17178..f88c465 100644
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -200,6 +200,10 @@ public:
+ 
+   void returnToPrimary();
+   void setCursorShakeEnabled(bool enabled);
++
++  // Disconnect every client whose verified certificate is no longer trusted.
++  // Side channels follow once their input session is gone.
++  void closeUntrustedClients();
+   void adoptClient(BaseClientProxy *client);
+ 
+   //! Disconnect clients

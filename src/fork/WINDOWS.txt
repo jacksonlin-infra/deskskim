@@ -1,0 +1,13 @@
+DeskSkim 0.2.1 · Windows x64
+
+运行安装程序后，从「开始」菜单打开 DeskSkim。便携版解压整个 DeskSkim 文件夹后双击 deskskim.exe。第一次打开时选择键盘和鼠标插在哪台电脑上。点「开始共享」或「连接」后才会共享键鼠，也可以在「设置 → 通用」里改成打开后自动开始。默认连接端口为 TCP 24881。
+
+配置和证书默认位于 %USERPROFILE%\AppData\Roaming\DeskSkim。连接始终加密，首次连接时需要在两台电脑上核对配对码。默认不安装后台服务，只有在「设置 → 高级」里打开「在登录界面和管理员窗口中也能控制」时才会用到。使用说明见程序的「帮助」菜单。
+
+DeskSkim is derived from Deskflow v1.27.0, commit 081f6478e654a112168879e67a41ce7d7e4ae3af. The matching source, patches and build entry point (tools/build_fork.py) are at https://github.com/jacksonlin-infra/deskskim. Deskflow copyright notices and licensing texts are included under licenses/Deskflow.
+
+The package uses the unmodified, dynamically linked Qt 6.9.3 libraries from The Qt Company and contributors. The modules and third-party component notices are recorded under licenses/Qt. Corresponding Qt sources: https://download.qt.io/archive/qt/6.9/6.9.3/submodules/
+
+OpenSSL 3.6.5 is distributed under the Apache License 2.0. Its license is included. Corresponding OpenSSL source: https://github.com/openssl/openssl/releases/tag/openssl-3.6.5
+
+Windows runtime files are provided by Microsoft. DeskSkim runs from the extracted folder.

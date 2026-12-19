@@ -1,0 +1,240 @@
+--- a/src/lib/base/EventTypes.h
++++ b/src/lib/base/EventTypes.h
+@@ -151,6 +151,7 @@
+   */
+   ServerLockCursorToComputer,
+   ServerCaptureRegion,
++  ServerAdjustMicrophone,
+ 
+   /// This event is sent when the computer has been switched to a client.
+   ServerComputerSwitched,
+--- a/src/lib/server/InputFilter.h
++++ b/src/lib/server/InputFilter.h
+@@ -139,6 +139,20 @@
+     IEventQueue *m_events;
+   };
+ 
++  class MicrophoneAction : public Action
++  {
++  public:
++    enum class Mode { Follow, FixCurrent, Pause, Off };
++    MicrophoneAction(IEventQueue *events, Mode mode) : m_events(events), m_mode(mode) {}
++    Action *clone() const override { return new MicrophoneAction(*this); }
++    std::string format() const override;
++    void perform(const Event &event) override;
++
++  private:
++    IEventQueue *m_events;
++    Mode m_mode;
++  };
++
+   // LockCursorToComputerAction
+   class LockCursorToComputerAction : public Action
+   {
+--- a/src/lib/server/InputFilter.cpp
++++ b/src/lib/server/InputFilter.cpp
+@@ -204,6 +204,19 @@
+ {
+   m_events->addEvent(Event(EventTypes::ServerCaptureRegion, event.getTarget(), nullptr,
+                            Event::EventFlags::DeliverImmediately));
++}
++
++std::string InputFilter::MicrophoneAction::format() const
++{
++  static constexpr const char *modes[] = {"follow", "fixCurrent", "pause", "off"};
++  return std::string("microphone(") + modes[static_cast<int>(m_mode)] + ")";
++}
++
++void InputFilter::MicrophoneAction::perform(const Event &event)
++{
++  Event change(EventTypes::ServerAdjustMicrophone, event.getTarget(), nullptr, Event::EventFlags::DeliverImmediately);
++  change.setDataObject(new Server::MicrophoneInfo(m_mode));
++  m_events->addEvent(std::move(change));
+ }
+ 
+ InputFilter::LockCursorToComputerAction::LockCursorToComputerAction(IEventQueue *events, Mode mode)
+--- a/src/lib/server/Config.cpp
++++ b/src/lib/server/Config.cpp
+@@ -885,6 +885,16 @@
+     action = new InputFilter::CaptureRegionAction(m_events);
+   }
+ 
++  else if (name == "microphone") {
++    using Mode = InputFilter::MicrophoneAction::Mode;
++    static const std::map<std::string, Mode> modes{{"follow", Mode::Follow}, {"fixCurrent", Mode::FixCurrent},
++                                                   {"pause", Mode::Pause}, {"off", Mode::Off}};
++    const auto mode = args.size() == 1 ? modes.find(args[0]) : modes.end();
++    if (mode == modes.end())
++      throw ServerConfigReadException(s, "syntax for action: microphone({follow|fixCurrent|pause|off})");
++    action = new InputFilter::MicrophoneAction(m_events, mode->second);
++  }
++
+   else if (name == "lockCursorToScreen") {
+     if (args.size() > 1) {
+       throw ServerConfigReadException(s, "syntax for action: lockCursorToScreen([{off|on|toggle}])");
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -172,6 +172,12 @@
+   {
+     return m_inputSessions.containsGeneration(generation);
+   }
++
++  struct MicrophoneInfo : EventData
++  {
++    explicit MicrophoneInfo(InputFilter::MicrophoneAction::Mode requested) : mode(requested) {}
++    InputFilter::MicrophoneAction::Mode mode;
++  };
+ 
+   bool clipboardExtensionRequested() const { return m_clipboardExtensionRequested; }
+   bool clipboardExtensionAllowed() const { return m_enableClipboard && m_maximumClipboardSize > 0; }
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -120,6 +120,11 @@
+     if (m_clientListener)
+       m_clientListener->startCapture();
+   });
++  m_events->addHandler(EventTypes::ServerAdjustMicrophone, m_inputFilter, [this](const auto &event) {
++    const auto *info = static_cast<const MicrophoneInfo *>(event.getDataObject());
++    if (m_clientListener && info)
++      m_clientListener->adjustMicrophone(info->mode);
++  });
+   m_events->addHandler(EventTypes::ServerLockCursorToComputer, m_inputFilter, [this](const auto &e) {
+     handleLockCursorToComputerEvent(e);
+   });
+@@ -177,6 +182,7 @@
+   m_events->removeHandler(PrimaryComputerFakeInputBegin, m_inputFilter);
+   m_events->removeHandler(PrimaryComputerFakeInputEnd, m_inputFilter);
+   m_events->removeHandler(ServerCaptureRegion, m_inputFilter);
++  m_events->removeHandler(ServerAdjustMicrophone, m_inputFilter);
+   m_events->removeHandler(Timer, this);
+   stopSwitch();
+ 
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -64,6 +64,7 @@
+ 
+   void setServer(Server *server);
+   void startCapture();
++  void adjustMicrophone(InputFilter::MicrophoneAction::Mode mode);
+   void cancelCapture();
+   bool capturingArea() const { return m_capture != nullptr; }
+ 
+@@ -138,6 +139,9 @@
+   EventQueueTimer *m_audioTimer = nullptr;
+   std::unique_ptr<deskskim::AudioSender> m_audioSender;
+   bool m_syntheticAudio = false;
++  InputFilter::MicrophoneAction::Mode m_microphoneMode = InputFilter::MicrophoneAction::Mode::Follow;
++  QUuid m_fixedAudioTarget;
++  bool m_captureActive = false;
+ #ifdef Q_OS_WIN
+   std::unique_ptr<deskskim::WinCapture> m_audioCapture;
+ #endif
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -393,19 +393,45 @@
+   return true;
+ }
+ 
++void ClientListener::adjustMicrophone(InputFilter::MicrophoneAction::Mode mode)
++{
++  using Mode = InputFilter::MicrophoneAction::Mode;
++  if (!m_audioSender)
++    return;
++  if (mode == Mode::FixCurrent) {
++    const auto focus = m_server->activeInputGeneration();
++    if (!audioSocket(focus, deskskim::AudioStream::Control) || !audioSocket(focus, deskskim::AudioStream::Media))
++      return;
++    m_fixedAudioTarget = focus;
++  } else {
++    m_fixedAudioTarget = {};
++  }
++  if (mode != Mode::Pause || m_microphoneMode != Mode::Off)
++    m_microphoneMode = mode;
++  updateAudio();
++}
++
+ void ClientListener::updateAudio()
+ {
+   using namespace deskskim;
++  using Mode = InputFilter::MicrophoneAction::Mode;
+   const auto focus = m_server->activeInputGeneration();
+-  auto *media = audioSocket(focus, AudioStream::Media);
+-  const bool online = media && audioSocket(focus, AudioStream::Control);
++  const bool fixed = m_microphoneMode == Mode::FixCurrent;
++  const bool paused = m_microphoneMode == Mode::Pause;
++  const bool sending = !paused && m_microphoneMode != Mode::Off;
++  const auto target = fixed ? m_fixedAudioTarget : focus;
++  auto *media = audioSocket(target, AudioStream::Media);
++  const bool online = sending && media && audioSocket(target, AudioStream::Control);
++  m_captureActive = online || (paused && m_captureActive);
++  const AudioPeer peer{target, online, online};
++  const auto mode = paused ? AudioMode::Paused : fixed ? AudioMode::Fixed : AudioMode::FollowFocus;
+   const auto now = std::chrono::steady_clock::now();
+-  sendAudioCommands(m_audioSender->select({online, AudioMode::FollowFocus, {focus, online, online}, {}}, now));
+-  if (m_syntheticAudio && online)
++  sendAudioCommands(m_audioSender->select({m_captureActive, mode, peer, peer}, now));
++  if (m_syntheticAudio && m_captureActive)
+     m_audioSender->captured(syntheticAudioFrame(m_audioSample), now);
+ #ifdef Q_OS_WIN
+   if (m_audioCapture) {
+-    m_audioCapture->enable(online);
++    m_audioCapture->enable(m_captureActive);
+     for (auto &packet : m_audioCapture->take())
+       m_audioSender->captured(std::move(packet.samples), packet.capturedAt);
+   }
+--- a/src/unittests/server/ServerConfigTests.h
++++ b/src/unittests/server/ServerConfigTests.h
+@@ -11,6 +11,7 @@
+   Q_OBJECT
+ private Q_SLOTS:
+   void equalityCheck();
++  void microphoneHotkeyDeliversTypedMode();
+   void equalityCheck_diff_options();
+   void equalityCheck_diff_alias();
+   void equalityCheck_diff_filters();
+--- a/src/unittests/server/ServerConfigTests.cpp
++++ b/src/unittests/server/ServerConfigTests.cpp
+@@ -8,6 +8,10 @@
+ #include "ServerConfigTests.h"
+ 
+ #include "server/Config.h"
++#include "server/Server.h"
++#include "../deskflow/MockEventQueue.h"
++
++#include <optional>
+ 
+ class OnlySystemFilter : public InputFilter::Condition
+ {
+@@ -161,4 +165,32 @@
+   QVERIFY(a != b);
+ }
+ 
++void ServerConfigTests::microphoneHotkeyDeliversTypedMode()
++{
++  using Mode = InputFilter::MicrophoneAction::Mode;
++  class MicrophoneEvents : public MockEventQueue
++  {
++  public:
++    void addEvent(Event &&event) override
++    {
++      type = event.getType();
++      flags = event.getFlags();
++      if (const auto *info = dynamic_cast<const Server::MicrophoneInfo *>(event.getDataObject()))
++        requested = info->mode;
++      Event::deleteData(event);
++    }
++    EventTypes type = EventTypes::Unknown;
++    Event::Flags flags = Event::EventFlags::NoFlags;
++    std::optional<Mode> requested;
++  };
++  for (const auto expected : {Mode::Follow, Mode::FixCurrent, Mode::Pause, Mode::Off}) {
++    MicrophoneEvents events;
++    InputFilter::MicrophoneAction action(&events, expected);
++    action.perform(Event(EventTypes::System));
++    QCOMPARE(events.type, EventTypes::ServerAdjustMicrophone);
++    QVERIFY(events.flags & Event::EventFlags::DeliverImmediately);
++    QVERIFY(events.requested == expected);
++  }
++}
++
+ QTEST_MAIN(ServerConfigTests)

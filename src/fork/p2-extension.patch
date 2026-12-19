@@ -1,0 +1,813 @@
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -25,6 +25,7 @@
+ #include "deskflow/ProtocolUtil.h"
+ #include "deskflow/StreamChunker.h"
+ #include "deskflow/ipc/CoreIpc.h"
++#include "net/ExtensionProtocol.h"
+ #include "net/IDataSocket.h"
+ #include "net/ISocketFactory.h"
+ #include "net/SecureSocket.h"
+@@ -174,6 +175,7 @@
+     saveRelativeRestorePosition();
+   }
+   sendEvent(EventTypes::ClientConnected);
++  openExtension();
+ }
+
+ bool Client::isConnected() const
+@@ -498,6 +500,98 @@
+   return m_server != nullptr;
+ }
+
++void Client::openExtension()
++{
++  if (!m_useSecureNetwork || !Settings::value(Settings::Security::ExtensionChannel).toBool() || m_extensionSocket)
++    return;
++
++  auto *filter = dynamic_cast<PacketStreamFilter *>(m_stream);
++  const auto *input = filter ? dynamic_cast<const SecureSocket *>(filter->getStream()) : nullptr;
++  if (!input || input->inputAssociationToken().isEmpty())
++    return;
++
++  using enum EventTypes;
++  try {
++    m_extensionSocket = m_socketFactory->create(
++        ARCH->getAddrFamily(m_serverAddress.getAddress()), SecurityLevel::PeerAuth
++    );
++    auto *socket = dynamic_cast<SecureSocket *>(m_extensionSocket);
++    if (!socket || !socket->requestExtension()) {
++      closeExtension("unsupported");
++      return;
++    }
++    bindNetworkInterface(socket);
++    auto *target = socket->getEventTarget();
++    m_events->addHandler(DataSocketSecureConnected, target, [this, socket, input](const auto &) {
++      if (!socket->extensionSelected() || socket->verifiedPeer() != input->verifiedPeer()) {
++        closeExtension("identity or protocol mismatch");
++        return;
++      }
++      const auto frame = deskflow::extension::offer(input->inputAssociationToken());
++      socket->write(frame.constData(), frame.size());
++    });
++    m_events->addHandler(StreamInputReady, target, [this](const auto &) { readExtension(); });
++    m_events->addHandler(DataSocketConnectionFailed, target, [this](const auto &event) {
++      delete static_cast<IDataSocket::ConnectionFailedInfo *>(event.getData());
++      closeExtension("unavailable");
++    });
++    for (const auto type : {SocketDisconnected, StreamInputShutdown,
++                            StreamOutputShutdown, StreamOutputError})
++      m_events->addHandler(type, target, [this](const auto &) { closeExtension("unavailable"); });
++
++    m_extensionTimer = m_events->newOneShotTimer(5.0, nullptr);
++    m_events->addHandler(Timer, m_extensionTimer, [this](const auto &) { closeExtension("timed out"); });
++    socket->connect(m_serverAddress);
++  } catch (const BaseException &) {
++    closeExtension("unavailable");
++  }
++}
++
++void Client::readExtension()
++{
++  namespace ext = deskflow::extension;
++  const auto size = m_extensionSocket->getSize();
++  if (m_extensionAuthorized || size > ext::ReplySize) {
++    closeExtension("unexpected data");
++    return;
++  }
++  if (size < ext::ReplySize)
++    return;
++
++  QByteArray frame(ext::ReplySize, Qt::Uninitialized);
++  if (m_extensionSocket->read(frame.data(), frame.size()) != frame.size() || !ext::acceptedReply(frame)) {
++    const auto incompatible = frame.startsWith("DSKR") && frame[4] == static_cast<char>(ext::Status::Incompatible);
++    closeExtension(incompatible ? "protocol mismatch" : "authorization refused");
++    return;
++  }
++
++  m_events->removeHandlers(m_extensionTimer);
++  m_events->deleteTimer(m_extensionTimer);
++  m_extensionTimer = nullptr;
++  m_extensionAuthorized = true;
++  ipcSendToClient("extensionChannel", "authorized");
++  LOG_INFO("extension channel authorized");
++}
++
++void Client::closeExtension(const char *reason)
++{
++  if (m_extensionTimer) {
++    m_events->removeHandlers(m_extensionTimer);
++    m_events->deleteTimer(m_extensionTimer);
++    m_extensionTimer = nullptr;
++  }
++  if (m_extensionSocket) {
++    m_events->removeHandlers(m_extensionSocket->getEventTarget());
++    delete m_extensionSocket;
++    m_extensionSocket = nullptr;
++  }
++  m_extensionAuthorized = false;
++  if (reason) {
++    ipcSendToClient("extensionChannel", QString::fromLatin1(reason));
++    LOG_INFO("extension channel %s", reason);
++  }
++}
++
+ void Client::setupTimer()
+ {
+   assert(m_timer == nullptr);
+@@ -562,6 +656,7 @@
+
+ void Client::cleanupStream()
+ {
++  closeExtension();
+   delete m_stream;
+   m_stream = nullptr;
+ }
+--- a/src/lib/client/Client.h
++++ b/src/lib/client/Client.h
+@@ -200,6 +200,10 @@
+   bool setupComputer(int16_t protocolMinor);
+   void setupTimer();
+   void cleanup();
++  void openExtension();
++  void readExtension();
++  void closeExtension(const char *reason = nullptr);
++
+   void cleanupConnecting();
+   void cleanupConnection();
+   void cleanupComputer();
+@@ -224,6 +228,9 @@
+   NetworkAddress m_serverAddress;
+   ISocketFactory *m_socketFactory = nullptr;
+   deskflow::Computer *m_computer = nullptr;
++  IDataSocket *m_extensionSocket = nullptr;
++  EventQueueTimer *m_extensionTimer = nullptr;
++  bool m_extensionAuthorized = false;
+   deskflow::IStream *m_stream = nullptr;
+   EventQueueTimer *m_timer = nullptr;
+   ServerProxy *m_server = nullptr;
+--- a/src/lib/common/Settings.h
++++ b/src/lib/common/Settings.h
+@@ -99,6 +99,7 @@
+     inline static const auto Certificate = QStringLiteral("security/certificate");
+     inline static const auto KeySize = QStringLiteral("security/keySize");
+     inline static const auto TlsEnabled = QStringLiteral("security/tlsEnabled");
++    inline static const auto ExtensionChannel = QStringLiteral("security/extensionChannel");
+   };
+   struct Server
+   {
+@@ -315,6 +316,7 @@
+     , Gui::ShowVersionInTitle
+     , Gui::IgnoreMissingKeyboardLayouts
+     , Security::Certificate
++    , Security::ExtensionChannel
+     , Security::CheckPeers
+     , Security::KeySize
+     , Security::TlsEnabled
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -78,6 +78,7 @@
+       m_actionTrayQuit{new QAction(this)},
+       m_actionRestore{new QAction(this)},
+       m_actionSettings{new QAction(this)},
++      m_actionExtensionChannel{new QAction(this)},
+       m_actionRevokeTrust{new QAction(this)},
+       m_actionStartCore{new QAction(this)},
+       m_actionRestartCore{new QAction(this)},
+@@ -109,6 +110,8 @@
+   m_actionTrayQuit->setIcon(QIcon::fromTheme("application-exit"));
+   m_actionTrayQuit->setMenuRole(QAction::NoRole);
+
++  m_actionExtensionChannel->setCheckable(true);
++  m_actionExtensionChannel->setChecked(Settings::value(Settings::Security::ExtensionChannel).toBool());
+   m_actionSettings->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
+   m_actionSettings->setMenuRole(QAction::PreferencesRole);
+   m_actionSettings->setShortcut(QKeySequence::Preferences);
+@@ -267,6 +270,11 @@
+   connect(m_actionTrayQuit, &QAction::triggered, this, &MainWindow::close);
+   connect(m_actionRestore, &QAction::triggered, this, &MainWindow::showAndActivate);
+   connect(m_actionSettings, &QAction::triggered, this, &MainWindow::openSettings);
++  connect(m_actionExtensionChannel, &QAction::toggled, this, [this](bool enabled) {
++    Settings::setValue(Settings::Security::ExtensionChannel, enabled);
++    if (m_coreProcess.isStarted())
++      m_coreProcess.restart();
++  });
+   connect(m_actionRevokeTrust, &QAction::triggered, this, &MainWindow::revokeTrust);
+   connect(m_actionStartCore, &QAction::triggered, this, &MainWindow::startCore);
+   connect(m_actionRestartCore, &QAction::triggered, this, &MainWindow::resetCore);
+@@ -645,6 +653,7 @@
+   m_menuFile->addAction(m_actionQuit);
+
+   m_menuEdit->addAction(m_actionSettings);
++  m_menuEdit->addAction(m_actionExtensionChannel);
+   m_menuEdit->addAction(m_actionRevokeTrust);
+   m_menuEdit->addAction(tr("图片剪贴板…"), this, [this] {
+     const QString program = QCoreApplication::applicationDirPath() + QStringLiteral("/deskskim-clipboard")
+@@ -1088,6 +1097,7 @@
+   //: %1 will be the replaced with the appname
+   m_actionRestore->setText(tr("&Open %1").arg(kAppName));
+   m_actionSettings->setText(tr("&Preferences"));
++  m_actionExtensionChannel->setText(tr("Enable authenticated extension channel"));
+   m_actionRevokeTrust->setText(tr("Revoke device trust…"));
+   m_actionStartCore->setText(tr("&Start"));
+   m_actionRestartCore->setText(tr("Rest&art"));
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -199,6 +199,7 @@
+   QAction *m_actionTrayQuit = nullptr;
+   QAction *m_actionRestore = nullptr;
+   QAction *m_actionSettings = nullptr;
++  QAction *m_actionExtensionChannel = nullptr;
+   QAction *m_actionRevokeTrust = nullptr;
+   QAction *m_actionStartCore = nullptr;
+   QAction *m_actionRestartCore = nullptr;
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -674,6 +674,8 @@
+     Q_EMIT retryIn(args.toInt());
+   } else if (command == "inputSessionGenerations") {
+     qDebug().noquote() << "Authenticated input session generations:" << args;
++  } else if (command == "extensionChannel") {
++    Q_EMIT logLine(tr("Extension channel: %1").arg(args));
+   } else if (command == "peerFingerprint") {
+     Q_EMIT peerFingerprint(args);
+   } else if (command == "missingKeyboardLayouts") {
+--- a/src/lib/net/CMakeLists.txt
++++ b/src/lib/net/CMakeLists.txt
+@@ -14,6 +14,7 @@
+ find_package(OpenSSL ${REQUIRED_OPENSSL_VERSION} REQUIRED COMPONENTS SSL Crypto)
+
+ add_library(net STATIC
++  ExtensionProtocol.h
+   Fingerprint.cpp
+   Fingerprint.h
+   FingerprintDatabase.cpp
+diff --git a/src/lib/net/ExtensionProtocol.h b/src/lib/net/ExtensionProtocol.h
+new file mode 100644
+--- /dev/null
++++ b/src/lib/net/ExtensionProtocol.h
+@@ -0,0 +1,71 @@
++/*
++ * DeskSkim -- mouse and keyboard sharing utility
++ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++ */
++
++#pragma once
++
++#include <QByteArray>
++#include <QtEndian>
++#include <QUuid>
++
++namespace deskflow::extension {
++
++bool sameToken(const QByteArray &left, const QByteArray &right);
++
++inline constexpr char Alpn[] = "deskskim-ext";
++inline constexpr char ExportLabel[] = "EXPORTER-DeskSkim-input-association-v1";
++inline constexpr qsizetype TokenSize = 32;
++inline constexpr qsizetype OfferSize = 46;
++inline constexpr qsizetype ReplySize = 31;
++inline constexpr quint32 MaxPayload = 32 * 1024 * 1024;
++inline constexpr quint8 ProtocolMajor = 1;
++inline constexpr quint8 ProtocolMinor = 0;
++
++enum class Status : quint8
++{
++  Accepted,
++  Incompatible,
++  Unauthorized,
++  Invalid
++};
++
++inline QByteArray offer(const QByteArray &token, quint32 capabilities = 0, quint32 limit = MaxPayload)
++{
++  if (token.size() != TokenSize)
++    return {};
++  QByteArray frame("DSKE", 4);
++  frame.append(ProtocolMajor);
++  frame.append(ProtocolMinor);
++  const auto flags = qToBigEndian(capabilities);
++  const auto maximum = qToBigEndian(limit);
++  frame.append(reinterpret_cast<const char *>(&flags), sizeof(flags));
++  frame.append(reinterpret_cast<const char *>(&maximum), sizeof(maximum));
++  return frame.append(token);
++}
++
++inline bool validOffer(const QByteArray &frame)
++{
++  return frame.size() == OfferSize && frame.startsWith("DSKE") &&
++         qFromBigEndian<quint32>(frame.constData() + 10) <= MaxPayload;
++}
++
++inline QByteArray reply(Status status, const QUuid &generation)
++{
++  QByteArray frame("DSKR", 4);
++  frame.append(static_cast<quint8>(status));
++  frame.append(ProtocolMajor);
++  frame.append(ProtocolMinor);
++  frame.append(generation.toRfc4122());
++  // This release negotiates the authenticated control channel only.
++  return frame.append(8, '\0');
++}
++
++inline bool acceptedReply(const QByteArray &frame)
++{
++  return frame.size() == ReplySize && frame.startsWith("DSKR") &&
++         frame[4] == static_cast<char>(Status::Accepted) && frame[5] == ProtocolMajor &&
++         !QUuid::fromRfc4122(frame.mid(7, 16)).isNull() && frame.last(8) == QByteArray(8, '\0');
++}
++
++}
+--- a/src/lib/net/SecureSocket.cpp
++++ b/src/lib/net/SecureSocket.cpp
+@@ -14,6 +14,7 @@
+ #include "common/Settings.h"
+ #include "deskflow/ipc/CoreIpc.h"
+ #include "mt/Lock.h"
++#include "net/ExtensionProtocol.h"
+ #include "net/FingerprintDatabase.h"
+ #include "net/TCPSocket.h"
+ #include "net/TSocketMultiplexerMethodJob.h"
+@@ -360,12 +361,74 @@
+     SslLogger::logError();
+   }
+
++  if (server && m_securityLevel == SecurityLevel::PeerAuth &&
++      Settings::value(Settings::Security::ExtensionChannel).toBool()) {
++    SSL_CTX_set_alpn_select_cb(
++        m_ssl->m_context,
++        [](SSL *, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
++           unsigned int remaining, void *) {
++          while (remaining) {
++            const auto size = *in++;
++            --remaining;
++            if (!size || size > remaining)
++              return SSL_TLSEXT_ERR_ALERT_FATAL;
++            if (size == sizeof(deskflow::extension::Alpn) - 1 &&
++                std::memcmp(in, deskflow::extension::Alpn, size) == 0) {
++              *out = in;
++              *outlen = size;
++              return SSL_TLSEXT_ERR_OK;
++            }
++            in += size;
++            remaining -= size;
++          }
++          return SSL_TLSEXT_ERR_NOACK;
++        },
++        nullptr
++    );
++  }
++
+   if (m_securityLevel == SecurityLevel::PeerAuth) {
+     // We want to ask for peer certificate, but not verify it. If we don't ask for peer
+     // certificate, e.g. client won't send it.
+     SSL_CTX_set_verify(m_ssl->m_context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+     SSL_CTX_set_cert_verify_callback(m_ssl->m_context, verifyIgnoreCertCallback, nullptr);
+   }
++}
++
++bool SecureSocket::requestExtension()
++{
++  if (!m_ssl || !m_ssl->m_context || m_securityLevel != SecurityLevel::PeerAuth)
++    return false;
++
++  QByteArray protocols(1, sizeof(deskflow::extension::Alpn) - 1);
++  protocols.append(deskflow::extension::Alpn);
++  m_extensionRequested = SSL_CTX_set_alpn_protos(
++      m_ssl->m_context, reinterpret_cast<const unsigned char *>(protocols.constData()), protocols.size()
++  ) == 0;
++  return m_extensionRequested;
++}
++
++bool SecureSocket::verifyChannel(bool server)
++{
++  const unsigned char *data = nullptr;
++  unsigned int length = 0;
++  SSL_get0_alpn_selected(m_ssl->m_ssl, &data, &length);
++  m_extensionSelected = length == sizeof(deskflow::extension::Alpn) - 1 &&
++                        std::memcmp(data, deskflow::extension::Alpn, length) == 0;
++  if (!server && m_extensionRequested && !m_extensionSelected)
++    return false;
++
++  if (!m_extensionSelected && m_verifiedPeer.isValid() &&
++      Settings::value(Settings::Security::ExtensionChannel).toBool()) {
++    m_inputAssociationToken.resize(deskflow::extension::TokenSize);
++    constexpr auto label = deskflow::extension::ExportLabel;
++    if (SSL_export_keying_material(
++            m_ssl->m_ssl, reinterpret_cast<unsigned char *>(m_inputAssociationToken.data()),
++            m_inputAssociationToken.size(), label, sizeof(deskflow::extension::ExportLabel) - 1, nullptr, 0, 0
++        ) != 1)
++      m_inputAssociationToken.clear();
++  }
++  return true;
+ }
+
+ void SecureSocket::createSSL()
+@@ -430,12 +493,14 @@
+
+   // If not fatal and no retry, state is good
+   if (retry == 0) {
+-    if (m_securityLevel == SecurityLevel::PeerAuth && !verifyCertFingerprint(Settings::tlsTrustedClientsDb())) {
++    if (!verifyChannel(true) ||
++        (m_securityLevel == SecurityLevel::PeerAuth && !verifyCertFingerprint(Settings::tlsTrustedClientsDb()))) {
+       retry = 0;
+       disconnect();
+       return -1; // Fail
+     }
+     m_secureReady = true;
++    verifyChannel(true);
+     LOG_INFO("accepted secure socket");
+     SslLogger::logSecureCipherInfo(m_ssl->m_ssl);
+     SslLogger::logSecureConnectInfo(m_ssl->m_ssl);
+@@ -493,7 +558,8 @@
+   retry = 0;
+   // No error, set ready, process and return ok
+   m_secureReady = true;
+-  if (verifyCertFingerprint(Settings::tlsTrustedServersDb())) {
++  if (verifyChannel(false) && verifyCertFingerprint(Settings::tlsTrustedServersDb())) {
++    verifyChannel(false);
+     LOG_INFO("connected to secure socket");
+     if (!showCertificate()) {
+       disconnect();
+@@ -633,7 +699,8 @@
+   if (!db.isTrusted(sha256)) {
+     const auto fingerprint = deskflow::formatSSLFingerprint(sha256.data, false);
+     LOG_WARN("fingerprint does not match trusted fingerprint");
+-    ipcSendToClient("peerFingerprint", fingerprint);
++    if (!m_extensionSelected && !m_extensionRequested)
++      ipcSendToClient("peerFingerprint", fingerprint);
+     return false;
+   }
+
+--- a/src/lib/net/SecureSocket.h
++++ b/src/lib/net/SecureSocket.h
+@@ -69,6 +69,17 @@
+   void initSsl(bool server);
+   bool loadCertificate(const QString &filename);
+
++  bool requestExtension();
++  bool extensionSelected() const
++  {
++    return m_extensionSelected;
++  }
++
++  const QByteArray &inputAssociationToken() const
++  {
++    return m_inputAssociationToken;
++  }
++
+   // Read only after the secure accept event has handed off the connection.
+   const Fingerprint &verifiedPeer() const
+   {
+@@ -82,6 +93,7 @@
+   void freeSSL();
+   int secureAccept(int s);
+   int secureConnect(int s);
++  bool verifyChannel(bool server);
+   bool showCertificate() const;
+   void checkResult(int n, int &retry);
+   void disconnect();
+@@ -100,6 +112,9 @@
+   std::mutex ssl_mutex_;
+
+   std::unique_ptr<Ssl> m_ssl;
++  bool m_extensionRequested = false;
++  bool m_extensionSelected = false;
++  QByteArray m_inputAssociationToken;
+   Fingerprint m_verifiedPeer;
+   bool m_secureReady = false;
+   bool m_fatal = false;
+--- a/src/lib/net/SecureUtils.cpp
++++ b/src/lib/net/SecureUtils.cpp
+@@ -5,10 +5,12 @@
+  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
+  */
+
++#include "ExtensionProtocol.h"
+ #include "SecureUtils.h"
+
+ #include "base/FinalAction.h"
+
++#include <openssl/crypto.h>
+ #include <openssl/evp.h>
+ #include <openssl/pem.h>
+ #include <openssl/x509.h>
+@@ -18,6 +20,12 @@
+ #include <algorithm>
+ #include <filesystem>
+ #include <stdexcept>
++
++bool deskflow::extension::sameToken(const QByteArray &left, const QByteArray &right)
++{
++  return left.size() == TokenSize && right.size() == TokenSize &&
++         CRYPTO_memcmp(left.constData(), right.constData(), TokenSize) == 0;
++}
+
+ namespace deskflow {
+
+--- a/src/lib/server/CMakeLists.txt
++++ b/src/lib/server/CMakeLists.txt
+@@ -41,7 +41,7 @@
+   Server.h
+ )
+
+-target_link_libraries(server PUBLIC common)
++target_link_libraries(server PUBLIC common PRIVATE net)
+
+ if(UNIX)
+   target_link_libraries(server PUBLIC app)
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -13,9 +13,11 @@
+ #include "base/IEventQueue.h"
+ #include "base/Log.h"
+ #include "deskflow/PacketStreamFilter.h"
++#include "net/ExtensionProtocol.h"
+ #include "net/IDataSocket.h"
+ #include "net/IListenSocket.h"
+ #include "net/ISocketFactory.h"
++#include "net/SecureSocket.h"
+ #include "net/SocketException.h"
+ #include "server/ClientProxy.h"
+ #include "server/ClientProxyUnknown.h"
+@@ -91,6 +93,9 @@
+   using enum EventTypes;
+   LOG_VERBOSE("stop listening for clients");
+
++  while (!m_extensions.empty())
++    closeExtension(m_extensions.begin()->first);
++
+   // discard already connected clients
+   for (auto index = m_newClients.begin(); index != m_newClients.end(); ++index) {
+     ClientProxyUnknown *client = *index;
+@@ -155,6 +160,11 @@
+
+ void ClientListener::handleClientAccepted(IDataSocket *socket)
+ {
++  if (auto *secure = dynamic_cast<SecureSocket *>(socket); secure && secure->extensionSelected()) {
++    acceptExtension(secure);
++    return;
++  }
++
+   LOG_INFO("accepted client connection");
+
+   // filter socket messages, including a packetizing filter
+@@ -183,6 +193,72 @@
+   });
+ }
+
++void ClientListener::acceptExtension(SecureSocket *socket)
++{
++  if (!m_server || !socket->verifiedPeer().isValid() || m_extensions.size() >= 16) {
++    removeClientSocket(socket);
++    return;
++  }
++
++  using enum EventTypes;
++  auto *timer = m_events->newTimer(1.0, nullptr);
++  m_extensions.emplace(socket, Extension{timer, QDeadlineTimer(3500), {}, false});
++  for (const auto type : {SocketDisconnected, StreamInputShutdown, StreamOutputShutdown, StreamOutputError})
++    m_events->addHandler(type, socket->getEventTarget(), [this, socket](const auto &) { closeExtension(socket); });
++  m_events->addHandler(StreamInputReady, socket->getEventTarget(), [this, socket](const auto &) { readExtension(socket); });
++  m_events->addHandler(Timer, timer, [this, socket](const auto &) {
++    const auto &channel = m_extensions.at(socket);
++    if (channel.generation.isNull() ? channel.deadline.hasExpired() :
++                                      !m_server->hasInputGeneration(channel.generation))
++      closeExtension(socket);
++  });
++  if (socket->isReady())
++    readExtension(socket);
++}
++
++void ClientListener::readExtension(SecureSocket *socket)
++{
++  namespace ext = deskflow::extension;
++  auto &channel = m_extensions.at(socket);
++  const auto size = socket->getSize();
++  if (channel.replied || size > ext::OfferSize || channel.deadline.hasExpired()) {
++    closeExtension(socket);
++    return;
++  }
++  if (size < ext::OfferSize)
++    return;
++
++  QByteArray request(ext::OfferSize, Qt::Uninitialized);
++  if (socket->read(request.data(), request.size()) != request.size()) {
++    closeExtension(socket);
++    return;
++  }
++
++  auto status = ext::Status::Invalid;
++  if (ext::validOffer(request)) {
++    status = ext::Status::Incompatible;
++    if (request[4] == ext::ProtocolMajor) {
++      channel.generation = m_server->claimExtension(socket->verifiedPeer().data, request.last(ext::TokenSize));
++      status = channel.generation.isNull() ? ext::Status::Unauthorized : ext::Status::Accepted;
++    }
++  }
++  channel.replied = true;
++  const auto response = ext::reply(status, channel.generation);
++  socket->write(response.constData(), response.size());
++  LOG_INFO("extension channel %s", status == ext::Status::Accepted ? "authorized" : "refused");
++}
++
++void ClientListener::closeExtension(SecureSocket *socket)
++{
++  const auto channel = m_extensions.find(socket);
++  if (channel == m_extensions.end())
++    return;
++  m_events->removeHandlers(channel->second.timer);
++  m_events->deleteTimer(channel->second.timer);
++  m_extensions.erase(channel);
++  removeClientSocket(socket);
++}
++
+ void ClientListener::handleUnknownClient(ClientProxyUnknown *unknownClient)
+ {
+   // we should have the client in our new client list
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -11,7 +11,11 @@
+ #include "net/SecurityLevel.h"
+ #include "server/Config.h"
+
++#include <QDeadlineTimer>
++#include <QUuid>
++
+ #include <deque>
++#include <map>
+ #include <memory>
+ #include <set>
+
+@@ -22,6 +26,8 @@
+ class ISocketFactory;
+ class Server;
+ class IEventQueue;
++class SecureSocket;
++class EventQueueTimer;
+ class IDataSocket;
+
+ class ClientListener
+@@ -71,6 +77,10 @@
+   void handleUnknownClient(ClientProxyUnknown *unknownClient);
+   void handleClientDisconnected(ClientProxy *client);
+
++  void acceptExtension(SecureSocket *socket);
++  void readExtension(SecureSocket *socket);
++  void closeExtension(SecureSocket *socket);
++
+   void removeClientSocket(IDataSocket *socket);
+   void cleanupListenSocket();
+   void cleanupClientSockets();
+@@ -90,6 +100,14 @@
+   Server *m_server = nullptr;
+   IEventQueue *m_events;
+   SecurityLevel m_securityLevel;
++  struct Extension
++  {
++    EventQueueTimer *timer;
++    QDeadlineTimer deadline;
++    QUuid generation;
++    bool replied = false;
++  };
++  std::map<SecureSocket *, Extension> m_extensions;
+   ClientSockets m_clientSockets;
+   NetworkAddress m_address;
+ };
+--- a/src/lib/server/InputSessions.h
++++ b/src/lib/server/InputSessions.h
+@@ -6,6 +6,9 @@
+ #pragma once
+
+ #include <QByteArray>
++#include "net/ExtensionProtocol.h"
++
++#include <QDeadlineTimer>
+ #include <QHash>
+ #include <QUuid>
+
+@@ -17,7 +20,7 @@
+ {
+ public:
+   // Only the input event thread owns this registry.
+-  bool admit(const void *connection, const QByteArray &verifiedFingerprint)
++  bool admit(const void *connection, const QByteArray &verifiedFingerprint, const QByteArray &associationToken = {})
+   {
+     if (!connection || verifiedFingerprint.size() != 32 || m_sessions.contains(connection))
+       return false;
+@@ -27,8 +30,34 @@
+         return false;
+     }
+
+-    m_sessions.insert(connection, {verifiedFingerprint, QUuid::createUuid()});
++    m_sessions.insert(connection, {verifiedFingerprint, QUuid::createUuid(), associationToken, QDeadlineTimer(45000)});
+     return true;
++  }
++
++  QUuid claimExtension(const QByteArray &fingerprint, const QByteArray &token)
++  {
++    if (fingerprint.size() != 32 || token.size() != 32)
++      return {};
++    for (auto &session : m_sessions) {
++      if (session.fingerprint != fingerprint || session.token.size() != token.size() ||
++          session.expires.hasExpired())
++        continue;
++      if (!extension::sameToken(session.token, token))
++        return {};
++      session.token.fill('\0');
++      session.token.clear();
++      return session.generation;
++    }
++    return {};
++  }
++
++  bool containsGeneration(const QUuid &generation) const
++  {
++    for (const auto &session : m_sessions) {
++      if (session.generation == generation)
++        return true;
++    }
++    return false;
+   }
+
+   void remove(const void *connection)
+@@ -47,6 +76,8 @@
+   {
+     QByteArray fingerprint;
+     QUuid generation;
++    QByteArray token;
++    QDeadlineTimer expires;
+   };
+
+   QHash<const void *, Session> m_sessions;
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -1909,7 +1909,8 @@
+     stream = filter->getStream();
+
+   if (const auto *secure = dynamic_cast<const SecureSocket *>(stream);
+-      secure && secure->verifiedPeer().isValid() && !m_inputSessions.admit(client, secure->verifiedPeer().data)) {
++      secure && secure->verifiedPeer().isValid() &&
++      !m_inputSessions.admit(client, secure->verifiedPeer().data, secure->inputAssociationToken())) {
+     LOG_WARN("the authenticated device already has an active input connection");
+     return false;
+   }
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -160,6 +160,15 @@
+   Adds \p client to the server.  The client is adopted and will be
+   destroyed when the client disconnects or is disconnected.
+   */
++  QUuid claimExtension(const QByteArray &fingerprint, const QByteArray &token)
++  {
++    return m_inputSessions.claimExtension(fingerprint, token);
++  }
++  bool hasInputGeneration(const QUuid &generation) const
++  {
++    return m_inputSessions.containsGeneration(generation);
++  }
++
+   void adoptClient(BaseClientProxy *client);
+
+   //! Disconnect clients
+--- a/src/unittests/server/InputSessionTests.cpp
++++ b/src/unittests/server/InputSessionTests.cpp
+@@ -4,6 +4,8 @@
+  */
+
+ #include "server/InputSessions.h"
++
++#include "net/ExtensionProtocol.h"
+
+ #include <QTest>
+
+@@ -38,6 +40,29 @@
+     QVERIFY(!sessions.generation(&duplicate).isNull());
+   }
+
++  void associationIsOneTimeAndCannotCrossReconnect()
++  {
++    using namespace deskflow::extension;
++    deskflow::server::InputSessions sessions;
++    const QByteArray fingerprint(32, 'A');
++    const QByteArray token(TokenSize, 'T');
++    const int connection = 0;
++    QVERIFY(sessions.admit(&connection, fingerprint, token));
++    const auto original = sessions.generation(&connection);
++    QVERIFY(sessions.claimExtension(QByteArray(32, 'B'), token).isNull());
++    QCOMPARE(sessions.claimExtension(fingerprint, token), original);
++    QVERIFY(sessions.claimExtension(fingerprint, token).isNull());
++    sessions.remove(&connection);
++    QVERIFY(!sessions.containsGeneration(original));
++
++    QVERIFY(sessions.admit(&connection, fingerprint, QByteArray(TokenSize, 'U')));
++    QVERIFY(sessions.claimExtension(fingerprint, token).isNull());
++    QVERIFY(validOffer(offer(token)));
++    QVERIFY(!validOffer(offer(token, 0, MaxPayload + 1)));
++    QVERIFY(!acceptedReply(reply(Status::Unauthorized, original)));
++    QVERIFY(acceptedReply(reply(Status::Accepted, original)));
++  }
++
+   void separatePeersStayActive()
+   {
+     deskflow::server::InputSessions sessions;

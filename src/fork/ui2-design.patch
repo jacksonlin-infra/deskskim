@@ -1,0 +1,493 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -140,7 +140,7 @@
+ add_definitions(-DQT_NO_KEYWORDS)
+ 
+ #Find and setup Qt
+-find_package(Qt6 ${REQUIRED_QT_VERSION} REQUIRED COMPONENTS Core Widgets Network)
++find_package(Qt6 ${REQUIRED_QT_VERSION} REQUIRED COMPONENTS Core Widgets Network Svg)
+ if(UNIX AND NOT APPLE)
+     find_package(Qt6 ${REQUIRED_QT_VERSION} REQUIRED COMPONENTS DBus)
+ endif()
+diff --git a/src/lib/gui/CMakeLists.txt b/src/lib/gui/CMakeLists.txt
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -137,6 +137,8 @@
+     product/app-icon.png product/menu-arrow.svg
+     product/switch-off.svg product/switch-on.svg
+     product/switch-off-disabled.svg product/switch-on-disabled.svg
++    product/switch-off-dark.svg product/switch-on-dark.svg
++    product/switch-off-disabled-dark.svg product/switch-on-disabled-dark.svg
+ )
+ 
+ if(WIN32)
+@@ -149,6 +151,7 @@
+     common
+     platform
+     net
++    Qt6::Svg
+     Qt6::Widgets
+ )
+ 
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -87,7 +87,6 @@
+       m_actionRestore{new QAction(this)},
+       m_actionSettings{new QAction(this)},
+       m_actionExtensionChannel{new QAction(this)},
+-      m_actionRevokeTrust{new QAction(this)},
+       m_actionStartCore{new QAction(this)},
+       m_actionRestartCore{new QAction(this)},
+       m_actionStopCore{new QAction(this)},
+@@ -144,6 +143,7 @@
+   QLocalServer::removeServer(m_guiSocketName);
+   m_guiDupeChecker->listen(m_guiSocketName);
+ 
++  ProductView::prepareApplication();
+   setStyleSheet(ProductView::styleSheetForWindow());
+   createMenuBar();
+   setupControls();
+@@ -187,9 +187,8 @@
+   m_product = new ProductView(*this);
+   setCentralWidget(m_product);
+   connect(&m_fileSharingShortcut, &QShortcut::activated, this, [this] {
+-    const auto editors = m_product->findChildren<QKeySequenceEdit *>(QStringLiteral("fileSharingShortcutEdit"));
+-    if (!QApplication::activeModalWidget() &&
+-        std::ranges::none_of(editors, [](const QKeySequenceEdit *editor) { return editor->hasFocus(); }))
++    const auto *focus = QApplication::focusWidget();
++    if (!QApplication::activeModalWidget() && !(focus && focus->objectName() == QStringLiteral("shortcutRecorder")))
+       openFileSharing();
+   });
+   if (m_fileSharingShortcut.setSequence(deskskim::product::fileSharingShortcut()) != FileSharingShortcut::Result::Applied)
+@@ -355,7 +354,6 @@
+     if (m_coreProcess.isStarted())
+       m_coreProcess.restart();
+   });
+-  connect(m_actionRevokeTrust, &QAction::triggered, this, &MainWindow::revokeTrust);
+   connect(m_actionStartCore, &QAction::triggered, this, &MainWindow::startCore);
+   connect(m_actionRestartCore, &QAction::triggered, this, &MainWindow::resetCore);
+   connect(m_actionStopCore, &QAction::triggered, this, &MainWindow::stopCore);
+@@ -844,6 +842,11 @@
+   menuBar->addMenu(m_menuHelp);
+ 
+   setMenuBar(menuBar);
++  if (!menuBar->isNativeMenuBar()) {
++    // The window offers everything itself; only the shortcuts are still needed.
++    menuBar->hide();
++    addActions({m_actionSettings, m_actionQuit, m_actionShowHelp});
++  }
+ }
+ 
+ void MainWindow::setupTrayIcon()
+@@ -1108,55 +1111,31 @@
+   if (m_product) m_product->refresh();
+ }
+ 
+-void MainWindow::revokeTrust()
++bool MainWindow::removeTrust(const Fingerprint &fingerprint)
+ {
+   const auto role = m_coreProcess.mode();
+-  const auto path = trustedFingerprintDatabase();
+-  FingerprintDatabase db;
+-  db.read(path);
+-
+-  const auto title = tr("Revoke device trust");
+-  QStringList entries;
++  if (!FingerprintDatabase::updateTrusted(trustedFingerprintDatabase(), fingerprint, false)) {
++    QMessageBox::warning(this, tr("取消配对"), tr("Could not save the trust change."));
++    return false;
++  }
++  const auto id = QString::fromLatin1(fingerprint.data.toHex());
+   const auto key = role == CoreMode::Server ? "deskskimProduct/pairedClients" : "deskskimProduct/pairedHosts";
+   auto names = Settings::value(key).toMap();
+-  const auto trusted = db.fingerprints();
+-  for (const auto &fingerprint : trusted) {
+-    const auto id = QString::fromLatin1(fingerprint.data.toHex());
+-    const auto name = names.value(id).toString();
+-    entries.append(tr("%1 · %2").arg(entries.size() + 1).arg(name.isEmpty() ? tr("尚未识别的设备") : name));
+-  }
+-
+-  if (entries.isEmpty()) {
+-    QMessageBox::information(this, title, tr("No trusted devices for the current role."));
+-    return;
++  const auto name = names.take(id).toString();
++  Settings::setValue(key, names);
++  m_checkedServers.removeAll(id);
++  m_checkedClients.removeAll(id);
++  if (m_product)
++    m_product->recordEvent("revoked", name);
++  if (m_coreProcess.processState() != deskflow::core::ProcessState::Stopped) {
++    if (role == CoreMode::Server && m_coreProcess.canControlWorkbench())
++      m_coreProcess.sendWorkbenchAction("recheckTrust");
++    else
++      m_coreProcess.stop(); // No authenticated channel to the core: end the session to be safe.
+   }
+-
+-  bool accepted = false;
+-  const auto selected = QInputDialog::getItem(
+-      this, title, role == CoreMode::Server ? tr("选择要移除的设备。只有这台设备会断开。")
+-                                        : tr("选择要移除的主控。当前连接会断开。"), entries, 0, false, &accepted
+-  );
+-  if (!accepted || role != m_coreProcess.mode() || path != trustedFingerprintDatabase())
+-    return;
+-
+-  const auto fingerprint = trusted.at(entries.indexOf(selected));
+-  if (!FingerprintDatabase::updateTrusted(path, fingerprint, false)) {
+-    QMessageBox::warning(this, title, tr("Could not save the trust change."));
+-    return;
+-  }
+-
+-  const auto id = QString::fromLatin1(fingerprint.data.toHex());
+-  const auto name = names.take(id).toString();
+-  Settings::setValue(key, names);
+-  if (m_product) { m_product->recordEvent("revoked", name); m_product->refresh(); }
+-  m_checkedServers.removeAll(QString::fromLatin1(fingerprint.data.toHex()));
+-  m_checkedClients.removeAll(QString::fromLatin1(fingerprint.data.toHex()));
+-  if (m_coreProcess.processState() == deskflow::core::ProcessState::Stopped)
+-    return;
+-  if (role == CoreMode::Server && m_coreProcess.canControlWorkbench())
+-    m_coreProcess.sendWorkbenchAction("recheckTrust");
+-  else
+-    m_coreProcess.stop(); // No authenticated channel to the core: end the session to be safe.
++  if (m_product)
++    m_product->refresh();
++  return true;
+ }
+ 
+ bool MainWindow::maybeHideToTray()
+@@ -1195,14 +1174,6 @@
+   QApplication::quit();
+ }
+ 
+-void MainWindow::showFirstConnectedMessage()
+-{
+-  if (Settings::value(Settings::Gui::ShownFirstConnectedMessage).toBool())
+-    return;
+-  Settings::setValue(Settings::Gui::ShownFirstConnectedMessage, true);
+-  messages::showFirstConnectedMessage(this);
+-}
+-
+ void MainWindow::updateStatus()
+ {
+   using enum ProcessState;
+@@ -1270,8 +1241,6 @@
+   // when the correct TLS version string is detected.
+   if (state != ConnectionState::Connected) {
+     secureSocket(false);
+-  } else if (isVisible()) {
+-    showFirstConnectedMessage();
+   }
+ }
+ 
+@@ -1335,7 +1304,6 @@
+   m_actionRestore->setText(tr("&Open %1").arg(kAppName));
+   m_actionSettings->setText(tr("设置…"));
+   m_actionExtensionChannel->setText(tr("Enable authenticated extension channel"));
+-  m_actionRevokeTrust->setText(tr("Revoke device trust…"));
+   updateModeControlLabels();
+   //: %1 will be the replaced with the appname
+   m_actionAbout->setText(tr("About %1...").arg(kAppName));
+diff --git a/src/lib/gui/MainWindow.h b/src/lib/gui/MainWindow.h
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -132,7 +132,7 @@
+   void setPairingOpen(bool open);
+   void reviewPendingPeer();
+   void confirmPeer(const QString &fingerprint, bool reviewed);
+-  void revokeTrust();
++  bool removeTrust(const Fingerprint &fingerprint);
+   Q_SLOT void handleMissingKeyboardLayouts(const QString &layouts);
+   void closeEvent(QCloseEvent *event) override;
+   bool maybeHideToTray();
+@@ -157,7 +157,6 @@
+   void showConfigureClient();
+   void restoreWindow();
+   void setupControls();
+-  void showFirstConnectedMessage();
+   void updateStatus();
+   void showAndActivate();
+   void showHostNameEditor();
+@@ -236,7 +235,6 @@
+   QAction *m_actionRestore = nullptr;
+   QAction *m_actionSettings = nullptr;
+   QAction *m_actionExtensionChannel = nullptr;
+-  QAction *m_actionRevokeTrust = nullptr;
+   QAction *m_actionStartCore = nullptr;
+   QAction *m_actionRestartCore = nullptr;
+   QAction *m_actionStopCore = nullptr;
+diff --git a/src/lib/gui/dialogs/FingerprintDialog.cpp b/src/lib/gui/dialogs/FingerprintDialog.cpp
+--- a/src/lib/gui/dialogs/FingerprintDialog.cpp
++++ b/src/lib/gui/dialogs/FingerprintDialog.cpp
+@@ -8,7 +8,7 @@
+ 
+ #include "widgets/FingerprintPreview.h"
+ 
+-#include <QFont>
++#include <QHBoxLayout>
+ #include <QLabel>
+ #include <QPushButton>
+ #include <QVBoxLayout>
+@@ -18,86 +18,28 @@
+     const Fingerprint &remoteFingerprint, const QString &peerName, const QString &address
+ )
+     : QDialog(parent),
+-      m_lblHeader{new QLabel(this)},
+-      m_lblFooter{new QLabel(this)},
+-      m_buttonBox{new QDialogButtonBox(QDialogButtonBox::Help, this)}
++      m_buttonBox{new QDialogButtonBox(this)}
+ {
+-  setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Maximum);
+-  m_lblHeader->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
++  if (mode != FingerprintDialogMode::Local) {
++    showCode(mode == FingerprintDialogMode::Server, localFingerprint, remoteFingerprint, peerName, address);
++    return;
++  }
+ 
+-  const bool localMode = mode == FingerprintDialogMode::Local;
+-  const bool isServer = mode == FingerprintDialogMode::Server;
+-
++  setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Maximum);
+   auto layout = new QVBoxLayout();
+-  layout->addWidget(m_lblHeader);
++  auto header = new QLabel(tr("Local computer's fingerprint"), this);
++  header->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
++  layout->addWidget(header);
+   layout->addSpacerItem(new QSpacerItem(0, 10, QSizePolicy::Fixed, QSizePolicy::Fixed));
+-  layout->addLayout(
+-      localMode ? makeLocalLayout(localFingerprint) : makeCompareLayout(localFingerprint, isServer, remoteFingerprint)
+-  );
+-  layout->addWidget(m_lblFooter);
++  layout->addLayout(makeLocalLayout(localFingerprint));
+   layout->addWidget(m_buttonBox);
+   setLayout(layout);
++  setWindowTitle(tr("Local Fingerprints"));
++  setWindowIcon(QIcon::fromTheme("fingerprint"));
+ 
+-  if (localMode) {
+-    setWindowTitle(tr("Local Fingerprints"));
+-    setWindowIcon(QIcon::fromTheme("fingerprint"));
+-
+-    m_lblHeader->setText(tr("Local computer's fingerprint"));
+-
+-    m_buttonBox->addButton(QDialogButtonBox::Ok);
+-    connect(m_buttonBox->button(QDialogButtonBox::Ok), &QPushButton::clicked, this, &QDialog::accept);
+-
+-  } else {
+-    setWindowIcon(QIcon::fromTheme("question"));
+-    m_lblHeader->setAlignment(Qt::AlignHCenter);
+-    m_lblFooter->setAlignment(Qt::AlignHCenter);
+-
+-    const auto code = isServer ? Fingerprint::pairingCode(localFingerprint, remoteFingerprint)
+-                               : Fingerprint::pairingCode(remoteFingerprint, localFingerprint);
+-    setWindowTitle(tr("核对设备"));
+-    auto *peer = new QLabel(this);
+-    peer->setObjectName(QStringLiteral("pairingPeer"));
+-    peer->setTextFormat(Qt::PlainText);
+-    peer->setAlignment(Qt::AlignHCenter);
+-    peer->setWordWrap(true);
+-    if (!peerName.isEmpty())
+-      peer->setText(tr("正在配对的设备 · %1").arg(peerName));
+-    else if (!address.isEmpty())
+-      peer->setText(tr("正在配对的主控地址 · %1").arg(address));
+-    else
+-      peer->setText(tr("这台设备未提供名称，请在它的屏幕上核对配对码。"));
+-    layout->insertWidget(0, peer);
+-    m_localPreview->toggleMode(true);
+-    m_remotePreview->toggleMode(true);
+-    m_localPreview->hide();
+-    m_remotePreview->hide();
+-    m_lblHeader->setText(code.isEmpty() ? tr("无法核对本次连接，请取消并重新连接。") : code);
+-    QFont codeFont = m_lblHeader->font();
+-    codeFont.setPointSize(20);
+-    codeFont.setBold(true);
+-    m_lblHeader->setFont(codeFont);
+-    m_lblFooter->setText(tr("查看另一台电脑。两边的三组字符都相同，才允许连接。"));
+-    m_lblFooter->setWordWrap(true);
+-    m_buttonBox->addButton(QDialogButtonBox::Yes)->setText(tr("一致，允许连接"));
+-    m_buttonBox->button(QDialogButtonBox::Yes)->setEnabled(!code.isEmpty());
+-    m_buttonBox->addButton(QDialogButtonBox::No)->setText(tr("取消"));
+-    m_buttonBox->button(QDialogButtonBox::No)->setFocus();
+-    connect(m_buttonBox->button(QDialogButtonBox::No), &QPushButton::clicked, this, &QDialog::reject);
+-    connect(m_buttonBox->button(QDialogButtonBox::Yes), &QPushButton::clicked, this, &QDialog::accept);
+-  }
+-
+-  if (!localMode) {
+-    auto *details = m_buttonBox->button(QDialogButtonBox::Help);
+-    details->setText(tr("技术详情"));
+-    details->setCheckable(true);
+-    connect(details, &QPushButton::toggled, this, [this](bool show) {
+-      m_localPreview->setVisible(show);
+-      m_remotePreview->setVisible(show);
+-      adjustSize();
+-    });
+-    adjustSize();
+-    return;
+-  }
++  m_buttonBox->addButton(QDialogButtonBox::Help);
++  m_buttonBox->addButton(QDialogButtonBox::Ok);
++  connect(m_buttonBox->button(QDialogButtonBox::Ok), &QPushButton::clicked, this, &QDialog::accept);
+   updateModeButton(false);
+   m_buttonBox->button(QDialogButtonBox::Help)->setCheckable(true);
+   m_buttonBox->button(QDialogButtonBox::Help)->setIcon(QIcon());
+@@ -109,6 +51,76 @@
+   setFixedSize(size());
+ }
+ 
++// Both computers show the same three blocks when nobody sits between them.
++void FingerprintDialog::showCode(
++    bool isServer, const Fingerprint &localFingerprint, const Fingerprint &remoteFingerprint, const QString &peerName,
++    const QString &address
++)
++{
++  const auto code = isServer ? Fingerprint::pairingCode(localFingerprint, remoteFingerprint)
++                             : Fingerprint::pairingCode(remoteFingerprint, localFingerprint);
++  setWindowTitle(tr("核对配对码"));
++  setFixedWidth(470);
++  auto *layout = new QVBoxLayout(this);
++  layout->setContentsMargins(22, 22, 22, 22);
++  layout->setSpacing(14);
++  const auto label = [this](const QString &text, const char *name) {
++    auto *result = new QLabel(text, this);
++    result->setObjectName(QString::fromLatin1(name));
++    result->setTextFormat(Qt::PlainText);
++    result->setWordWrap(true);
++    return result;
++  };
++  layout->addWidget(label(code.isEmpty() ? tr("无法核对这次连接") : tr("两台电脑显示的码一样吗？"), "pageTitle"));
++
++  const auto peer = peerName.isEmpty() ? address : peerName;
++  const auto request = peer.isEmpty() ? tr("一台没有提供名称的设备请求配对。") :
++                       isServer ? tr("%1 请求配对。").arg(peer) : tr("正在与 %1 配对。").arg(peer);
++  auto *description = label(request + (code.isEmpty() ? tr("请取消后重新连接。") : tr("请看一眼另一台的屏幕。")), "description");
++  description->setProperty("peer", peer);
++  layout->addWidget(description);
++
++  if (!code.isEmpty()) {
++    auto *blocks = new QHBoxLayout;
++    blocks->setSpacing(8);
++    for (const auto &part : code.split(u'-')) {
++      auto *block = label(part, "pairingBlock");
++      block->setAlignment(Qt::AlignCenter);
++      block->setFixedHeight(53);
++      blocks->addWidget(block, 1);
++    }
++    layout->addLayout(blocks);
++  }
++
++  auto *answers = new QHBoxLayout;
++  answers->setSpacing(8);
++  answers->setContentsMargins(0, 6, 0, 0);
++  answers->addStretch();
++  auto *reject = new QPushButton(code.isEmpty() ? tr("取消") : tr("不一样，取消"), this);
++  reject->setObjectName(QStringLiteral("danger"));
++  answers->addWidget(reject);
++  connect(reject, &QPushButton::clicked, this, &QDialog::reject);
++  if (!code.isEmpty()) {
++    auto *accept = new QPushButton(tr("一样，允许连接"), this);
++    accept->setObjectName(QStringLiteral("primary"));
++    // Return must not approve a code nobody has compared.
++    accept->setAutoDefault(false);
++    answers->addWidget(accept);
++    connect(accept, &QPushButton::clicked, this, &QDialog::accept);
++  }
++  layout->addLayout(answers);
++  m_buttonBox->hide();
++  reject->setDefault(true);
++  reject->setFocus();
++}
++
++void FingerprintDialog::showEvent(QShowEvent *event)
++{
++  if (layout()->hasHeightForWidth())
++    setFixedHeight(layout()->heightForWidth(width()));
++  QDialog::showEvent(event);
++}
++
+ QLayout *FingerprintDialog::makeLocalLayout(const Fingerprint &localFingerprint)
+ {
+   m_localPreview = new FingerprintPreview(this, localFingerprint);
+@@ -118,33 +130,9 @@
+   return layout;
+ }
+ 
+-QLayout *FingerprintDialog::makeCompareLayout(
+-    const Fingerprint &localFingerprint, bool isServer, const Fingerprint &remoteFingerprint
+-)
+-{
+-  const auto serverText = tr("Server Fingerprint");
+-  const auto clientText = tr("Client Fingerprint");
+-
+-  m_localPreview = new FingerprintPreview(this, localFingerprint, isServer ? serverText : clientText, false);
+-  m_remotePreview = new FingerprintPreview(this, remoteFingerprint, isServer ? clientText : serverText, false);
+-
+-  auto fpLayout = new QHBoxLayout();
+-  fpLayout->setAlignment(Qt::AlignTop);
+-  if (isServer) {
+-    fpLayout->addWidget(m_localPreview, 0, Qt::AlignHCenter);
+-    fpLayout->addWidget(m_remotePreview, 0, Qt::AlignHCenter);
+-  } else {
+-    fpLayout->addWidget(m_remotePreview, 0, Qt::AlignHCenter);
+-    fpLayout->addWidget(m_localPreview, 0, Qt::AlignHCenter);
+-  }
+-  return fpLayout;
+-}
+-
+ void FingerprintDialog::togglePreviewMode(bool hashMode)
+ {
+   m_localPreview->toggleMode(hashMode);
+-  if (m_remotePreview)
+-    m_remotePreview->toggleMode(hashMode);
+   updateModeButton(hashMode);
+ }
+ 
+diff --git a/src/lib/gui/dialogs/FingerprintDialog.h b/src/lib/gui/dialogs/FingerprintDialog.h
+--- a/src/lib/gui/dialogs/FingerprintDialog.h
++++ b/src/lib/gui/dialogs/FingerprintDialog.h
+@@ -33,16 +33,17 @@
+   );
+   ~FingerprintDialog() override = default;
+ 
++protected:
++  void showEvent(QShowEvent *event) override;
++
+ private:
+   QLayout *makeLocalLayout(const Fingerprint &localFingerprint = {});
+-  QLayout *makeCompareLayout(
+-      const Fingerprint &localFingerprint = {}, bool isServer = true, const Fingerprint &remoteFingerprint = {}
++  void showCode(
++      bool isServer, const Fingerprint &localFingerprint, const Fingerprint &remoteFingerprint, const QString &peerName,
++      const QString &address
+   );
+   void togglePreviewMode(bool hashMode);
+   void updateModeButton(bool hashMode) const;
+-  QLabel *m_lblHeader = nullptr;
+-  QLabel *m_lblFooter = nullptr;
+   FingerprintPreview *m_localPreview = nullptr;
+-  FingerprintPreview *m_remotePreview = nullptr;
+   QDialogButtonBox *m_buttonBox = nullptr;
+ };
+diff --git a/src/lib/gui/widgets/ComputerSetupView.cpp b/src/lib/gui/widgets/ComputerSetupView.cpp
+--- a/src/lib/gui/widgets/ComputerSetupView.cpp
++++ b/src/lib/gui/widgets/ComputerSetupView.cpp
+@@ -127,11 +127,17 @@
+   if (pData == nullptr)
+     return;
+ 
+-  const QPixmap &pixmap = model()->computer(indexes[0]).pixmap();
++  // Drag the screen itself, held where it was grabbed.
++  const auto cell = visualRect(indexes[0]);
++  QPixmap pixmap(cell.size() * devicePixelRatioF());
++  pixmap.setDevicePixelRatio(devicePixelRatioF());
++  pixmap.fill(Qt::transparent);
++  viewport()->render(&pixmap, QPoint(), cell, RenderFlags());
+   auto *pDrag = new QDrag(this);
+   pDrag->setPixmap(pixmap);
+   pDrag->setMimeData(pData);
+-  pDrag->setHotSpot(QPoint(iconSize().width() / 2, iconSize().height() / 2));
++  const auto grabbed = viewport()->mapFromGlobal(QCursor::pos()) - cell.topLeft();
++  pDrag->setHotSpot(pixmap.rect().contains(grabbed) ? grabbed : cell.translated(-cell.topLeft()).center());
+ 
+   if (pDrag->exec(Qt::MoveAction, Qt::MoveAction) == Qt::MoveAction) {
+     selectionModel()->clear();

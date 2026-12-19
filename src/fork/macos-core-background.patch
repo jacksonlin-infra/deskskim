@@ -1,0 +1,41 @@
+diff --git a/src/apps/deskflow-core/deskflow-core.cpp b/src/apps/deskflow-core/deskflow-core.cpp
+--- a/src/apps/deskflow-core/deskflow-core.cpp
++++ b/src/apps/deskflow-core/deskflow-core.cpp
+@@ -35,6 +35,8 @@
+ #include <QThread>
+ #ifdef Q_OS_MACOS
+ #include <QTimer>
++#include <objc/message.h>
++#include <objc/runtime.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -158,6 +160,18 @@
+   ipcServer->listen();
+ 
+ #ifdef Q_OS_MACOS
++  // The core lives in the app bundle, so LaunchServices would otherwise count it as DeskSkim itself: a core left
++  // behind kept the Dock icon, took the Dock click and the system's quit request, and stopped "Quit & Reopen".
++  // NSApplicationActivationPolicyProhibited (2) keeps it a background process, like the clipboard helper.
++  if (Class appClass = objc_getClass("NSApplication")) {
++    using SharedApplication = id (*)(Class, SEL);
++    using SetPolicy = BOOL (*)(id, SEL, long);
++    id application = reinterpret_cast<SharedApplication>(objc_msgSend)(appClass, sel_registerName("sharedApplication"));
++    reinterpret_cast<SetPolicy>(objc_msgSend)(application, sel_registerName("setActivationPolicy:"), 2);
++  }
++#endif
++
++#ifdef Q_OS_MACOS
+   // macOS has no parent-death signal. When the app that started this core goes away without stopping it (a crash,
+   // a forced quit), the core is handed to launchd; quit then too, so it does not hold the lock against the next app.
+   if (const auto parent = getppid(); parent != 1) {
+@@ -182,6 +196,9 @@
+   coreApp->run(coreThread);
+ 
+   int exitCode = QApplication::exec();
++  // However the Qt loop ended (a quit request from the system included), stop the core thread too; otherwise the
++  // wait below never returns and the process stays behind with nothing listening for its parent.
++  coreApp->quit();
+ #ifdef Q_OS_MACOS
+   // From here this thread only waits, so the core threads may make their TIS calls themselves.
+   deskflow::platform::closeTisMainLoop();

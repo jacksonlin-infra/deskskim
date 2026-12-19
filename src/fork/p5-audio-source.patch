@@ -1,0 +1,229 @@
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+index bba0363..7e8e95b 100644
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -524,7 +524,7 @@ void Client::openExtension()
+                         input->inputAssociationToken());
+   }
+ #ifdef Q_OS_MACOS
+-  if (qEnvironmentVariableIsSet("DESKSKIM_AUDIO_OUTPUT") && input->verifiedPeer().isValid()) {
++  if (!qEnvironmentVariableIsEmpty("DESKSKIM_AUDIO_OUTPUT") && input->verifiedPeer().isValid()) {
+     m_audioHelper = std::make_unique<deskskim::AudioHelper>();
+     m_audioHelper->start(QString::fromStdString(m_serverAddress.getHostname()), m_serverAddress.getPort(),
+                          Settings::value(Settings::Security::Certificate).toString(), input->verifiedPeer().data,
+diff --git a/src/lib/deskflow/ServerApp.cpp b/src/lib/deskflow/ServerApp.cpp
+index 882b5bd..74a601f 100644
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -92,6 +92,19 @@ public:
+   explicit GuiActionRequest(const QString &value) : action(value) {}
+   QString action;
+ };
++
++std::optional<QString> decodeMicrophoneChoice(const QString &action)
++{
++  const auto encoded = QStringView(action).sliced(action.indexOf(u':') + 1).toLatin1();
++  const auto data = QByteArray::fromBase64Encoding(encoded,
++      QByteArray::Base64UrlEncoding | QByteArray::AbortOnBase64DecodingErrors);
++  if (!data || data.decoded.size() > 512 || data.decoded.contains('\0'))
++    return std::nullopt;
++  const auto choice = QString::fromUtf8(data.decoded);
++  if (choice.toUtf8() != data.decoded)
++    return std::nullopt;
++  return choice;
++}
+ }
+ 
+ void ServerApp::requestLayoutTrial(const QString &action)
+@@ -102,7 +115,9 @@ void ServerApp::requestLayoutTrial(const QString &action)
+ 
+ void ServerApp::requestWorkbenchAction(const QString &action)
+ {
+-  if (action != "returnPrimary" && action != "follow" && action != "fixed" && action != "pause" && action != "off")
++  const bool audioChoice = action.size() <= 1024 && (action.startsWith("source:") || action.startsWith("fixed:"));
++  if (!audioChoice && action != "returnPrimary" && action != "follow" && action != "fixed" && action != "pause" &&
++      action != "off")
+     return;
+   auto *events = getEvents();
+   events->addEvent(Event(EventTypes::ServerAppWorkbenchAction, events->getSystemTarget(), new GuiActionRequest(action)));
+@@ -464,7 +479,7 @@ bool ServerApp::startServer()
+   try {
+     listener = openClientListener(m_config->getDeskflowAddress());
+     m_server = openServer(*m_config, m_primaryClient);
+-    listener->setServer(m_server);
++    listener->setServer(m_server, m_microphoneSource);
+     m_server->setListener(listener);
+     m_listener = listener;
+     LOG_DEBUG("started server, waiting for clients");
+@@ -652,6 +667,15 @@ int ServerApp::mainLoop()
+       m_server->setMicrophoneMode(Mode::Pause);
+     else if (action == "off")
+       m_server->setMicrophoneMode(Mode::Off);
++    else if (m_listener && action.startsWith("fixed:")) {
++      if (const auto choice = decodeMicrophoneChoice(action); choice && !choice->isEmpty())
++        m_listener->adjustMicrophone(Mode::FixCurrent, *choice);
++    } else if (m_listener && action.startsWith("source:")) {
++      if (const auto choice = decodeMicrophoneChoice(action)) {
++        m_microphoneSource = *choice;
++        m_listener->setMicrophoneSource(m_microphoneSource);
++      }
++    }
+   });
+ 
+   // handle force reconnect event by disconnecting clients.  they'll
+diff --git a/src/lib/deskflow/ServerApp.h b/src/lib/deskflow/ServerApp.h
+index 85db532..58f4d1c 100644
+--- a/src/lib/deskflow/ServerApp.h
++++ b/src/lib/deskflow/ServerApp.h
+@@ -121,6 +121,7 @@ private:
+   deskflow::Computer *m_serverComputer = nullptr;
+   PrimaryClient *m_primaryClient = nullptr;
+   ClientListener *m_listener = nullptr;
++  QString m_microphoneSource = qEnvironmentVariable("DESKSKIM_AUDIO_INPUT");
+   EventQueueTimer *m_timer = nullptr;
+   NetworkAddress *m_deskflowAddress = nullptr;
+   std::string m_name;
+diff --git a/src/lib/gui/CMakeLists.txt b/src/lib/gui/CMakeLists.txt
+index 1dc9893..8358fd1 100644
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -127,3 +127,7 @@ target_link_libraries(${target}
+     net
+     Qt6::Widgets
+ )
++
++if(WIN32 OR APPLE)
++  target_link_libraries(${target} PRIVATE deskskim-audio-route)
++endif()
+diff --git a/src/lib/server/ClientListener.cpp b/src/lib/server/ClientListener.cpp
+index 5040020..f47a6ff 100644
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -38,6 +38,8 @@
+ #include "server/ClientProxy.h"
+ #include "server/ClientProxyUnknown.h"
+ 
++#include <algorithm>
++
+ //
+ // ClientListener
+ //
+@@ -73,19 +75,23 @@ ClientListener::~ClientListener()
+   m_socketFactory.reset();
+ }
+ 
+-void ClientListener::setServer(Server *server)
++void ClientListener::setServer(Server *server, [[maybe_unused]] const QString &microphoneSource)
+ {
+   assert(server != nullptr);
+   m_server = server;
+   m_syntheticAudio = qEnvironmentVariableIntValue("DESKSKIM_P4_SYNTHETIC_AUDIO") == 1;
+   bool microphone = false;
+ #ifdef Q_OS_WIN
+-  microphone = !m_syntheticAudio && qEnvironmentVariableIntValue("DESKSKIM_ENABLE_MICROPHONE") == 1;
++  const bool useLegacyCapture = qEnvironmentVariableIntValue("DESKSKIM_ENABLE_MICROPHONE") == 1;
++  const bool useWorkbenchCapture = qEnvironmentVariableIntValue("DESKSKIM_AUDIO_CONTROLLED") == 1;
++  microphone = !m_syntheticAudio && (useLegacyCapture || useWorkbenchCapture);
++  if (useWorkbenchCapture && !useLegacyCapture && !m_syntheticAudio)
++    m_microphoneMode = InputFilter::MicrophoneAction::Mode::Off;
+ #endif
+   if (m_securityLevel != SecurityLevel::PlainText && (m_syntheticAudio || microphone)) {
+ #ifdef Q_OS_WIN
+     if (microphone)
+-      m_audioCapture = std::make_unique<deskskim::WinCapture>();
++      m_audioCapture = std::make_unique<deskskim::WinCapture>(microphoneSource);
+ #endif
+     m_audioSender = std::make_unique<deskskim::AudioSender>();
+     m_audioTimer = m_events->newTimer(0.01, nullptr);
+@@ -437,19 +443,40 @@ bool ClientListener::readAudio(SecureSocket *socket)
+   return true;
+ }
+ 
+-void ClientListener::adjustMicrophone(InputFilter::MicrophoneAction::Mode mode)
++void ClientListener::setMicrophoneSource([[maybe_unused]] const QString &source)
++{
++#ifdef Q_OS_WIN
++  if (m_audioCapture && m_audioCapture->selectSource(source)) {
++    // Fence the old grant and discard queued PCM from the previous device.
++    const auto now = std::chrono::steady_clock::now();
++    sendAudioCommands(m_audioSender->select({}, now));
++    updateAudio();
++  }
++#endif
++}
++
++void ClientListener::adjustMicrophone(InputFilter::MicrophoneAction::Mode mode, const QString &deviceName)
+ {
+   using Mode = InputFilter::MicrophoneAction::Mode;
+   if (!m_audioSender)
+     return;
+-  const auto focus = m_server->activeInputGeneration();
+-  auto *control = audioSocket(focus, deskskim::AudioStream::Control);
++  auto target = m_server->activeInputGeneration();
++  if (!deviceName.isEmpty()) {
++    const auto peers = m_server->lockTargets();
++    const auto peer = std::ranges::find_if(peers, [&deviceName](const auto &item) { return item.name == deviceName; });
++    if (peer == peers.end() || !peer->online)
++      return;
++    target = peer->inputSession;
++  }
++  auto *control = audioSocket(target, deskskim::AudioStream::Control);
+   if (mode == Mode::FixCurrent) {
+-    if (!control || !audioSocket(focus, deskskim::AudioStream::Media))
++    if (!control || !audioSocket(target, deskskim::AudioStream::Media))
+       return;
+-    m_fixedAudioTarget = focus;
++    m_fixedAudioTarget = target;
++    m_fixedAudioTargetName = deviceName.isEmpty() ? m_server->activeScreenName() : deviceName;
+   } else {
+     m_fixedAudioTarget = {};
++    m_fixedAudioTargetName.clear();
+   }
+   if (control && (mode == Mode::Follow || mode == Mode::FixCurrent))
+     m_extensions.at(control).audioSuspended = false;
+@@ -469,6 +496,7 @@ void ClientListener::updateAudio()
+     if (!deskskim::WinCapture::interactiveDesktop()) {
+       m_microphoneMode = Mode::Off;
+       m_fixedAudioTarget = {};
++      m_fixedAudioTargetName.clear();
+     }
+   }
+ #endif
+@@ -583,7 +611,8 @@ void ClientListener::updateWorkbench()
+     }
+   }
+   const QJsonObject snapshot{
+-      {"version", 1}, {"devices", devices}, {"focus", m_server->activeScreenName()}, {"microphoneMode", mode}
++      {"version", 1}, {"devices", devices}, {"focus", m_server->activeScreenName()}, {"microphoneMode", mode},
++      {"microphoneTarget", m_fixedAudioTargetName}
+   };
+   const auto bytes = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
+   if (bytes != m_lastWorkbenchSnapshot || m_workbenchRefresh.hasExpired()) {
+diff --git a/src/lib/server/ClientListener.h b/src/lib/server/ClientListener.h
+index ba0c3f5..dd51fcd 100644
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -67,12 +67,13 @@ public:
+   //! @name manipulators
+   //@{
+ 
+-  void setServer(Server *server);
++  void setServer(Server *server, const QString &microphoneSource = {});
+   void startCapture();
+   void lockGroup();
+   quint32 keyCapabilities(const QUuid &session) const;
+   void sendKeyAction(deskskim::KeyAction action, const QUuid &session);
+-  void adjustMicrophone(InputFilter::MicrophoneAction::Mode mode);
++  void adjustMicrophone(InputFilter::MicrophoneAction::Mode mode, const QString &deviceName = {});
++  void setMicrophoneSource(const QString &source);
+   void cancelCapture();
+   bool capturingArea() const { return m_capture != nullptr; }
+ 
+@@ -164,6 +165,7 @@ private:
+   bool m_syntheticAudio = false;
+   InputFilter::MicrophoneAction::Mode m_microphoneMode = InputFilter::MicrophoneAction::Mode::Follow;
+   QUuid m_fixedAudioTarget;
++  QString m_fixedAudioTargetName;
+   bool m_captureActive = false;
+ #ifdef Q_OS_WIN
+   std::unique_ptr<deskskim::WinCapture> m_audioCapture;

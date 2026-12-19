@@ -1,0 +1,236 @@
+diff --git a/src/lib/deskflow/IPlatformComputer.h b/src/lib/deskflow/IPlatformComputer.h
+--- a/src/lib/deskflow/IPlatformComputer.h
++++ b/src/lib/deskflow/IPlatformComputer.h
+@@ -26,6 +26,7 @@
+ class IPlatformComputer : public IComputer, public IPrimaryComputer, public ISecondaryComputer, public IKeyState
+ {
+ public:
++  virtual bool supportsClipboard() const { return true; }
+   //! @name manipulators
+   //@{
+ 
+diff --git a/src/lib/platform/EiComputer.h b/src/lib/platform/EiComputer.h
+--- a/src/lib/platform/EiComputer.h
++++ b/src/lib/platform/EiComputer.h
+@@ -47,6 +47,7 @@
+ 
+   // IComputer overrides
+   void *getEventTarget() const final;
++  bool supportsClipboard() const override;
+   bool getClipboard(ClipboardID id, IClipboard *) const override;
+   void getShape(std::int32_t &x, std::int32_t &y, std::int32_t &width, std::int32_t &height) const override;
+   void getCursorPos(std::int32_t &x, std::int32_t &y) const override;
+diff --git a/src/lib/platform/EiComputer.cpp b/src/lib/platform/EiComputer.cpp
+--- a/src/lib/platform/EiComputer.cpp
++++ b/src/lib/platform/EiComputer.cpp
+@@ -173,6 +173,11 @@
+ void *EiComputer::getEventTarget() const
+ {
+   return const_cast<void *>(static_cast<const void *>(this));
++}
++
++bool EiComputer::supportsClipboard() const
++{
++  return m_portalRemoteDesktop && m_portalRemoteDesktop->clipboardAvailable();
+ }
+ 
+ bool EiComputer::getClipboard(ClipboardID id, IClipboard *clipboard) const
+diff --git a/src/lib/platform/PortalRemoteDesktop.h b/src/lib/platform/PortalRemoteDesktop.h
+--- a/src/lib/platform/PortalRemoteDesktop.h
++++ b/src/lib/platform/PortalRemoteDesktop.h
+@@ -14,6 +14,7 @@
+ #include <libportal/portal.h>
+ 
+ #include <QByteArray>
++#include <atomic>
+ 
+ namespace deskflow {
+ 
+@@ -24,6 +25,7 @@
+   ~PortalRemoteDesktop();
+ 
+   void claimClipboard() const;
++  bool clipboardAvailable() const { return m_clipboardAvailable.load(); }
+ 
+ private:
+   void glibThread(const void *);
+@@ -60,6 +62,7 @@
+ 
+   XdpPortal *m_portal = nullptr;
+   XdpSession *m_session = nullptr;
++  std::atomic_bool m_clipboardAvailable{false};
+   char *m_sessionRestoreToken = nullptr;
+ 
+   guint m_sessionSignalId = 0;
+diff --git a/src/lib/platform/PortalRemoteDesktop.cpp b/src/lib/platform/PortalRemoteDesktop.cpp
+--- a/src/lib/platform/PortalRemoteDesktop.cpp
++++ b/src/lib/platform/PortalRemoteDesktop.cpp
+@@ -76,6 +76,7 @@
+ 
+ void PortalRemoteDesktop::handleSessionClosed(XdpSession *session)
+ {
++  m_clipboardAvailable = false;
+   LOG_ERR("portal remote desktop session was closed, reconnecting");
+   g_signal_handler_disconnect(session, m_sessionSignalId);
+   m_sessionSignalId = 0;
+@@ -145,6 +146,9 @@
+     return;
+   }
+ 
++#ifdef HAVE_LIBPORTAL_CLIPBOARD
++  m_clipboardAvailable = xdp_session_is_clipboard_enabled(session);
++#endif
+   // Socket ownership is transferred to the EiComputer
+   m_events->addEvent(Event(EventTypes::EIConnected, m_computer->getEventTarget(), EiComputer::EiConnectInfo::alloc(fd))
+   );
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -40,6 +40,10 @@
+ #include "net/TCPSocket.h"
+ 
+ #include <QMetaEnum>
++#ifdef Q_OS_LINUX
++#include <QDataStream>
++#include <QtEndian>
++#endif
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -508,6 +512,50 @@
+   return m_server != nullptr;
+ }
+ 
++#ifdef Q_OS_LINUX
++namespace {
++std::pair<deskskim::ClipboardFormat, QByteArray> cachedSelection(deskflow::Computer &computer)
++{
++  using deskskim::ClipboardFormat;
++  using Format = IClipboard::Format;
++  Clipboard source;
++  if (!computer.getClipboard(kClipboardClipboard, &source) || !source.open(0))
++    return {ClipboardFormat::Text, {}};
++  const auto dib = source.has(Format::Bitmap) ? QByteArray::fromStdString(source.get(Format::Bitmap)) : QByteArray{};
++  const auto text = source.has(Format::Text) ? QByteArray::fromStdString(source.get(Format::Text)) : QByteArray{};
++  source.close();
++  if (dib.size() >= 12 && dib.size() <= deskskim::maxEncodedBytes - 14) {
++    const auto header = qFromLittleEndian<quint32>(dib.constData());
++    if (header >= 12 && header <= dib.size()) {
++      QByteArray bmp;
++      QDataStream out(&bmp, QIODevice::WriteOnly);
++      out.setByteOrder(QDataStream::LittleEndian);
++      out.writeRawData("BM", 2);
++      out << quint32(dib.size() + 14) << quint32(0) << quint32(header + 14);
++      bmp.append(dib);
++      return {ClipboardFormat::Png, std::move(bmp)};
++    }
++  }
++  return {ClipboardFormat::Text, text};
++}
++
++bool publishCachedSelection(deskflow::Computer &computer, deskskim::ClipboardFormat format, const QByteArray &bytes)
++{
++  auto *platform = computer.getPlatformComputer();
++  if (!platform->supportsClipboard())
++    return false;
++  Clipboard target;
++  if (!target.open(0))
++    return false;
++  target.empty();
++  target.add(format == deskskim::ClipboardFormat::Text ? IClipboard::Format::Text : IClipboard::Format::Bitmap,
++             bytes.toStdString());
++  target.close();
++  return platform->setClipboard(kClipboardClipboard, &target);
++}
++}
++#endif
++
+ void Client::openExtension()
+ {
+   if (!m_useSecureNetwork || !Settings::value(Settings::Security::ExtensionChannel).toBool() || m_extensionSocket)
+@@ -550,7 +598,12 @@
+         closeExtension("identity or protocol mismatch");
+         return;
+       }
+-      if (Settings::value(Settings::Security::ClipboardChannel).toBool() && deskskim::DesktopClipboard::supported()) {
++#ifdef Q_OS_LINUX
++      const bool clipboardSupported = m_computer->getPlatformComputer()->supportsClipboard();
++#else
++      const bool clipboardSupported = deskskim::DesktopClipboard::supported();
++#endif
++      if (Settings::value(Settings::Security::ClipboardChannel).toBool() && clipboardSupported) {
+         m_extensionOffered = deskskim::ClipboardSession::capability;
+         const auto capture = Settings::value(deskskim::product::kAllowCapture);
+         if (!capture.isValid() || capture.toBool())
+@@ -616,7 +669,12 @@
+                 !m_currentCapture.isNull() || action.id == m_lastCapture)
+               return;
+             m_lastCapture = m_currentCapture = action.id;
++#ifdef Q_OS_LINUX
++            m_captureLocalRevision = m_desktopClipboard->stamp().localRevision;
++            m_desktopCapture->start(action, true);
++#else
+             m_desktopCapture->start(action);
++#endif
+           }))
+       closeExtension("invalid clipboard frame");
+     return;
+@@ -642,7 +700,14 @@
+   m_extensionAuthorized = true;
+   if (ext::capabilities(frame, false) & deskskim::ClipboardSession::capability) {
+     m_extensionGeneration = QUuid::fromRfc4122(frame.mid(7, 16));
++#ifdef Q_OS_LINUX
++    m_desktopClipboard = std::make_unique<deskskim::DesktopClipboard>(deskskim::DesktopClipboard::CachedAccess{
++        [this] { return cachedSelection(*m_computer); },
++        [this](auto format, const auto &bytes) { return publishCachedSelection(*m_computer, format, bytes); },
++    });
++#else
+     m_desktopClipboard = std::make_unique<deskskim::DesktopClipboard>();
++#endif
+     if ((ext::capabilities(frame, false) & m_extensionOffered) & deskskim::ClipboardSession::captureCapability)
+       m_desktopCapture = std::make_unique<deskskim::DesktopCapture>();
+     m_clipboardSocket = std::make_unique<deskskim::ClipboardSocket>(*m_extensionSocket, ext::payloadLimit(frame, false));
+@@ -653,7 +718,15 @@
+         return;
+       m_clipboardSocket->session.expire();
+       if (m_desktopCapture) {
++#ifdef Q_OS_LINUX
++        QByteArray captured;
++        if (auto result = m_desktopCapture->takeResult(&captured)) {
++          using Phase = deskskim::ClipboardCapture::Phase;
++          if (result->phase == Phase::Captured && !m_desktopClipboard->publishCapture(std::move(captured), {m_captureLocalRevision, result->focusEpoch}))
++            result->phase = Phase::Unavailable;
++#else
+         if (auto result = m_desktopCapture->takeResult()) {
++#endif
+           m_currentCapture = {};
+           m_clipboardSocket->session.sendCapture(*result);
+         }
+@@ -844,6 +917,14 @@
+ 
+ void Client::handleClipboardGrabbed(const Event &event)
+ {
++#ifdef Q_OS_LINUX
++  if (m_desktopClipboard) {
++    const auto *info = static_cast<const IComputer::ClipboardInfo *>(event.getData());
++    if (info->m_id == kClipboardClipboard)
++      m_desktopClipboard->localSelectionChanged();
++    return;
++  }
++#endif
+   if (!m_enableClipboard || (m_maximumClipboardSize == 0)) {
+     return;
+   }
+diff --git a/src/lib/client/Client.h b/src/lib/client/Client.h
+--- a/src/lib/client/Client.h
++++ b/src/lib/client/Client.h
+@@ -244,6 +244,9 @@
+   QUuid m_extensionGeneration;
+   quint64 m_clipboardEpoch = 0;
+   bool m_clipboardFocus = false;
++#ifdef Q_OS_LINUX
++  quint64 m_captureLocalRevision = 0;
++#endif
+   QUuid m_currentCapture;
+   QUuid m_lastCapture;
+   std::unique_ptr<deskskim::DesktopCapture> m_desktopCapture;

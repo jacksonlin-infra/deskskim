@@ -1,0 +1,392 @@
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -78,7 +78,6 @@
+       m_logDock{new LogDock(this)},
+       m_statusBar{new StatusBar(this)},
+       m_menuFile{new QMenu(this)},
+-      m_menuEdit{new QMenu(this)},
+       m_menuView{new QMenu(this)},
+       m_menuHelp{new QMenu(this)},
+       m_actionAbout{new QAction(this)},
+@@ -631,7 +630,7 @@
+ {
+   using deskskim::SessionNotice;
+   if (!productAutomationAvailable())
+-    return tr("当前平台或运行模式不支持解锁自动化。");
++    return tr("这个平台或运行方式不支持自动启停。");
+   switch (m_productSession ? m_productSession->notice() : SessionNotice::Disabled) {
+   case SessionNotice::Disabled: return tr("自动控制已关闭");
+   case SessionNotice::Unsupported: return tr("当前会话无法监听解锁");
+@@ -640,10 +639,10 @@
+   case SessionNotice::RemoteUnlock: return tr("远程解锁，未自动启动");
+   case SessionNotice::UuActive:
+     if (m_coreProcess.isStarted() || productAutomaticStartAllowed())
+-      return tr("检测到 UU 远程活动");
+-    return tr("因 UU 远程已暂停");
+-  case SessionNotice::UuIdle: return tr("UU 未接入，等待本机解锁");
+-  case SessionNotice::UuUnknown: return tr("UU 会话状态待确认");
++      return tr("远程控制软件已接入");
++    return tr("远程控制软件已接入，共享已停止");
++  case SessionNotice::UuIdle: return tr("远程控制软件未接入，等待本机解锁");
++  case SessionNotice::UuUnknown: return tr("正在确认远程控制软件的状态");
+   }
+   return {};
+ }
+@@ -727,19 +726,20 @@
+   QIcon stopIcon;
+ 
+   if (isServer) {
+-    startText = tr("Start");
+-    stopText = tr("Stop");
++    startText = tr("开始共享");
++    stopText = tr("停止共享");
+     startIcon = QIcon::fromTheme(QStringLiteral("system-run"));
+     stopIcon = QIcon::fromTheme(QIcon::ThemeIcon::ProcessStop);
+   } else {
+-    startText = tr("Connect");
+-    stopText = tr("Disconnect");
++    startText = tr("连接主控");
++    stopText = tr("断开连接");
+     startIcon = QIcon::fromTheme(QStringLiteral("network-connect"));
+     stopIcon = QIcon::fromTheme(QStringLiteral("network-disconnect"));
+   }
+ 
+   m_actionStartCore->setText(startText);
+   m_actionStartCore->setIcon(startIcon);
++  m_actionRestartCore->setText(isServer ? tr("重新开始共享") : tr("重新连接"));
+   m_actionStopCore->setText(stopText);
+   m_actionStopCore->setIcon(stopIcon);
+ 
+@@ -824,33 +824,22 @@
+   m_menuFile->addAction(m_actionRestartCore);
+   m_menuFile->addAction(m_actionStopCore);
+   m_menuFile->addSeparator();
++  m_menuFile->addAction(m_actionSettings);
+   m_menuFile->addAction(m_actionQuit);
+ 
+-  m_menuEdit->addAction(m_actionSettings);
+-
+-  m_menuEdit->addAction(m_actionRevokeTrust);
+-  auto *clipboard = m_menuEdit->addAction(tr("图片剪贴板…"), this, [this] {
+-    const QString program = QCoreApplication::applicationDirPath() + QStringLiteral("/deskskim-clipboard")
+-#ifdef Q_OS_WIN
+-                            + QStringLiteral(".exe")
+-#endif
+-        ;
+-    if (!QProcess::startDetached(program, {}))
+-      QMessageBox::warning(this, tr("图片剪贴板"), tr("无法打开图片剪贴板，请检查安装是否完整。"));
+-  });
+-
+-
+   m_menuView->addAction(m_logDock->toggleViewAction());
+-  auto *devices = m_menuView->addAction(tr("设备工作台…"), this, &MainWindow::openWorkbench);
+-  connect(m_menuEdit, &QMenu::aboutToShow, this, [this, clipboard] { clipboard->setText(tr("图片剪贴板…")); });
+-  connect(m_menuView, &QMenu::aboutToShow, this, [this, devices] { devices->setText(tr("设备工作台…")); });
+ 
+-  m_menuHelp->addAction(m_actionAbout);
+   m_menuHelp->addAction(m_actionShowHelp);
++  auto *report = m_menuHelp->addAction(tr("报告问题…"), this, [] { QDesktopServices::openUrl(QUrl(kUrlHelp)); });
++  auto *releases = m_menuHelp->addAction(tr("查看新版本…"), this, &MainWindow::openGetNewVersionUrl);
++  m_menuHelp->addAction(m_actionAbout);
++  connect(m_menuHelp, &QMenu::aboutToShow, this, [report, releases] {
++    report->setText(tr("报告问题…"));
++    releases->setText(tr("查看新版本…"));
++  });
+ 
+   auto menuBar = new QMenuBar(this);
+   menuBar->addMenu(m_menuFile);
+-  menuBar->addMenu(m_menuEdit);
+   menuBar->addMenu(m_menuView);
+   menuBar->addMenu(m_menuHelp);
+ 
+@@ -864,9 +853,9 @@
+       {m_actionStartCore, m_actionRestartCore, m_actionStopCore, m_actionMinimize, m_actionRestore, m_actionTrayQuit}
+   );
+   trayMenu->insertSeparator(m_actionMinimize);
+-  auto *workbench = trayMenu->addAction(tr("设备工作台…"), this, &MainWindow::openWorkbench);
++  auto *workbench = trayMenu->addAction(tr("设备"), this, &MainWindow::openWorkbench);
+   trayMenu->insertAction(m_actionTrayQuit, workbench);
+-  auto *files = trayMenu->addAction(tr("文件共享"), this, &MainWindow::openFileSharing);
++  auto *files = trayMenu->addAction(tr("文件"), this, &MainWindow::openFileSharing);
+   files->setObjectName(QStringLiteral("trayFileSharing"));
+   trayMenu->insertAction(m_actionTrayQuit, files);
+   auto *stopAudio = trayMenu->addAction(tr("停止发送麦克风"), this, [this] { m_coreProcess.sendWorkbenchAction("off"); });
+@@ -875,21 +864,18 @@
+     const bool controls = m_coreProcess.canControlWorkbench() && !m_workbenchSnapshot.isEmpty();
+     stopAudio->setEnabled(controls && m_workbenchSnapshot.value("microphoneMode").toString() != "unavailable");
+   });
+-  auto *local = trayMenu->addAction(tr("本机授权"), this, [this] { if (m_product) { showAndActivate(); m_product->editDevicePermissions(); } });
+-  auto *logs = trayMenu->addAction(tr("诊断与记录"), this, [this] { if (m_product) { showAndActivate(); m_product->showDiagnostics(); } });
++  auto *local = trayMenu->addAction(tr("权限"), this, [this] { if (m_product) { showAndActivate(); m_product->editDevicePermissions(); } });
++  auto *logs = trayMenu->addAction(tr("诊断"), this, [this] { if (m_product) { showAndActivate(); m_product->showDiagnostics(); } });
+   trayMenu->insertAction(m_actionTrayQuit, local);
+   trayMenu->insertAction(m_actionTrayQuit, logs);
+   connect(trayMenu, &QMenu::aboutToShow, this, [this, workbench, files, stopAudio, local, logs] {
+     const bool host = coreMode() == CoreMode::Server;
+-    workbench->setText(host ? tr("设备与布局") : tr("连接主控"));
++    workbench->setText(host ? tr("设备") : tr("连接"));
+     stopAudio->setText(tr("停止发送麦克风"));
+-    files->setText(tr("文件共享"));
+-    local->setText(tr("本机授权"));
+-    logs->setText(tr("诊断与记录"));
++    files->setText(tr("文件"));
++    local->setText(tr("权限"));
++    logs->setText(tr("诊断"));
+     stopAudio->setVisible(host);
+-    local->setVisible(!host);
+-    m_actionStartCore->setText(host ? tr("启动共享") : tr("连接主控"));
+-    m_actionStopCore->setText(host ? tr("停止共享") : tr("断开连接"));
+   });
+   trayMenu->insertSeparator(m_actionTrayQuit);
+   m_trayIcon->setContextMenu(trayMenu);
+@@ -1310,7 +1296,7 @@
+   QMainWindow::changeEvent(e);
+   if (e->type() == QEvent::PaletteChange) {
+     updateIconTheme();
+-    setWindowIcon(QIcon::fromTheme(kRevFqdnName));
++    setWindowIcon(ProductView::applicationIcon());
+     setTrayIcon();
+   } else if (e->type() == QEvent::LanguageChange) {
+     ui->retranslateUi(this);
+@@ -1339,7 +1325,6 @@
+ void MainWindow::updateText()
+ {
+   m_menuFile->setTitle(tr("&File"));
+-  m_menuEdit->setTitle(tr("&Edit"));
+   m_menuView->setTitle(tr("&View"));
+   m_menuHelp->setTitle(tr("&Help"));
+ 
+@@ -1348,24 +1333,15 @@
+   m_actionTrayQuit->setText(tr("&Quit"));
+   //: %1 will be the replaced with the appname
+   m_actionRestore->setText(tr("&Open %1").arg(kAppName));
+-  m_actionSettings->setText(tr("&Preferences"));
++  m_actionSettings->setText(tr("设置…"));
+   m_actionExtensionChannel->setText(tr("Enable authenticated extension channel"));
+   m_actionRevokeTrust->setText(tr("Revoke device trust…"));
+-  m_actionStartCore->setText(tr("&Start"));
+-  m_actionRestartCore->setText(tr("Rest&art"));
+-  m_actionStopCore->setText(tr("S&top"));
++  updateModeControlLabels();
+   //: %1 will be the replaced with the appname
+   m_actionAbout->setText(tr("About %1...").arg(kAppName));
+ 
+   m_actionShowHelp->setText(tr("View &Help"));
+ 
+-  //: start / restart core shortcut
+-  m_actionStartCore->setShortcut(QKeySequence(tr("Ctrl+S")));
+-  m_actionRestartCore->setShortcut(QKeySequence(tr("Ctrl+S")));
+-
+-  //: stop core shortcut
+-  m_actionStopCore->setShortcut(QKeySequence(tr("Ctrl+T")));
+-
+   if (deskflow::platform::isWindows()) {
+     //: Quit shortcut
+     m_actionQuit->setShortcut(QKeySequence(tr("Ctrl+Q")));
+diff --git a/src/lib/gui/MainWindow.h b/src/lib/gui/MainWindow.h
+--- a/src/lib/gui/MainWindow.h
++++ b/src/lib/gui/MainWindow.h
+@@ -225,7 +225,6 @@
+ 
+   // Window Menu
+   QMenu *m_menuFile = nullptr;
+-  QMenu *m_menuEdit = nullptr;
+   QMenu *m_menuView = nullptr;
+   QMenu *m_menuHelp = nullptr;
+ 
+diff --git a/src/lib/common/UrlConstants.h b/src/lib/common/UrlConstants.h
+--- a/src/lib/common/UrlConstants.h
++++ b/src/lib/common/UrlConstants.h
+@@ -13,11 +13,10 @@
+ // notation (rdn), e.g. org.deskflow
+ const auto kOrgDomain = QStringLiteral("jacksonlin-infra.github.io");
+ 
+-const auto kUrlSourceQuery = QStringLiteral("source=gui");
+-const auto kUrlApp = QStringLiteral("https://deskflow.org");
+-const auto kUrlHelp = QStringLiteral("%1/help?%2").arg(kUrlApp, kUrlSourceQuery);
+-const auto kUrlDownload = QStringLiteral("%1/download?%2").arg(kUrlApp, kUrlSourceQuery);
+-const auto kUrlWiki = QStringLiteral("%1/wiki?%2").arg(kUrlApp, kUrlSourceQuery);
++const auto kUrlApp = QStringLiteral("https://github.com/jacksonlin-infra/deskskim");
++const auto kUrlHelp = QStringLiteral("%1/issues").arg(kUrlApp);
++const auto kUrlDownload = QStringLiteral("%1/releases").arg(kUrlApp);
++const auto kUrlWiki = QStringLiteral("%1#readme").arg(kUrlApp);
+ const auto kUrlUpdateCheck = QString{};
+ 
+ #if defined(Q_OS_LINUX)
+diff --git a/docs/HelpMain.md b/docs/HelpMain.md
+--- a/docs/HelpMain.md
++++ b/docs/HelpMain.md
+@@ -1,24 +1,49 @@
+-Welcome to the Deskflow Help!
++# DeskSkim
+ 
+-## Introduction
+-* [Homepage](https://deskflow.org) - Project home page
+-* [Code](https://github.com/deskflow/deskflow) - Read the code
++[中文](#中文) · [English](#english)
+ 
+-## User Guides
+-* [Configuration] - Configuration files
+-* [Raising Issues] - What to do if you have found an issue.
+-* [Security Policy] - Our policy around security related topics
++## 中文
+ 
+-## Getting help online
++### 开始使用
+ 
+-* View the [Wiki](https://github.com/deskflow/deskflow/wiki) Online resource
++1. 在插着键盘和鼠标的电脑上选「这台电脑」，它就是主控。其他电脑选「另一台电脑」，它们是被控。
++2. 在主控的「设备」页点「添加设备」，记下显示的地址。
++3. 在被控电脑的「连接」页填入这个地址，点「连接」。
++4. 两台电脑显示相同的配对码时，再点允许。
++5. 在主控的「设备」页把屏幕拖到和桌上一样的位置。鼠标从相邻的边穿过去。
+ 
+-### Chat with us
+-* Main discussion on Matrix: [`#deskflow:matrix.org`](https://matrix.to/#/#deskflow:matrix.org) ([Matrix clients](https://matrix.org/ecosystem/clients/))
+-* Discussion also happens on IRC: `#deskflow` or `#deskflow-dev` on [Libera Chat](https://libera.chat/)
+-* Start a [new discussion](https://github.com/deskflow/deskflow/discussions) on our GitHub project.
++### 常见问题
+ 
+-[Configuration]:Configuration.md
+-[Raising Issues]:Issues.md
+-[Security Policy]:Security.md
++- **连不上**：两台电脑要在同一个局域网，端口要一致，防火墙要允许 DeskSkim。
++- **macOS 上不能控制**：在「系统设置 → 隐私与安全性 → 辅助功能」中允许 DeskSkim。更新后仍提示没有权限时，先移除旧的 DeskSkim，再重新添加。
++- **图片、截图、文件或麦克风不可用**：在「设置 → 权限」和「设置 → 麦克风」中打开。两台电脑各自设置。
++- **提示需要重连**：新设置会在重连后生效，点「现在重连」。
+ 
++### 更多
++
++- [报告问题](Issues.md)
++- [安全问题](Security.md)
++- [配置文件参考（英文）](Configuration.md)
++
++## English
++
++### Getting started
++
++1. On the computer with the keyboard and mouse, choose “This computer”. It becomes the controller. On the others, choose “Another computer”.
++2. On the controller, open Devices, click “Add device” and note the address.
++3. On the other computer, open Connection, enter that address and click “Connect”.
++4. Allow the connection only if both computers show the same pairing code.
++5. On the controller, drag the screens to match your desk. The pointer crosses where two screens touch.
++
++### Common questions
++
++- **Cannot connect**: both computers need the same local network and the same port, and the firewall must allow DeskSkim.
++- **No control on macOS**: allow DeskSkim in System Settings → Privacy & Security → Accessibility. If it still reports missing access after an update, remove the old entry and add DeskSkim again.
++- **Images, screenshots, files or the microphone are unavailable**: turn them on under Settings → Permissions and Settings → Microphone. Each computer has its own settings.
++- **A reconnect is needed**: new settings take effect after you click “Reconnect now”.
++
++### More
++
++- [Report a problem](Issues.md)
++- [Security](Security.md)
++- [Configuration file reference](Configuration.md)
+diff --git a/docs/Issues.md b/docs/Issues.md
+--- a/docs/Issues.md
++++ b/docs/Issues.md
+@@ -1,24 +1,24 @@
+-## Important
+- If your having an issue. Always try the [continuous](https://github.com/deskflow/deskflow/releases/tag/continuous) version. <br/>
+- Many bugs are fixed between releases and yours could be one of them.
++# 报告问题 · Reporting a problem
+ 
+-## Note
+- When providing version information always use the copy button on the about dialog.<br/>
+- This will include the version as well as the OS Type OS Version, Processor Architecture, and session type
+- 
+-### If You have Found an issue not fixed by continuous
++先在 [已有问题](https://github.com/jacksonlin-infra/deskskim/issues?q=is%3Aissue) 中搜索，没有找到再 [新建一个](https://github.com/jacksonlin-infra/deskskim/issues/new)。
+ 
+-Check the existing [issues](https://github.com/deskflow/deskflow/issues?q=is%3Aissue) to see if someone has reported the issue your experiencing. When searching include closed issues as they may regression, the issue be resolved or be misunderstanding.
++请写明：
+ 
+-If a matching or similar issues exists there is no need to comment unless your comment add new information to help solve the bug. An example of a useful comment could be your platform not matching the reporters if an issues is said to be on a specific platform only. We would like to keep the issues comments on topic and uncluttered as some issues can take some time and much discussion to resolve. In most cases you should only :+1: to the issues description.
++1. 做了什么，看到了什么，原本期望什么。
++2. 每台电脑的系统版本，以及它是主控还是被控。
++3. DeskSkim 的版本。在「帮助 → 关于」里可以复制。
++4. 诊断包。在「设置 → 诊断」里打开「详细日志」，重现一次问题，再点「预览并导出」。上传前先看一遍内容。
+ 
+-### Creating new issues
++---
+ 
+- When in doubt start by [asking a question](https://github.com/deskflow/deskflow/discussions/new?category=q-a)
++Search the [existing issues](https://github.com/jacksonlin-infra/deskskim/issues?q=is%3Aissue) first, then [open a new one](https://github.com/jacksonlin-infra/deskskim/issues/new).
+ 
+-  1. Enable debug level in your log to capture the log the next time the issue happens.
+-  1. Create A [New Issue](https://github.com/deskflow/deskflow/issues/new/choose)
+-  1. When reporting issues make sure you include the initial version tested as well as the version of the continuous used when testing. Use the about dialogs copy button to get this information.
+-  1. Include logs when reporting 
+-  1. Use `<details> <summary><h3>TITLE</h3></summary LONG BLOCK TEXT</details>` tags to wrap logs and other lengthy blocks so they are collapse-able
+-  1. Fill out the bug form completely, when relevant include info about the both server and clients
++Please include:
++
++1. What you did, what happened and what you expected.
++2. The system version of each computer and whether it is the controller.
++3. The DeskSkim version. Copy it from Help → About.
++4. The diagnostic file. Turn on “Detailed log” under Settings → Diagnostics, reproduce the problem and export. Review the file before you upload it.
++
++DeskSkim 基于 Deskflow。请不要把 DeskSkim 的问题报告给 Deskflow。
++DeskSkim is based on Deskflow. Please do not report DeskSkim problems to the Deskflow project.
+diff --git a/docs/Security.md b/docs/Security.md
+--- a/docs/Security.md
++++ b/docs/Security.md
+@@ -1,22 +1,5 @@
+-# Security Policy
++# 安全问题 · Security
+ 
+-## Supported Versions
++请不要在公开的问题列表里描述安全漏洞。使用 GitHub 的 [私密报告](https://github.com/jacksonlin-infra/deskskim/security/advisories/new)，并尽量附上重现步骤。
+ 
+-The latest minor release is supported and receives security updates:
+-https://github.com/deskflow/deskflow/releases
+-
+-## Reporting a Vulnerability
+-
+-Please report vulnerabilities privately, not on the public issue tracker.
+-
+-Use GitHub's private reporting form:
+-https://github.com/deskflow/deskflow/security/advisories/new
+-
+-That opens a draft advisory only visible to maintainers. Include a proof of concept
+-if you have one.
+-
+-## What happens next
+-
+-We land the fix on master, ship it in a continuous build, then publish the advisory
+-and proof of concept together, so a fixed build is always available at the point the
+-details go public. You will be credited in the advisory unless you ask otherwise.
++Please do not describe vulnerabilities in public issues. Use GitHub's [private report form](https://github.com/jacksonlin-infra/deskskim/security/advisories/new) and include steps to reproduce if you can.
+diff --git a/docs/Readme.md b/docs/Readme.md
+--- a/docs/Readme.md
++++ b/docs/Readme.md
+@@ -1,18 +1,12 @@
+-# Deskflow
++# DeskSkim
+ 
+-Deskflow is a free and open source keyboard and mouse sharing app. Use the keyboard, mouse, or trackpad of one computer to control nearby computers, and work seamlessly between them.
++用一套键盘和鼠标控制多台电脑，并在它们之间共享剪贴板、截图、文件和麦克风。
++Use one keyboard and mouse across several computers, and share the clipboard, screenshots, files and microphone between them.
+ 
+-[Homepage](https://deskflow.org) [Code](https://github.com/deskflow/deskflo)
++- [使用帮助 · Help](HelpMain.md)
++- [代码 · Source code](https://github.com/jacksonlin-infra/deskskim)
++- [报告问题 · Report a problem](Issues.md)
++- [安全问题 · Security](Security.md)
+ 
+-## Getting help online
+-
+- - View the [wiki](https://github.com/deskflow/deskflow/wiki) Online resource
+-
+-### Chat with us
+- - Main discussion on Matrix: [`#deskflow:matrix.org`](https://matrix.to/#/#deskflow:matrix.org) ([Matrix clients](https://matrix.org/ecosystem/clients/))
+- - Discussion also happens on IRC: `#deskflow` or `#deskflow-dev` on [Libera Chat](https://libera.chat/)
+- - Start a [new discussion](https://github.com/deskflow/deskflow/discussions) on our GitHub project.
+-
+-## Reporting security issues
+-
+-Check [Security](Security.md) to find out how to report security issues.
++DeskSkim 基于 [Deskflow](https://github.com/deskflow/deskflow) 1.27.0。
++DeskSkim is based on [Deskflow](https://github.com/deskflow/deskflow) 1.27.0.

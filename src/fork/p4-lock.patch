@@ -1,0 +1,412 @@
+--- a/src/lib/server/InputSessions.h
++++ b/src/lib/server/InputSessions.h
+@@ -8,6 +8,7 @@
+ #include <QByteArray>
+ #include "net/ExtensionProtocol.h"
+ #include "net/AudioAssociation.h"
++#include "net/LockAction.h"
+
+ #include <QDeadlineTimer>
+ #include <QHash>
+@@ -34,6 +35,7 @@
+     m_sessions.insert(connection, {verifiedFingerprint, QUuid::createUuid(), associationToken,
+                                    deskskim::audioAssociation(deskskim::AudioStream::Control, associationToken),
+                                    deskskim::audioAssociation(deskskim::AudioStream::Media, associationToken),
++                                   deskskim::lockAssociation(associationToken),
+                                    QDeadlineTimer(45000)});
+     return true;
+   }
+@@ -47,6 +49,11 @@
+   {
+     return claim(fingerprint, token, stream == deskskim::AudioStream::Control ? &Session::audioControl :
+                                                                               &Session::audioMedia);
++  }
++
++  QUuid claimLock(const QByteArray &fingerprint, const QByteArray &token)
++  {
++    return claim(fingerprint, token, &Session::lock);
+   }
+
+ private:
+@@ -98,6 +105,7 @@
+     QByteArray token;
+     QByteArray audioControl;
+     QByteArray audioMedia;
++    QByteArray lock;
+     QDeadlineTimer expires;
+   };
+
+--- a/src/lib/base/EventTypes.h
++++ b/src/lib/base/EventTypes.h
+@@ -152,6 +152,7 @@
+   ServerLockCursorToComputer,
+   ServerCaptureRegion,
+   ServerAdjustMicrophone,
++  ServerLockGroup,
+
+   /// This event is sent when the computer has been switched to a client.
+   ServerComputerSwitched,
+--- a/src/lib/server/InputFilter.h
++++ b/src/lib/server/InputFilter.h
+@@ -139,6 +139,18 @@
+     IEventQueue *m_events;
+   };
+
++  class LockGroupAction : public Action
++  {
++  public:
++    explicit LockGroupAction(IEventQueue *events) : m_events(events) {}
++    Action *clone() const override { return new LockGroupAction(*this); }
++    std::string format() const override { return "lockGroup"; }
++    void perform(const Event &event) override;
++
++  private:
++    IEventQueue *m_events;
++  };
++
+   class MicrophoneAction : public Action
+   {
+   public:
+--- a/src/lib/server/InputFilter.cpp
++++ b/src/lib/server/InputFilter.cpp
+@@ -203,6 +203,12 @@
+ void InputFilter::CaptureRegionAction::perform(const Event &event)
+ {
+   m_events->addEvent(Event(EventTypes::ServerCaptureRegion, event.getTarget(), nullptr,
++                           Event::EventFlags::DeliverImmediately));
++}
++
++void InputFilter::LockGroupAction::perform(const Event &event)
++{
++  m_events->addEvent(Event(EventTypes::ServerLockGroup, event.getTarget(), nullptr,
+                            Event::EventFlags::DeliverImmediately));
+ }
+
+--- a/src/lib/server/Config.cpp
++++ b/src/lib/server/Config.cpp
+@@ -885,6 +885,12 @@
+     action = new InputFilter::CaptureRegionAction(m_events);
+   }
+
++  else if (name == "lockGroup") {
++    if (!args.empty())
++      throw ServerConfigReadException(s, "syntax for action: lockGroup");
++    action = new InputFilter::LockGroupAction(m_events);
++  }
++
+   else if (name == "microphone") {
+     using Mode = InputFilter::MicrophoneAction::Mode;
+     static const std::map<std::string, Mode> modes{{"follow", Mode::Follow}, {"fixCurrent", Mode::FixCurrent},
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -168,6 +168,13 @@
+   {
+     return m_inputSessions.claimAudio(fingerprint, token, stream);
+   }
++  QUuid claimLock(const QByteArray &fingerprint, const QByteArray &token)
++  {
++    return m_inputSessions.claimLock(fingerprint, token);
++  }
++  std::vector<deskskim::LockTarget> lockTargets() const;
++  void publishLockResults(const QJsonObject &results) const;
++
+   bool hasInputGeneration(const QUuid &generation) const
+   {
+     return m_inputSessions.containsGeneration(generation);
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -120,6 +120,10 @@
+     if (m_clientListener)
+       m_clientListener->startCapture();
+   });
++  m_events->addHandler(EventTypes::ServerLockGroup, m_inputFilter, [this](const auto &) {
++    if (m_clientListener)
++      m_clientListener->lockGroup();
++  });
+   m_events->addHandler(EventTypes::ServerAdjustMicrophone, m_inputFilter, [this](const auto &event) {
+     const auto *info = static_cast<const MicrophoneInfo *>(event.getDataObject());
+     if (m_clientListener && info)
+@@ -183,6 +187,7 @@
+   m_events->removeHandler(PrimaryComputerFakeInputEnd, m_inputFilter);
+   m_events->removeHandler(ServerCaptureRegion, m_inputFilter);
+   m_events->removeHandler(ServerAdjustMicrophone, m_inputFilter);
++  m_events->removeHandler(ServerLockGroup, m_inputFilter);
+   m_events->removeHandler(Timer, this);
+   stopSwitch();
+
+@@ -340,6 +345,28 @@
+   for (auto index = m_clients.begin(); index != m_clients.end(); ++index) {
+     list.push_back(index->first);
+   }
++}
++
++std::vector<deskskim::LockTarget> Server::lockTargets() const
++{
++  const auto primaryName = getName(m_primaryClient);
++  std::vector<deskskim::LockTarget> targets;
++  for (const auto &name : *m_config) {
++    if (name == primaryName)
++      continue;
++    const auto found = m_clients.find(name);
++    const bool online = found != m_clients.end();
++    targets.push_back({QString::fromStdString(name), online ? m_inputSessions.generation(found->second) : QUuid{},
++                       online, false});
++  }
++  return targets;
++}
++
++void Server::publishLockResults(const QJsonObject &results) const
++{
++  const auto json = QJsonDocument(results).toJson(QJsonDocument::Compact);
++  LOG_INFO("group lock %s", json.constData());
++  ipcSendToClient("groupLockResults", QString::fromUtf8(json));
+ }
+
+ void Server::sendConnectedClientsIpc() const
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -23,6 +23,7 @@
+ #include <vector>
+
+ namespace deskskim {
++class LockBatch;
+ enum class AudioStream;
+ class AudioSender;
+ class WinCapture;
+@@ -65,6 +66,7 @@
+
+   void setServer(Server *server);
+   void startCapture();
++  void lockGroup();
+   void adjustMicrophone(InputFilter::MicrophoneAction::Mode mode);
+   void cancelCapture();
+   bool capturingArea() const { return m_capture != nullptr; }
+@@ -102,6 +104,8 @@
+   void updateClipboard();
+   void updateAudio();
+   bool readAudio(SecureSocket *socket);
++  bool readLock(SecureSocket *socket);
++  void updateLock();
+   SecureSocket *audioSocket(const QUuid &generation, deskskim::AudioStream kind) const;
+   void sendAudioCommands(const std::vector<deskskim::AudioRouteCommand> &commands);
+   bool readClipboard(SecureSocket *socket);
+@@ -136,8 +140,13 @@
+     bool supportsCapture = false;
+     std::optional<deskskim::AudioStream> audio;
+     bool audioSuspended = false;
++    bool lock = false;
+   };
+   std::map<SecureSocket *, Extension> m_extensions;
++  EventQueueTimer *m_lockTimer = nullptr;
++  std::unique_ptr<deskskim::LockBatch> m_lockBatch;
++  QDeadlineTimer m_localLockDue;
++  bool m_localLockRequested = false;
+   EventQueueTimer *m_audioTimer = nullptr;
+   std::unique_ptr<deskskim::AudioSender> m_audioSender;
+   bool m_syntheticAudio = false;
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -12,6 +12,9 @@
+ #include "desktopclipboard.h"
+ #include "desktopcapture.h"
+ #include "wire.h"
++#include "net/LockAction.h"
++
++#include <QDateTime>
+ #ifdef Q_OS_WIN
+ #include "capture_win.h"
+ #endif
+@@ -123,6 +126,12 @@
+   using enum EventTypes;
+   LOG_VERBOSE("stop listening for clients");
+   cancelCapture();
++  if (m_lockTimer) {
++    m_events->removeHandlers(m_lockTimer);
++    m_events->deleteTimer(m_lockTimer);
++    m_lockTimer = nullptr;
++  }
++  m_lockBatch.reset();
+   if (m_clipboardTimer) {
+     m_events->removeHandlers(m_clipboardTimer);
+     m_events->deleteTimer(m_clipboardTimer);
+@@ -270,6 +279,11 @@
+       closeExtension(socket);
+     return;
+   }
++  if (channel.lock) {
++    if (!readLock(socket))
++      closeExtension(socket);
++    return;
++  }
+   if (channel.audio) {
+     if (!readAudio(socket))
+       closeExtension(socket);
+@@ -290,6 +304,18 @@
+   }
+
+   auto status = ext::Status::Invalid;
++  if (request.startsWith(deskskim::lockChannelMagic)) {
++    if (request[4] == ext::ProtocolMajor && request[5] == ext::ProtocolMinor &&
++        ext::capabilities(request, true) == 0 && ext::payloadLimit(request, true) == 0) {
++      channel.generation = m_server->claimLock(socket->verifiedPeer().data, request.last(ext::TokenSize));
++      channel.lock = !channel.generation.isNull();
++      status = channel.lock ? ext::Status::Accepted : ext::Status::Unauthorized;
++    }
++    const auto response = ext::reply(status, channel.generation);
++    socket->write(response.constData(), response.size());
++    channel.replied = true;
++    return;
++  }
+   using deskskim::AudioStream;
+   const auto control = request.startsWith(deskskim::audioStreamMagic(AudioStream::Control));
+   if (control || request.startsWith(deskskim::audioStreamMagic(AudioStream::Media))) {
+@@ -460,6 +486,81 @@
+   }
+ }
+
++void ClientListener::lockGroup()
++{
++  if (m_lockBatch)
++    return;
++  auto peers = m_server->lockTargets();
++  for (auto &peer : peers) {
++    for (const auto &[socket, channel] : m_extensions) {
++      if (channel.lock && channel.generation == peer.inputSession &&
++          m_server->hasInputGeneration(channel.generation) && socket->outputPending() < deskskim::lockMessageBytes) {
++        peer.available = true;
++        break;
++      }
++    }
++  }
++  const auto now = QDateTime::currentMSecsSinceEpoch();
++  m_lockBatch = std::make_unique<deskskim::LockBatch>(peers, now);
++  const auto bytes = deskskim::encodeLockMessage(m_lockBatch->message());
++  for (const auto &peer : peers) {
++    if (!peer.available)
++      continue;
++    for (const auto &[socket, channel] : m_extensions) {
++      if (channel.lock && channel.generation == peer.inputSession)
++        socket->write(bytes.constData(), bytes.size());
++    }
++  }
++  m_server->publishLockResults(m_lockBatch->results(now));
++  m_localLockDue = QDeadlineTimer(250);
++  m_localLockRequested = false;
++  m_lockTimer = m_events->newTimer(0.1, nullptr);
++  m_events->addHandler(EventTypes::Timer, m_lockTimer, [this](const auto &) { updateLock(); });
++}
++
++void ClientListener::updateLock()
++{
++  using deskskim::LockCode;
++  const auto now = QDateTime::currentMSecsSinceEpoch();
++  if (!m_localLockRequested && m_localLockDue.hasExpired()) {
++    m_localLockRequested = true;
++    if (deskskim::desktopLocked().value_or(false))
++      m_lockBatch->reportLocal(LockCode::Locked);
++    else
++      m_lockBatch->reportLocal(deskskim::requestDesktopLock() ? LockCode::Requested : LockCode::Failed);
++    m_server->publishLockResults(m_lockBatch->results(now));
++  }
++  if (now < m_lockBatch->message().expires)
++    return;
++
++  if (m_localLockRequested && deskskim::desktopLocked().value_or(false))
++    m_lockBatch->reportLocal(LockCode::Locked);
++  m_server->publishLockResults(m_lockBatch->results(now));
++  m_events->removeHandlers(m_lockTimer);
++  m_events->deleteTimer(m_lockTimer);
++  m_lockTimer = nullptr;
++  m_lockBatch.reset();
++}
++
++bool ClientListener::readLock(SecureSocket *socket)
++{
++  const auto &channel = m_extensions.at(socket);
++  if (!m_server->hasInputGeneration(channel.generation) || socket->getSize() > 8 * deskskim::lockMessageBytes)
++    return false;
++  while (socket->getSize() >= deskskim::lockMessageBytes) {
++    QByteArray bytes(deskskim::lockMessageBytes, Qt::Uninitialized);
++    if (socket->read(bytes.data(), bytes.size()) != bytes.size())
++      return false;
++    const auto status = deskskim::decodeLockMessage(bytes);
++    if (!status || status->code == deskskim::LockCode::Request)
++      return false;
++    const auto now = QDateTime::currentMSecsSinceEpoch();
++    if (m_lockBatch && m_lockBatch->report(channel.generation, *status, now))
++      m_server->publishLockResults(m_lockBatch->results(now));
++  }
++  return true;
++}
++
+ bool ClientListener::readClipboard(SecureSocket *socket)
+ {
+   const auto &channel = m_extensions.at(socket);
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -11,6 +11,7 @@
+ #include "desktopclipboard.h"
+ #include "desktopcapture.h"
+ #include "helper.h"
++#include "lock_client.h"
+
+ #include "arch/Arch.h"
+ #include "base/IEventQueue.h"
+@@ -514,6 +515,12 @@
+   if (!input || input->inputAssociationToken().isEmpty())
+     return;
+
++  if (qEnvironmentVariableIntValue("DESKSKIM_ENABLE_REMOTE_LOCK") == 1 && input->verifiedPeer().isValid()) {
++    m_lockClient = std::make_unique<deskskim::LockClient>();
++    m_lockClient->start(QString::fromStdString(m_serverAddress.getHostname()), m_serverAddress.getPort(),
++                        Settings::value(Settings::Security::Certificate).toString(), input->verifiedPeer().data,
++                        input->inputAssociationToken());
++  }
+ #ifdef Q_OS_MACOS
+   if (qEnvironmentVariableIsSet("DESKSKIM_AUDIO_OUTPUT") && input->verifiedPeer().isValid()) {
+     m_audioHelper = std::make_unique<deskskim::AudioHelper>();
+@@ -746,6 +753,7 @@
+ void Client::cleanupStream()
+ {
+   m_audioHelper.reset();
++  m_lockClient.reset();
+   closeExtension();
+   delete m_stream;
+   m_stream = nullptr;
+--- a/src/lib/client/Client.h
++++ b/src/lib/client/Client.h
+@@ -25,6 +25,7 @@
+ class DesktopClipboard;
+ class DesktopCapture;
+ class AudioHelper;
++class LockClient;
+ }
+
+ class Event;
+@@ -247,6 +248,7 @@
+   QUuid m_lastCapture;
+   std::unique_ptr<deskskim::DesktopCapture> m_desktopCapture;
+   std::unique_ptr<deskskim::AudioHelper> m_audioHelper;
++  std::unique_ptr<deskskim::LockClient> m_lockClient;
+   std::unique_ptr<deskskim::ClipboardSocket> m_clipboardSocket;
+   std::unique_ptr<deskskim::DesktopClipboard> m_desktopClipboard;
+   deskflow::IStream *m_stream = nullptr;
+--- a/src/lib/server/CMakeLists.txt
++++ b/src/lib/server/CMakeLists.txt
+@@ -41,7 +41,7 @@
+   Server.h
+ )
+
+-target_link_libraries(server PUBLIC common PRIVATE net deskskim-native-clipboard deskskim-audio-route)
++target_link_libraries(server PUBLIC common PRIVATE net deskskim-native-clipboard deskskim-audio-route deskskim-actions)
+
+ if(UNIX)
+   target_link_libraries(server PUBLIC app)
+--- a/src/lib/client/CMakeLists.txt
++++ b/src/lib/client/CMakeLists.txt
+@@ -14,4 +14,4 @@
+   ServerProxy1_8.h
+ )
+
+-target_link_libraries(client PUBLIC common PRIVATE deskskim-native-clipboard deskskim-audio-route)
++target_link_libraries(client PUBLIC common PRIVATE deskskim-native-clipboard deskskim-audio-route deskskim-actions)

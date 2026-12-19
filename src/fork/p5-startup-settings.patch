@@ -1,0 +1,937 @@
+diff --git a/src/lib/common/Settings.cpp b/src/lib/common/Settings.cpp
+--- a/src/lib/common/Settings.cpp
++++ b/src/lib/common/Settings.cpp
+@@ -507,7 +507,7 @@
+ {
+   const QStringList knownGroups = instance()->m_settings->childGroups();
+   for (const auto &group : knownGroups) {
+-    if (m_validGroup.contains(group) || knownComputers.contains(group))
++    if (m_validGroup.contains(group) || group == QStringLiteral("deskskimProduct") || knownComputers.contains(group))
+       continue;
+     instance()->m_settings->remove(group);
+   }
+diff --git a/src/lib/gui/CMakeLists.txt b/src/lib/gui/CMakeLists.txt
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -29,6 +29,8 @@
+   product/ProductView.cpp
+   product/ProductView.h
+   product/ProductSettings.h
++  product/ProductStartup.cpp
++  product/ProductStartup.h
+   product/SessionMonitor.cpp
+   product/SessionMonitor.h
+   product/SessionPolicy.cpp
+diff --git a/src/lib/gui/config/ServerConfig.cpp b/src/lib/gui/config/ServerConfig.cpp
+--- a/src/lib/gui/config/ServerConfig.cpp
++++ b/src/lib/gui/config/ServerConfig.cpp
+@@ -32,6 +32,21 @@
+ 
+ };
+ 
++static Hotkey defaultHotkey(Qt::Key key, Action::Type type)
++{
++  const auto modifiers = Qt::ControlModifier | Qt::AltModifier;
++  KeySequence sequence;
++  sequence.appendKey(Qt::Key_Control, Qt::ControlModifier);
++  sequence.appendKey(Qt::Key_Alt, Qt::AltModifier);
++  sequence.appendKey(key, modifiers);
++  Action action;
++  action.setType(static_cast<int>(type));
++  Hotkey hotkey;
++  hotkey.setKeySequence(sequence);
++  hotkey.addAction(action);
++  return hotkey;
++}
++
+ ServerConfig::ServerConfig(int columns, int rows) : m_computers(columns), m_columns(columns), m_rows(rows)
+ {
+   recall();
+@@ -125,6 +140,7 @@
+   }
+   settings().endArray();
+ 
++  const bool hasSavedHotkeys = settings().get().contains("hotkeys/size");
+   int numHotkeys = settings().beginReadArray("hotkeys");
+   for (int i = 0; i < numHotkeys; i++) {
+     settings().setArrayIndex(i);
+@@ -133,6 +149,11 @@
+     hotkeys().append(h);
+   }
+   settings().endArray();
++
++  if (!hasSavedHotkeys) {
++    hotkeys().append(defaultHotkey(Qt::Key_L, Action::Type::lockGroup));
++    hotkeys().append(defaultHotkey(Qt::Key_S, Action::Type::captureRegion));
++  }
+ 
+   settings().endGroup();
+   if (Settings::value(Settings::Core::CoreMode).value<Settings::CoreMode>() == Settings::CoreMode::Server)
+diff --git a/src/lib/gui/dialogs/SettingsDialog.cpp b/src/lib/gui/dialogs/SettingsDialog.cpp
+--- a/src/lib/gui/dialogs/SettingsDialog.cpp
++++ b/src/lib/gui/dialogs/SettingsDialog.cpp
+@@ -14,6 +14,8 @@
+ #include "common/Settings.h"
+ #include "gui/TlsUtility.h"
+ #include "gui/core/NetworkMonitor.h"
++#include "gui/product/ProductSettings.h"
++#include "gui/product/ProductStartup.h"
+ #include "gui/widgets/SettingsDialogButtonBox.h"
+ 
+ #include <QComboBox>
+@@ -22,6 +24,7 @@
+ #include <QMessageBox>
+ 
+ using namespace deskflow::gui;
++namespace product = deskskim::product;
+ 
+ SettingsDialog::SettingsDialog(QWidget *parent)
+     : QWidget(parent),
+@@ -31,7 +34,7 @@
+ 
+   ui->setupUi(this);
+   ui->cbAutoUpdate->hide();
+-  ui->formLayout_2->setRowVisible(ui->widget, false);
++  ui->windowOnStartRow->hide();
+   layout()->setContentsMargins(0, 0, 0, 0);
+   layout()->setSpacing(12);
+   layout()->addWidget(m_buttonBox);
+@@ -110,6 +113,8 @@
+   connect(ui->comboTlsKeyLength, &QComboBox::currentIndexChanged, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->rbAutoHide, &QRadioButton::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbPreventSleep, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
++  connect(ui->cbLaunchAtLogin, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
++  connect(ui->cbStartSharingWithApp, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->rbCloseToTray, &QRadioButton::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbElevateDaemon, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+   connect(ui->cbAutoUpdate, &QCheckBox::toggled, this, &SettingsDialog::setButtonBoxEnabledButtons);
+@@ -185,7 +190,12 @@
+           .arg(kAppName)
+   );
+-  if (result == QMessageBox::Yes)
+-    Q_EMIT requestRemoveAllSettings();
++  if (result != QMessageBox::Yes)
++    return;
++  if (product::launchesAtLogin() && !product::setLaunchAtLogin(false)) {
++    QMessageBox::warning(this, tr("Could not save settings"), tr("Could not update DeskSkim's login startup entry."));
++    return;
++  }
++  Q_EMIT requestRemoveAllSettings();
+ }
+ 
+ void SettingsDialog::updateText()
+@@ -210,6 +220,12 @@
+ 
+ void SettingsDialog::save()
+ {
++  const bool launchAtLogin = ui->cbLaunchAtLogin->isChecked();
++  if (launchAtLogin != product::launchesAtLogin() && !product::setLaunchAtLogin(launchAtLogin)) {
++    QMessageBox::warning(this, tr("Could not save settings"), tr("Could not update DeskSkim's login startup entry."));
++    return;
++  }
++  Settings::setValue(product::kStartSharingWithApp, ui->cbStartSharingWithApp->isChecked());
+   Settings::setValue(Settings::Core::Port, ui->sbPort->value());
+   Settings::setValue(Settings::Core::Interface, ui->comboInterface->currentData());
+   Settings::setValue(Settings::Log::Level, ui->comboLogLevel->currentData());
+@@ -249,6 +265,8 @@
+ 
+ void SettingsDialog::loadFromConfig()
+ {
++  ui->cbLaunchAtLogin->setChecked(product::launchesAtLogin());
++  ui->cbStartSharingWithApp->setChecked(Settings::value(product::kStartSharingWithApp).toBool());
+   ui->sbPort->setValue(Settings::value(Settings::Core::Port).toInt());
+   ui->comboLogLevel->setCurrentIndex(
+       ui->comboLogLevel->findData(Settings::logLevelText(), Qt::UserRole, Qt::MatchFixedString)
+@@ -372,6 +390,8 @@
+   ui->btnClearAllSettings->setEnabled(writable);
+   ui->cbAutoUpdate->setEnabled(writable);
+   ui->cbPreventSleep->setEnabled(writable);
++  ui->cbLaunchAtLogin->setEnabled(writable);
++  ui->cbStartSharingWithApp->setEnabled(writable);
+   ui->lineTlsCertPath->setEnabled(writable);
+   ui->comboTlsKeyLength->setEnabled(writable);
+   ui->rbCloseToTray->setEnabled(writable);
+@@ -413,6 +433,8 @@
+   const bool ignoreInterface = !m_interfaceSetOnLoad && (ui->comboInterface->currentIndex() == 0);
+ 
+   bool modified =
++      (ui->cbLaunchAtLogin->isChecked() != product::launchesAtLogin()) ||
++      (ui->cbStartSharingWithApp->isChecked() != Settings::value(product::kStartSharingWithApp).toBool()) ||
+       (ui->sbPort->value() != Settings::value(Settings::Core::Port).toInt()) ||
+       (ui->comboLogLevel->currentData() != Settings::logLevelText()) ||
+       (ui->groupLogToFile->isChecked() != Settings::value(Settings::Log::ToFile).toBool()) ||
+@@ -447,6 +469,7 @@
+       static_cast<int>(LogLevel::fromOption(Settings::defaultValue(Settings::Log::Level).toString()));
+ 
+   return (
++      !ui->cbLaunchAtLogin->isChecked() && !ui->cbStartSharingWithApp->isChecked() &&
+       (ui->sbPort->value() == Settings::defaultValue(Settings::Core::Port).toInt()) &&
+       (ui->comboLogLevel->currentIndex() == logLevelIndex) &&
+       (ui->groupLogToFile->isChecked() == Settings::defaultValue(Settings::Log::ToFile).toBool()) &&
+@@ -474,6 +497,8 @@
+ 
+ void SettingsDialog::resetToDefault()
+ {
++  ui->cbLaunchAtLogin->setChecked(false);
++  ui->cbStartSharingWithApp->setChecked(false);
+   ui->sbPort->setValue(Settings::defaultValue(Settings::Core::Port).toInt());
+   ui->comboLogLevel->setCurrentIndex(
+       static_cast<int>(LogLevel::fromOption(Settings::defaultValue(Settings::Log::Level).toString()))
+diff --git a/src/lib/gui/dialogs/SettingsDialog.ui b/src/lib/gui/dialogs/SettingsDialog.ui
+--- a/src/lib/gui/dialogs/SettingsDialog.ui
++++ b/src/lib/gui/dialogs/SettingsDialog.ui
+@@ -50,13 +50,99 @@
+        </widget>
+       </item>
+       <item>
+-       <widget class="QCheckBox" name="cbPreventSleep">
++       <layout class="QHBoxLayout" name="cbPreventSleepLayout" stretch="1,0">
++        <item>
++         <widget class="QLabel" name="cbPreventSleepLabel">
+           <property name="text">
+            <string>Prevent this computer from going to sleep</string>
+           </property>
++          <property name="buddy">
++           <cstring>cbPreventSleep</cstring>
++          </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QCheckBox" name="cbPreventSleep">
++          <property name="accessibleName">
++           <string>Prevent this computer from going to sleep</string>
++          </property>
+          </widget>
+         </item>
+        </layout>
++      </item>
++      <item>
++       <layout class="QHBoxLayout" name="cbLaunchAtLoginLayout" stretch="1,0">
++        <item>
++         <widget class="QLabel" name="cbLaunchAtLoginLabel">
++          <property name="text">
++           <string>Launch at login</string>
++          </property>
++          <property name="buddy">
++           <cstring>cbLaunchAtLogin</cstring>
++          </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QCheckBox" name="cbLaunchAtLogin">
++          <property name="toolTip">
++           <string>Open DeskSkim after you sign in to this computer.</string>
++          </property>
++          <property name="accessibleName">
++           <string>Launch at login</string>
++          </property>
++         </widget>
++        </item>
++       </layout>
++      </item>
++      <item>
++       <layout class="QHBoxLayout" name="cbStartSharingWithAppLayout" stretch="1,0">
++        <item>
++         <widget class="QLabel" name="cbStartSharingWithAppLabel">
++          <property name="text">
++           <string>Start sharing on launch</string>
++          </property>
++          <property name="buddy">
++           <cstring>cbStartSharingWithApp</cstring>
++          </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QCheckBox" name="cbStartSharingWithApp">
++          <property name="toolTip">
++           <string>Start sharing or connect to the configured controller when DeskSkim opens.</string>
++          </property>
++          <property name="accessibleName">
++           <string>Start sharing on launch</string>
++          </property>
++         </widget>
++        </item>
++       </layout>
++      </item>
++     </layout>
+     </widget>
+    </item>
+    <item>
+@@ -91,18 +177,25 @@
+        </widget>
+       </item>
+       <item>
+-        <layout class="QFormLayout" name="formLayout_2">
+-         <property name="labelAlignment">
+-          <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+-         </property>
+-         <item row="0" column="0">
++       <widget class="QWidget" name="windowOnStartRow">
++        <layout class="QHBoxLayout" name="windowOnStartRowLayout" stretch="1,0">
++         <item>
+           <widget class="QLabel" name="label_3">
+            <property name="text">
+             <string>When the application starts</string>
+            </property>
++           <property name="settingsLabel" stdset="0">
++            <bool>true</bool>
++           </property>
++           <property name="wordWrap">
++            <bool>true</bool>
++           </property>
++           <property name="alignment">
++            <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++           </property>
+           </widget>
+          </item>
+-         <item row="0" column="1">
++         <item>
+           <widget class="QWidget" name="widget" native="true">
+            <layout class="QVBoxLayout" name="verticalLayout_2">
+             <item>
+@@ -122,17 +215,41 @@
+            </layout>
+           </widget>
+          </item>
+-         <item row="1" column="0">
++         <property name="topMargin">
++          <number>0</number>
++         </property>
++         <property name="bottomMargin">
++          <number>0</number>
++         </property>
++         <property name="leftMargin">
++          <number>0</number>
++         </property>
++         <property name="rightMargin">
++          <number>0</number>
++         </property>
++        </layout>
++       </widget>
++      </item>
++      <item>
++       <widget class="QWidget" name="windowOnCloseRow">
++        <layout class="QHBoxLayout" name="windowOnCloseRowLayout" stretch="1,0">
++         <item>
+           <widget class="QLabel" name="label">
+            <property name="text">
+             <string>When the main window is closed</string>
+            </property>
++           <property name="settingsLabel" stdset="0">
++            <bool>true</bool>
++           </property>
++           <property name="wordWrap">
++            <bool>true</bool>
++           </property>
+            <property name="alignment">
+-            <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
++            <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+            </property>
+           </widget>
+          </item>
+-         <item row="1" column="1">
++         <item>
+           <widget class="QWidget" name="widget_2" native="true">
+            <layout class="QVBoxLayout" name="verticalLayout_13">
+             <item>
+@@ -152,16 +269,52 @@
+            </layout>
+           </widget>
+          </item>
++         <property name="topMargin">
++          <number>0</number>
++         </property>
++         <property name="bottomMargin">
++          <number>0</number>
++         </property>
++         <property name="leftMargin">
++          <number>0</number>
++         </property>
++         <property name="rightMargin">
++          <number>0</number>
++         </property>
+         </layout>
++       </widget>
+       </item>
+       <item>
+-        <widget class="QCheckBox" name="cbShowVersion">
++       <layout class="QHBoxLayout" name="cbShowVersionLayout" stretch="1,0">
++        <item>
++         <widget class="QLabel" name="cbShowVersionLabel">
+           <property name="text">
+            <string>Include version in the window title</string>
+           </property>
++          <property name="buddy">
++           <cstring>cbShowVersion</cstring>
++          </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QCheckBox" name="cbShowVersion">
++          <property name="accessibleName">
++           <string>Include version in the window title</string>
++          </property>
+          </widget>
+         </item>
+        </layout>
++      </item>
++     </layout>
+     </widget>
+    </item>
+    <item>
+@@ -196,11 +349,11 @@
+        </widget>
+       </item>
+       <item>
+-        <layout class="QHBoxLayout" name="horizontalLayout_4">
++       <layout class="QHBoxLayout" name="comboLogLevelLayout" stretch="1,0">
+         <item>
+          <widget class="QLabel" name="lblLogLevel">
+           <property name="sizePolicy">
+-            <sizepolicy hsizetype="Maximum" vsizetype="Fixed">
++           <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+@@ -208,10 +361,26 @@
+           <property name="text">
+            <string>Level</string>
+           </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
+          </widget>
+         </item>
+         <item>
+-          <widget class="QComboBox" name="comboLogLevel"/>
++         <widget class="QComboBox" name="comboLogLevel">
++          <property name="maximumSize">
++           <size>
++            <width>240</width>
++            <height>16777215</height>
++           </size>
++          </property>
++         </widget>
+         </item>
+        </layout>
+       </item>
+@@ -272,6 +441,15 @@
+               <property name="text">
+                <string>Log path</string>
+               </property>
++              <property name="settingsLabel" stdset="0">
++               <bool>true</bool>
++              </property>
++              <property name="wordWrap">
++               <bool>true</bool>
++              </property>
++              <property name="alignment">
++               <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++              </property>
+              </widget>
+             </item>
+             <item>
+@@ -329,13 +507,36 @@
+        </widget>
+       </item>
+       <item>
+-        <widget class="QCheckBox" name="cbGuiDebug">
++       <layout class="QHBoxLayout" name="cbGuiDebugLayout" stretch="1,0">
++        <item>
++         <widget class="QLabel" name="cbGuiDebugLabel">
+           <property name="text">
+            <string>Enable GUI debug messages</string>
+           </property>
++          <property name="buddy">
++           <cstring>cbGuiDebug</cstring>
++          </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QCheckBox" name="cbGuiDebug">
++          <property name="accessibleName">
++           <string>Enable GUI debug messages</string>
++          </property>
+          </widget>
+         </item>
+        </layout>
++      </item>
++     </layout>
+     </widget>
+    </item>
+    <item>
+@@ -370,11 +571,11 @@
+        </widget>
+       </item>
+       <item>
+-        <layout class="QHBoxLayout" name="horizontalLayout">
++       <layout class="QHBoxLayout" name="comboInterfaceLayout" stretch="1,0">
+         <item>
+          <widget class="QLabel" name="lblNetworkIp">
+           <property name="sizePolicy">
+-            <sizepolicy hsizetype="Maximum" vsizetype="Fixed">
++           <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+@@ -382,6 +583,15 @@
+           <property name="text">
+            <string>Network IP</string>
+           </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
+          </widget>
+         </item>
+         <item>
+@@ -397,32 +607,22 @@
+             <string>Automatic</string>
+            </property>
+           </item>
+-          </widget>
+-         </item>
+-         <item>
+-          <spacer name="horizontalSpacer">
+-           <property name="orientation">
+-            <enum>Qt::Orientation::Horizontal</enum>
+-           </property>
+-           <property name="sizeType">
+-            <enum>QSizePolicy::Policy::Expanding</enum>
+-           </property>
+-           <property name="sizeHint" stdset="0">
++          <property name="maximumSize">
+            <size>
+-             <width>25</width>
+-             <height>20</height>
++            <width>240</width>
++            <height>16777215</height>
+            </size>
+           </property>
+-          </spacer>
++         </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+-        <layout class="QHBoxLayout" name="horizontalLayout_6">
++       <layout class="QHBoxLayout" name="sbPortLayout" stretch="1,0">
+         <item>
+          <widget class="QLabel" name="lblPort">
+           <property name="sizePolicy">
+-            <sizepolicy hsizetype="Maximum" vsizetype="Fixed">
++           <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+@@ -430,6 +630,15 @@
+           <property name="text">
+            <string>Port</string>
+           </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
+          </widget>
+         </item>
+         <item>
+@@ -451,19 +660,6 @@
+           </property>
+          </widget>
+         </item>
+-         <item>
+-          <spacer name="horizontalSpacer_3">
+-           <property name="orientation">
+-            <enum>Qt::Orientation::Horizontal</enum>
+-           </property>
+-           <property name="sizeHint" stdset="0">
+-            <size>
+-             <width>40</width>
+-             <height>20</height>
+-            </size>
+-           </property>
+-          </spacer>
+-         </item>
+        </layout>
+       </item>
+       <item>
+@@ -517,6 +713,15 @@
+               <property name="text">
+                <string>Certificate</string>
+               </property>
++              <property name="settingsLabel" stdset="0">
++               <bool>true</bool>
++              </property>
++              <property name="wordWrap">
++               <bool>true</bool>
++              </property>
++              <property name="alignment">
++               <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++              </property>
+              </widget>
+             </item>
+             <item>
+@@ -564,6 +769,15 @@
+              <property name="text">
+               <string>Key length</string>
+              </property>
++             <property name="settingsLabel" stdset="0">
++              <bool>true</bool>
++             </property>
++             <property name="wordWrap">
++              <bool>true</bool>
++             </property>
++             <property name="alignment">
++              <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++             </property>
+             </widget>
+            </item>
+            <item>
+@@ -606,22 +820,68 @@
+           </layout>
+          </item>
+          <item>
+-           <widget class="QCheckBox" name="cbRequireClientCert">
++          <layout class="QHBoxLayout" name="cbRequireClientCertLayout" stretch="1,0">
++           <item>
++            <widget class="QLabel" name="cbRequireClientCertLabel">
+              <property name="text">
+               <string>Require client certificates</string>
+              </property>
++             <property name="buddy">
++              <cstring>cbRequireClientCert</cstring>
++             </property>
++             <property name="settingsLabel" stdset="0">
++              <bool>true</bool>
++             </property>
++             <property name="wordWrap">
++              <bool>true</bool>
++             </property>
++             <property name="alignment">
++              <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++             </property>
++            </widget>
++           </item>
++           <item>
++            <widget class="QCheckBox" name="cbRequireClientCert">
++             <property name="accessibleName">
++              <string>Require client certificates</string>
++             </property>
++            </widget>
++           </item>
++          </layout>
++         </item>
++         <item>
++          <layout class="QHBoxLayout" name="cbAuthenticatedClipboardLayout" stretch="1,0">
++           <item>
++            <widget class="QLabel" name="cbAuthenticatedClipboardLabel">
++             <property name="text">
++              <string>Clipboard and capture</string>
++             </property>
++             <property name="buddy">
++              <cstring>cbAuthenticatedClipboard</cstring>
++             </property>
++             <property name="settingsLabel" stdset="0">
++              <bool>true</bool>
++             </property>
++             <property name="wordWrap">
++              <bool>true</bool>
++             </property>
++             <property name="alignment">
++              <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++             </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QCheckBox" name="cbAuthenticatedClipboard">
+              <property name="toolTip">
+-             <string>Share text and images with paired DeskSkim devices. Use Print to select a region on the focused device.</string>
++              <string>Share text and images with paired DeskSkim devices. The capture shortcut selects a region on the focused device.</string>
+              </property>
+-            <property name="text">
++             <property name="accessibleName">
+               <string>Clipboard and capture</string>
+              </property>
+             </widget>
+            </item>
++          </layout>
++         </item>
+          <item>
+           <spacer name="verticalSpacer_2">
+            <property name="orientation">
+@@ -687,55 +947,128 @@
+          <bool>false</bool>
+         </property>
+         <layout class="QGridLayout" name="_6">
+-          <item row="1" column="0">
+-           <widget class="QCheckBox" name="cbElevateDaemon">
++         <item>
++          <layout class="QHBoxLayout" name="cbElevateDaemonLayout" stretch="1,0">
++           <item>
++            <widget class="QLabel" name="cbElevateDaemonLabel">
+              <property name="text">
+               <string>Always run as system (work at login screen and UAC)</string>
+              </property>
++             <property name="buddy">
++              <cstring>cbElevateDaemon</cstring>
++             </property>
++             <property name="settingsLabel" stdset="0">
++              <bool>true</bool>
++             </property>
++             <property name="alignment">
++              <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++             </property>
++            </widget>
++           </item>
++           <item>
++            <widget class="QCheckBox" name="cbElevateDaemon">
+              <property name="autoExclusive">
+               <bool>false</bool>
+              </property>
++             <property name="accessibleName">
++              <string>Always run as system (work at login screen and UAC)</string>
++             </property>
+             </widget>
+            </item>
+           </layout>
++         </item>
++        </layout>
+        </widget>
+       </item>
+       <item>
+-        <layout class="QFormLayout" name="formLayout_3">
+-         <property name="fieldGrowthPolicy">
+-          <enum>QFormLayout::FieldGrowthPolicy::ExpandingFieldsGrow</enum>
++       <layout class="QHBoxLayout" name="cbRunEnterCommandLayout" stretch="1,0">
++        <item>
++         <widget class="QLabel" name="cbRunEnterCommandLabel">
++          <property name="text">
++           <string>Run command on enter</string>
++          </property>
++          <property name="buddy">
++           <cstring>cbRunEnterCommand</cstring>
+           </property>
+-         <property name="rowWrapPolicy">
+-          <enum>QFormLayout::RowWrapPolicy::DontWrapRows</enum>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
+           </property>
+-         <property name="labelAlignment">
+-          <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          <property name="wordWrap">
++           <bool>true</bool>
+           </property>
+-         <property name="formAlignment">
+-          <set>Qt::AlignmentFlag::AlignHCenter|Qt::AlignmentFlag::AlignTop</set>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
+           </property>
+-         <item row="0" column="0">
++         </widget>
++        </item>
++        <item>
+          <widget class="QCheckBox" name="cbRunEnterCommand">
+-           <property name="text">
++          <property name="accessibleName">
+            <string>Run command on enter</string>
+           </property>
+          </widget>
+         </item>
+-         <item row="0" column="1">
+-          <widget class="QLineEdit" name="lineCommandEnter"/>
++       </layout>
+       </item>
+-         <item row="1" column="0">
+-          <widget class="QCheckBox" name="cbRunExitCommand">
++      <item>
++       <widget class="QLineEdit" name="lineCommandEnter">
++        <property name="accessibleName">
++         <string>Run command on enter</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <layout class="QHBoxLayout" name="cbRunExitCommandLayout" stretch="1,0">
++        <item>
++         <widget class="QLabel" name="cbRunExitCommandLabel">
+           <property name="text">
+            <string>Run command on exit</string>
+           </property>
++          <property name="buddy">
++           <cstring>cbRunExitCommand</cstring>
++          </property>
++          <property name="settingsLabel" stdset="0">
++           <bool>true</bool>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++          <property name="alignment">
++           <set>Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
++          </property>
+          </widget>
+         </item>
+-         <item row="1" column="1">
+-          <widget class="QLineEdit" name="lineCommandExit"/>
++        <item>
++         <widget class="QCheckBox" name="cbRunExitCommand">
++          <property name="accessibleName">
++           <string>Run command on exit</string>
++          </property>
++         </widget>
+         </item>
+        </layout>
+       </item>
++      <item>
++       <widget class="QLineEdit" name="lineCommandExit">
++        <property name="accessibleName">
++         <string>Run command on exit</string>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <layout class="QHBoxLayout" name="btnClearAllSettingsLayout">
++        <item>
++         <spacer name="btnClearAllSettingsStretch">
++          <property name="orientation">
++           <enum>Qt::Orientation::Horizontal</enum>
++          </property>
++          <property name="sizeHint" stdset="0">
++           <size>
++            <width>0</width>
++            <height>0</height>
++           </size>
++          </property>
++         </spacer>
++        </item>
+         <item>
+          <widget class="QPushButton" name="btnClearAllSettings">
+           <property name="text">
+@@ -744,6 +1077,8 @@
+          </widget>
+         </item>
+        </layout>
++      </item>
++     </layout>
+     </widget>
+    </item>
+   </layout>
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -223,6 +223,12 @@
+   restoreWindow();
+   configureProductSession();
+   m_product->refresh();
++  if (Settings::value(deskskim::product::kStartSharingWithApp).toBool()) {
++    QTimer::singleShot(0, this, [this] {
++      if (!m_coreProcess.isStarted())
++        startCore();
++    });
++  }
+ 
+ #ifdef Q_OS_MACOS
+   // Route native quits (Cmd+Q / Apple menu Quit / Dock "Quit") to the usual close-to-tray decision instead.
+diff --git a/translations/deskskim_zh_CN.ts b/translations/deskskim_zh_CN.ts
+--- a/translations/deskskim_zh_CN.ts
++++ b/translations/deskskim_zh_CN.ts
+@@ -1112,6 +1112,30 @@
+ <context>
+     <name>SettingsDialog</name>
+     <message>
++        <source>Launch at login</source>
++        <translation>开机自启动</translation>
++    </message>
++    <message>
++        <source>Open DeskSkim after you sign in to this computer.</source>
++        <translation>登录此电脑后自动打开 DeskSkim。</translation>
++    </message>
++    <message>
++        <source>Start sharing on launch</source>
++        <translation>默认启动共享</translation>
++    </message>
++    <message>
++        <source>Start sharing or connect to the configured controller when DeskSkim opens.</source>
++        <translation>打开 DeskSkim 时，主控启动共享，被控连接已配置的主控。</translation>
++    </message>
++    <message>
++        <source>Could not save settings</source>
++        <translation>无法保存设置</translation>
++    </message>
++    <message>
++        <source>Could not update DeskSkim's login startup entry.</source>
++        <translation>无法更新 DeskSkim 的开机自启动项。</translation>
++    </message>
++    <message>
+         <source>General preferences</source>
+         <translation>通用设置</translation>
+     </message>
+@@ -1180,8 +1204,8 @@
+         <translation>剪贴板与区域截图</translation>
+     </message>
+     <message>
+-        <source>Share text and images with paired DeskSkim devices. Use Print to select a region on the focused device.</source>
+-        <translation>与已配对的 DeskSkim 设备共享文字和图片。按 Print 在焦点设备上选择截图区域。</translation>
++        <source>Share text and images with paired DeskSkim devices. The capture shortcut selects a region on the focused device.</source>
++        <translation>与已配对的 DeskSkim 设备共享文字和图片。使用区域截图快捷键可在焦点设备上选区。</translation>
+     </message>
+     <message>
+         <source>&amp;Advanced</source>

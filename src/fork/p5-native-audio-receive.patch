@@ -1,0 +1,23 @@
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -585,7 +585,7 @@ void Client::openExtension()
+                         Settings::value(Settings::Security::Certificate).toString(), input->verifiedPeer().data,
+                         input->inputAssociationToken());
+   }
+-#ifdef Q_OS_MACOS
++#if defined(Q_OS_MACOS) || defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+   if (!qEnvironmentVariableIsEmpty("DESKSKIM_AUDIO_OUTPUT") && input->verifiedPeer().isValid()) {
+     m_audioHelper = std::make_unique<deskskim::AudioHelper>();
+     m_audioHelper->start(QString::fromStdString(m_serverAddress.getHostname()), m_serverAddress.getPort(),
+diff --git a/src/lib/gui/CMakeLists.txt b/src/lib/gui/CMakeLists.txt
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -150,6 +150,6 @@ target_link_libraries(${target}
+     Qt6::Widgets
+ )
+ 
+-if(WIN32 OR APPLE)
++if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+   target_link_libraries(${target} PRIVATE deskskim-audio-route)
+ endif()

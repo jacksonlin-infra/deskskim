@@ -1,0 +1,129 @@
+diff --git a/src/apps/deskflow-gui/deskflow-gui.cpp b/src/apps/deskflow-gui/deskflow-gui.cpp
+--- a/src/apps/deskflow-gui/deskflow-gui.cpp
++++ b/src/apps/deskflow-gui/deskflow-gui.cpp
+@@ -21,7 +21,13 @@
+ #include <QCommandLineParser>
+ #include <QLocalSocket>
+ #include <QMessageBox>
++#ifdef Q_OS_MACOS
++#include <QDir>
++#include <QLockFile>
++#include <QThread>
++#else
+ #include <QSharedMemory>
++#endif
+ 
+ #if defined(Q_OS_UNIX) && defined(QT_DEBUG)
+ #include <QLoggingCategory>
+@@ -87,6 +93,16 @@
+   }
+ 
+   const auto shmId = QStringLiteral("%1-gui").arg(kAppId);
++#ifdef Q_OS_MACOS
++  // A full System V IPC table can make QSharedMemory::create fail even when no GUI is running.
++  QLockFile instanceLock(QDir::temp().filePath(shmId + QStringLiteral(".lock")));
++  instanceLock.setStaleLockTime(0);
++  const bool firstInstance = instanceLock.tryLock(0);
++  if (!firstInstance && instanceLock.error() != QLockFile::LockFailedError) {
++    QMessageBox::warning(nullptr, kAppName, QObject::tr("Could not create the DeskSkim application lock."));
++    return s_exitDuplicate;
++  }
++#else
+   // Create a shared memory segment with a unique key
+   // This is to prevent a new instance from running if one is already running
+   QSharedMemory sharedMemory(shmId);
+@@ -96,16 +112,28 @@
+   if (sharedMemory.attach())
+     sharedMemory.detach();
+ 
+-  // If we can create 1 byte of SHM we are the only instance
+-  if (!sharedMemory.create(1)) {
++  const bool firstInstance = sharedMemory.create(1);
++#endif
++  if (!firstInstance) {
+     // Ping the running instance to have it show itself
+     QLocalSocket socket;
+-    socket.connectToServer(shmId, QLocalSocket::ReadOnly);
+-    if (!socket.waitForConnected()) {
+-      // If we can't connect to the other instance tell the user its running.
+-      // This should never happen but just incase we should show something
++    const auto activateInstance = [&](int timeout) {
++      socket.connectToServer(shmId, QLocalSocket::ReadOnly);
++      return socket.state() == QLocalSocket::ConnectedState || socket.waitForConnected(timeout);
++    };
++#ifdef Q_OS_MACOS
++    // The first launch can hold the lock before the main window creates its activation socket.
++    for (int attempt = 0; attempt < 20; ++attempt) {
++      if (activateInstance(100))
++        return s_exitSuccess;
++      socket.abort();
++      QThread::msleep(50);
++    }
++    QMessageBox::information(nullptr, kAppName, QObject::tr("DeskSkim is starting or could not reopen its window."));
++#else
++    if (!activateInstance(30000))
+       QMessageBox::information(nullptr, kAppName, QObject::tr("%1 is already running").arg(kAppName));
+-    }
++#endif
+     socket.disconnectFromServer();
+     return s_exitDuplicate;
+   }
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -344,7 +344,11 @@
+   connect(m_statusBar, &StatusBar::requestUpdateVersion, this, &MainWindow::openGetNewVersionUrl);
+   connect(&m_versionChecker, &VersionChecker::updateFound, m_statusBar, &StatusBar::updateFound);
+ 
+-  connect(m_guiDupeChecker, &QLocalServer::newConnection, this, &MainWindow::showAndActivate);
++  connect(m_guiDupeChecker, &QLocalServer::newConnection, this, [this] {
++    while (auto *socket = m_guiDupeChecker->nextPendingConnection())
++      socket->deleteLater();
++    showAndActivate();
++  });
+ 
+   connect(ui->btnEditName, &QPushButton::clicked, this, &MainWindow::showHostNameEditor);
+ 
+diff --git a/src/apps/deskflow-core/deskflow-core.cpp b/src/apps/deskflow-core/deskflow-core.cpp
+--- a/src/apps/deskflow-core/deskflow-core.cpp
++++ b/src/apps/deskflow-core/deskflow-core.cpp
+@@ -23,7 +23,12 @@
+ 
+ #include <QApplication>
+ #include <QFileInfo>
++#ifdef Q_OS_MACOS
++#include <QDir>
++#include <QLockFile>
++#else
+ #include <QSharedMemory>
++#endif
+ #include <QTextStream>
+ #include <QThread>
+ 
+@@ -99,6 +104,18 @@
+     return s_exitSuccess;
+   }
+ 
++#ifdef Q_OS_MACOS
++  QLockFile instanceLock(QDir::temp().filePath(QStringLiteral("%1.lock").arg(kCoreBinName)));
++  instanceLock.setStaleLockTime(0);
++  if (!instanceLock.tryLock(0) && parser.singleInstanceOnly()) {
++    if (instanceLock.error() == QLockFile::LockFailedError) {
++      LOG_WARN("an instance of DeskSkim core is already running");
++      return s_exitDuplicate;
++    }
++    LOG_ERR("could not create the DeskSkim core application lock");
++    return s_exitFailed;
++  }
++#else
+   // Before we check any more args we need to check for a duplicate process.
+   // Create a shared memory segment with a unique key
+   // This is to prevent a new instance from running if one is already running
+@@ -113,6 +130,7 @@
+     LOG_WARN("an instance of deskflow core is already running");
+     return s_exitDuplicate;
+   }
++#endif
+ 
+   parser.parse();
+ 

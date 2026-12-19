@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
+#pragma once
+
+#include <QMessageAuthenticationCode>
+
+namespace deskskim {
+
+enum class AudioStream { Control, Media };
+
+inline QByteArray audioAssociation(AudioStream stream, QByteArrayView inputAssociation)
+{
+  if (inputAssociation.size() != 32)
+    return {};
+  const QByteArrayView context = stream == AudioStream::Media ? "DeskSkim audio media v1" : "DeskSkim audio control v1";
+  return QMessageAuthenticationCode::hash(context, inputAssociation, QCryptographicHash::Sha256);
+}
+
+inline QByteArrayView audioStreamMagic(AudioStream stream)
+{
+  return stream == AudioStream::Media ? "DSAM" : "DSAC";
+}
+
+}

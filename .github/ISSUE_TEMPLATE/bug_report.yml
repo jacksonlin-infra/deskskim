@@ -1,0 +1,36 @@
+name: Bug report · 报告问题
+description: Something does not work as expected · 功能和预期不一致
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: DeskSkim version · 版本
+      description: Help → About · 「帮助 → 关于」
+      placeholder: 0.2.1
+    validations:
+      required: true
+  - type: textarea
+    id: computers
+    attributes:
+      label: Computers · 电脑
+      description: System version and role of each computer · 每台电脑的系统版本，以及它是主控还是被控
+      placeholder: |
+        Controller: Windows 11 24H2
+        Controlled: macOS 15.2, Apple Silicon
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened · 问题描述
+      description: Steps, what you expected, and what happened instead · 操作步骤、预期结果、实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics · 诊断信息
+      description: |
+        Optional. Turn on Settings → Diagnostics → Detailed logging, reproduce the problem, export, and review the file before you upload it.
+        可选。在「设置 → 诊断」打开「详细日志」，重现后导出，上传前先检查内容。

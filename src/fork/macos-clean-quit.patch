@@ -1,0 +1,69 @@
+diff --git a/src/apps/deskflow-core/deskflow-core.cpp b/src/apps/deskflow-core/deskflow-core.cpp
+--- a/src/apps/deskflow-core/deskflow-core.cpp
++++ b/src/apps/deskflow-core/deskflow-core.cpp
+@@ -33,6 +33,10 @@
+ #endif
+ #include <QTextStream>
+ #include <QThread>
++#ifdef Q_OS_MACOS
++#include <QTimer>
++#include <unistd.h>
++#endif
+ 
+ void qtMessageHandler(QtMsgType type, const QMessageLogContext &context, const QString &message)
+ {
+@@ -153,6 +157,22 @@
+   }
+   ipcServer->listen();
+ 
++#ifdef Q_OS_MACOS
++  // macOS has no parent-death signal. When the app that started this core goes away without stopping it (a crash,
++  // a forced quit), the core is handed to launchd; quit then too, so it does not hold the lock against the next app.
++  if (const auto parent = getppid(); parent != 1) {
++    auto *parentWatch = new QTimer(&app); // NOSONAR - Qt managed
++    QObject::connect(parentWatch, &QTimer::timeout, &app, [parent, parentWatch, coreApp] {
++      if (getppid() == parent)
++        return;
++      parentWatch->stop();
++      LOG_INFO("the app that started the core has quit, stopping");
++      coreApp->quit();
++    });
++    parentWatch->start(500);
++  }
++#endif
++
+   QThread coreThread;
+   QObject::connect(&coreThread, &QThread::finished, &app, &QApplication::quit);
+ #ifdef Q_OS_MACOS
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -1171,7 +1171,10 @@
+   disconnect(m_logDock->toggleViewAction(), &QAction::toggled, nullptr, nullptr);
+ 
+   event->accept();
+-  QApplication::quit();
++  // Leave the event loop directly. QApplication::quit() asks AppKit to terminate, and when this close comes from
++  // AppKit's own quit request (Cmd+Q, "Quit & Reopen" in Privacy settings) that second request makes AppKit kill the
++  // app on the spot: the core is never stopped and the system does not reopen the app.
++  QCoreApplication::exit(0);
+ }
+ 
+ void MainWindow::updateStatus()
+diff --git a/src/lib/gui/core/CoreProcess.cpp b/src/lib/gui/core/CoreProcess.cpp
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -157,9 +157,11 @@
+   qInfo("checking existing core");
+ 
+   auto *client = new ipc::CoreIpcClient(this);
++  // A core this app did not start is left over from an app that quit without stopping it. Leaving it running
++  // would keep this app from ever showing its state, so ask it to stop and start our own.
+   connect(client, &ipc::CoreIpcClient::connected, this, [client] {
+-    qInfo("existing core has matching version, leaving it running");
+-    client->deleteLater();
++    qInfo("existing core was not started by this app, asking it to stop");
++    client->sendStop();
+   });
+   connect(client, &ipc::CoreIpcClient::versionMismatch, this, [client] {
+     qInfo("existing core has mismatched version, asking it to stop");

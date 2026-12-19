@@ -1,0 +1,35 @@
+diff --git a/src/lib/common/Settings.cpp b/src/lib/common/Settings.cpp
+--- a/src/lib/common/Settings.cpp
++++ b/src/lib/common/Settings.cpp
+@@ -373,7 +373,7 @@
+     return 250;
+ 
+   if (key == Server::ClipboardSize)
+-    return 3; // 3 MiB
++    return 16; // MiB; a typical 1080p DIB exceeds the upstream 3 MiB limit.
+ 
+   return QVariant();
+ }
+diff --git a/src/lib/gui/dialogs/ServerConfigDialog.ui b/src/lib/gui/dialogs/ServerConfigDialog.ui
+--- a/src/lib/gui/dialogs/ServerConfigDialog.ui
++++ b/src/lib/gui/dialogs/ServerConfigDialog.ui
+@@ -433,7 +433,7 @@
+                <number>10000</number>
+               </property>
+               <property name="value">
+-               <number>3</number>
++               <number>16</number>
+               </property>
+              </widget>
+             </item>
+diff --git a/src/unittests/common/SettingsTests.cpp b/src/unittests/common/SettingsTests.cpp
+--- a/src/unittests/common/SettingsTests.cpp
++++ b/src/unittests/common/SettingsTests.cpp
+@@ -53,6 +53,7 @@
+ 
+ void SettingsTests::checkValidSettings()
+ {
++  QCOMPARE(Settings::defaultValue(Settings::Server::ClipboardSize).toUInt(), 16u);
+   QSignalSpy spy(Settings::instance(), &Settings::settingsChanged);
+   QVERIFY(spy.isValid());
+ 

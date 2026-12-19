@@ -1,0 +1,515 @@
+diff --git a/src/lib/client/CMakeLists.txt b/src/lib/client/CMakeLists.txt
+--- a/src/lib/client/CMakeLists.txt
++++ b/src/lib/client/CMakeLists.txt
+@@ -14,4 +14,4 @@
+   ServerProxy1_8.h
+ )
+
+-target_link_libraries(client PUBLIC common)
++target_link_libraries(client PUBLIC common PRIVATE deskskim-native-clipboard)
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -7,6 +7,8 @@
+  */
+
+ #include "client/Client.h"
++#include "clipboardsocket.h"
++#include "desktopclipboard.h"
+
+ #include "arch/Arch.h"
+ #include "base/IEventQueue.h"
+@@ -527,7 +529,9 @@
+         closeExtension("identity or protocol mismatch");
+         return;
+       }
+-      const auto frame = deskflow::extension::offer(input->inputAssociationToken());
++      if (Settings::value(Settings::Security::ClipboardChannel).toBool() && deskskim::DesktopClipboard::supported())
++        m_extensionOffered = deskskim::ClipboardSession::capability;
++      const auto frame = deskflow::extension::offer(input->inputAssociationToken(), m_extensionOffered);
+       socket->write(frame.constData(), frame.size());
+     });
+     m_events->addHandler(StreamInputReady, target, [this](const auto &) { readExtension(); });
+@@ -550,8 +554,26 @@
+ void Client::readExtension()
+ {
+   namespace ext = deskflow::extension;
++  if (m_clipboardSocket) {
++    if (!m_clipboardSocket->read(
++          [this] { return m_desktopClipboard->stamp(); },
++          [this](const auto &offer) { return m_clipboardFocus && offer.focusEpoch == m_clipboardEpoch; },
++          [this](auto item, auto stamp) { m_desktopClipboard->publish(std::move(item), stamp); },
++          [this](auto focus) {
++            if (focus.generation != m_extensionGeneration || focus.epoch <= m_clipboardEpoch)
++              return false;
++            if (!focus.active)
++              m_clipboardSocket->session.invalidateIncoming();
++            m_clipboardEpoch = focus.epoch;
++            m_clipboardFocus = focus.enabled && focus.active;
++            m_desktopClipboard->route(focus.epoch, focus.enabled, focus.active);
++            return true;
++          }))
++      closeExtension("invalid clipboard frame");
++    return;
++  }
+   const auto size = m_extensionSocket->getSize();
+-  if (m_extensionAuthorized || size > ext::ReplySize) {
++  if (m_extensionAuthorized) {
+     closeExtension("unexpected data");
+     return;
+   }
+@@ -559,7 +581,7 @@
+     return;
+
+   QByteArray frame(ext::ReplySize, Qt::Uninitialized);
+-  if (m_extensionSocket->read(frame.data(), frame.size()) != frame.size() || !ext::acceptedReply(frame)) {
++  if (m_extensionSocket->read(frame.data(), frame.size()) != frame.size() || !ext::acceptedReply(frame, m_extensionOffered)) {
+     const auto incompatible = frame.startsWith("DSKR") && frame[4] == static_cast<char>(ext::Status::Incompatible);
+     closeExtension(incompatible ? "protocol mismatch" : "authorization refused");
+     return;
+@@ -569,8 +591,24 @@
+   m_events->deleteTimer(m_extensionTimer);
+   m_extensionTimer = nullptr;
+   m_extensionAuthorized = true;
++  if (ext::capabilities(frame, false) & deskskim::ClipboardSession::capability) {
++    m_extensionGeneration = QUuid::fromRfc4122(frame.mid(7, 16));
++    m_desktopClipboard = std::make_unique<deskskim::DesktopClipboard>();
++    m_clipboardSocket = std::make_unique<deskskim::ClipboardSocket>(*m_extensionSocket, ext::payloadLimit(frame, false));
++    m_extensionTimer = m_events->newTimer(0.05, nullptr);
++    m_events->addHandler(EventTypes::Timer, m_extensionTimer, [this](const auto &) {
++      readExtension();
++      if (!m_clipboardSocket)
++        return;
++      m_clipboardSocket->session.expire();
++      if (auto item = m_desktopClipboard->poll())
++        m_clipboardSocket->session.offer(*item);
++    });
++  }
+   ipcSendToClient("extensionChannel", "authorized");
+   LOG_INFO("extension channel authorized");
++  if (m_clipboardSocket && m_extensionSocket->getSize() > 0)
++    readExtension();
+ }
+
+ void Client::closeExtension(const char *reason)
+@@ -585,6 +623,12 @@
+     delete m_extensionSocket;
+     m_extensionSocket = nullptr;
+   }
++  m_clipboardSocket.reset();
++  m_desktopClipboard.reset();
++  m_extensionGeneration = {};
++  m_clipboardEpoch = 0;
++  m_clipboardFocus = false;
++  m_extensionOffered = 0;
+   m_extensionAuthorized = false;
+   if (reason) {
+     ipcSendToClient("extensionChannel", QString::fromLatin1(reason));
+diff --git a/src/lib/client/Client.h b/src/lib/client/Client.h
+--- a/src/lib/client/Client.h
++++ b/src/lib/client/Client.h
+@@ -16,8 +16,14 @@
+ #include "deskflow/IClipboard.h"
+ #include "net/NetworkAddress.h"
+
++#include <QUuid>
+ #include <climits>
+ #include <string>
++
++namespace deskskim {
++class ClipboardSocket;
++class DesktopClipboard;
++}
+
+ class Event;
+ class EventQueueTimer;
+@@ -231,6 +237,12 @@
+   IDataSocket *m_extensionSocket = nullptr;
+   EventQueueTimer *m_extensionTimer = nullptr;
+   bool m_extensionAuthorized = false;
++  quint32 m_extensionOffered = 0;
++  QUuid m_extensionGeneration;
++  quint64 m_clipboardEpoch = 0;
++  bool m_clipboardFocus = false;
++  std::unique_ptr<deskskim::ClipboardSocket> m_clipboardSocket;
++  std::unique_ptr<deskskim::DesktopClipboard> m_desktopClipboard;
+   deskflow::IStream *m_stream = nullptr;
+   EventQueueTimer *m_timer = nullptr;
+   ServerProxy *m_server = nullptr;
+diff --git a/src/lib/common/Settings.h b/src/lib/common/Settings.h
+--- a/src/lib/common/Settings.h
++++ b/src/lib/common/Settings.h
+@@ -99,6 +99,7 @@
+     inline static const auto Certificate = QStringLiteral("security/certificate");
+     inline static const auto KeySize = QStringLiteral("security/keySize");
+     inline static const auto TlsEnabled = QStringLiteral("security/tlsEnabled");
++    inline static const auto ClipboardChannel = QStringLiteral("security/clipboardChannel");
+     inline static const auto ExtensionChannel = QStringLiteral("security/extensionChannel");
+   };
+   struct Server
+@@ -316,6 +317,7 @@
+     , Gui::ShowVersionInTitle
+     , Gui::IgnoreMissingKeyboardLayouts
+     , Security::Certificate
++    , Security::ClipboardChannel
+     , Security::ExtensionChannel
+     , Security::CheckPeers
+     , Security::KeySize
+diff --git a/src/lib/net/ExtensionProtocol.h b/src/lib/net/ExtensionProtocol.h
+--- a/src/lib/net/ExtensionProtocol.h
++++ b/src/lib/net/ExtensionProtocol.h
+@@ -50,22 +50,36 @@
+          qFromBigEndian<quint32>(frame.constData() + 10) <= MaxPayload;
+ }
+
+-inline QByteArray reply(Status status, const QUuid &generation)
++inline QByteArray reply(Status status, const QUuid &generation, quint32 capabilities = 0, quint32 limit = 0)
+ {
+   QByteArray frame("DSKR", 4);
+   frame.append(static_cast<quint8>(status));
+   frame.append(ProtocolMajor);
+   frame.append(ProtocolMinor);
+   frame.append(generation.toRfc4122());
+-  // This release negotiates the authenticated control channel only.
+-  return frame.append(8, '\0');
++  const auto flags = qToBigEndian(capabilities);
++  const auto maximum = qToBigEndian(limit);
++  frame.append(reinterpret_cast<const char *>(&flags), sizeof(flags));
++  return frame.append(reinterpret_cast<const char *>(&maximum), sizeof(maximum));
+ }
+
+-inline bool acceptedReply(const QByteArray &frame)
++inline quint32 capabilities(const QByteArray &frame, bool offer)
++{
++  return qFromBigEndian<quint32>(frame.constData() + (offer ? 6 : 23));
++}
++
++inline quint32 payloadLimit(const QByteArray &frame, bool offer)
++{
++  return qFromBigEndian<quint32>(frame.constData() + (offer ? 10 : 27));
++}
++
++inline bool acceptedReply(const QByteArray &frame, quint32 offered = 0, quint32 limit = MaxPayload)
+ {
+   return frame.size() == ReplySize && frame.startsWith("DSKR") &&
+          frame[4] == static_cast<char>(Status::Accepted) && frame[5] == ProtocolMajor &&
+-         !QUuid::fromRfc4122(frame.mid(7, 16)).isNull() && frame.last(8) == QByteArray(8, '\0');
++         !QUuid::fromRfc4122(frame.mid(7, 16)).isNull() && (capabilities(frame, false) & ~offered) == 0 &&
++         (capabilities(frame, false) ? payloadLimit(frame, false) > 0 && payloadLimit(frame, false) <= limit
++                                    : payloadLimit(frame, false) == 0);
+ }
+
+ }
+diff --git a/src/lib/server/CMakeLists.txt b/src/lib/server/CMakeLists.txt
+--- a/src/lib/server/CMakeLists.txt
++++ b/src/lib/server/CMakeLists.txt
+@@ -41,7 +41,7 @@
+   Server.h
+ )
+
+-target_link_libraries(server PUBLIC common PRIVATE net)
++target_link_libraries(server PUBLIC common PRIVATE net deskskim-native-clipboard)
+
+ if(UNIX)
+   target_link_libraries(server PUBLIC app)
+diff --git a/src/lib/server/ClientListener.cpp b/src/lib/server/ClientListener.cpp
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -7,6 +7,9 @@
+  */
+
+ #include "server/ClientListener.h"
++#include "clipboardrelay.h"
++#include "clipboardsocket.h"
++#include "desktopclipboard.h"
+ #include "server/Server.h"
+
+ #include "arch/Arch.h"
+@@ -61,6 +64,12 @@
+ {
+   assert(server != nullptr);
+   m_server = server;
++  if (m_server->clipboardExtensionRequested()) {
++    m_clipboardRelay = std::make_unique<deskskim::ClipboardRelay>();
++    m_desktopClipboard = std::make_unique<deskskim::DesktopClipboard>();
++    m_clipboardTimer = m_events->newTimer(0.05, nullptr);
++    m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { updateClipboard(); });
++  }
+ }
+
+ ClientProxy *ClientListener::getNextClient()
+@@ -92,6 +101,11 @@
+ {
+   using enum EventTypes;
+   LOG_VERBOSE("stop listening for clients");
++  if (m_clipboardTimer) {
++    m_events->removeHandlers(m_clipboardTimer);
++    m_events->deleteTimer(m_clipboardTimer);
++    m_clipboardTimer = nullptr;
++  }
+
+   while (!m_extensions.empty())
+     closeExtension(m_extensions.begin()->first);
+@@ -202,7 +216,7 @@
+
+   using enum EventTypes;
+   auto *timer = m_events->newTimer(1.0, nullptr);
+-  m_extensions.emplace(socket, Extension{timer, QDeadlineTimer(3500), {}, false});
++  m_extensions.emplace(socket, Extension{timer, QDeadlineTimer(3500), {}, false, {}});
+   for (const auto type : {SocketDisconnected, StreamInputShutdown, StreamOutputShutdown, StreamOutputError})
+     m_events->addHandler(type, socket->getEventTarget(), [this, socket](const auto &) { closeExtension(socket); });
+   m_events->addHandler(StreamInputReady, socket->getEventTarget(), [this, socket](const auto &) { readExtension(socket); });
+@@ -220,6 +234,11 @@
+ {
+   namespace ext = deskflow::extension;
+   auto &channel = m_extensions.at(socket);
++  if (channel.clipboard) {
++    if (!readClipboard(socket))
++      closeExtension(socket);
++    return;
++  }
+   const auto size = socket->getSize();
+   if (channel.replied || size > ext::OfferSize || channel.deadline.hasExpired()) {
+     closeExtension(socket);
+@@ -243,11 +262,106 @@
+     }
+   }
+   channel.replied = true;
+-  const auto response = ext::reply(status, channel.generation);
++  quint32 capabilities = 0;
++  quint32 limit = 0;
++  if (status == ext::Status::Accepted && m_server->clipboardExtensionRequested() &&
++      m_server->clipboardExtensionAllowed() && deskskim::DesktopClipboard::supported() &&
++      (ext::capabilities(request, true) & deskskim::ClipboardSession::capability)) {
++    limit = std::min<size_t>(ext::payloadLimit(request, true), m_server->getMaximumClipboardSizeBytes());
++    if (limit > 0) {
++      capabilities = deskskim::ClipboardSession::capability;
++      channel.clipboard = std::make_unique<deskskim::ClipboardSocket>(*socket, limit);
++    }
++  }
++  const auto response = ext::reply(status, channel.generation, capabilities, limit);
+   socket->write(response.constData(), response.size());
+   LOG_INFO("extension channel %s", status == ext::Status::Accepted ? "authorized" : "refused");
+ }
+
++bool ClientListener::readClipboard(SecureSocket *socket)
++{
++  const auto &channel = m_extensions.at(socket);
++  if (!m_server->hasInputGeneration(channel.generation))
++    return false;
++  return channel.clipboard->read(
++      [] { return deskskim::ClipboardStamp{}; },
++      [this, &channel](const auto &offer) {
++        if (!m_clipboardEnabled || !m_server->clipboardExtensionAllowed() ||
++            !m_clipboardRelay->reserve(channel.generation, offer))
++          return false;
++        cancelClipboardExcept(channel.generation);
++        return true;
++      },
++      [this, &channel](deskskim::ClipboardItem item, auto) { m_clipboardRelay->commit(channel.generation, std::move(item)); });
++}
++
++void ClientListener::cancelClipboardExcept(const QUuid &source)
++{
++  for (const auto &[socket, channel] : m_extensions) {
++    if (!channel.clipboard)
++      continue;
++    channel.clipboard->session.cancelOutgoing();
++    if (channel.generation != source)
++      channel.clipboard->session.invalidateIncoming();
++  }
++}
++
++void ClientListener::updateClipboard()
++{
++  std::set<QUuid> peers;
++  for (const auto &[socket, channel] : m_extensions) {
++    if (channel.clipboard && m_server->hasInputGeneration(channel.generation))
++      peers.insert(channel.generation);
++  }
++  const bool enabled = m_server->clipboardExtensionAllowed() && !peers.empty() &&
++                       peers.size() + 1 == m_server->getNumClients();
++  const auto previousEpoch = m_clipboardRelay->focusEpoch();
++  const auto active = m_server->activeInputGeneration();
++  m_clipboardRelay->focus(active);
++  if (enabled != m_clipboardEnabled || peers != m_clipboardPeers) {
++    m_clipboardEnabled = enabled;
++    m_clipboardPeers = std::move(peers);
++    m_clipboardRelay->reset();
++    cancelClipboardExcept({});
++    LOG_INFO("authenticated clipboard %s", enabled ? "ready" : "waiting for compatible devices");
++  }
++
++  if (previousEpoch != m_clipboardRelay->focusEpoch()) {
++    for (const auto &[socket, channel] : m_extensions) {
++      if (!channel.clipboard)
++        continue;
++      channel.clipboard->session.cancelOutgoing();
++      channel.clipboard->session.announce({channel.generation, m_clipboardRelay->focusEpoch(), enabled,
++                                           enabled && active == channel.generation});
++    }
++  }
++  m_desktopClipboard->route(m_clipboardRelay->focusEpoch(), enabled, active.isNull());
++  for (auto next = m_extensions.begin(); next != m_extensions.end();) {
++    const auto current = next++;
++    if (!current->second.clipboard)
++      continue;
++    current->second.clipboard->session.expire();
++    if (!readClipboard(current->first))
++      closeExtension(current->first);
++  }
++  if (auto item = m_desktopClipboard->poll(); item && m_clipboardRelay->reserve({}, item->offer)) {
++    cancelClipboardExcept({});
++    m_clipboardRelay->commit({}, std::move(*item));
++  }
++  if (!enabled)
++    return;
++  if (auto item = m_clipboardRelay->delivery()) {
++    if (active.isNull()) {
++      m_desktopClipboard->publish(std::move(*item), m_desktopClipboard->stamp());
++    } else {
++      for (const auto &[socket, channel] : m_extensions) {
++        if (channel.clipboard && channel.generation == active)
++          channel.clipboard->session.offer(*item);
++      }
++    }
++  }
++}
++
+ void ClientListener::closeExtension(SecureSocket *socket)
+ {
+   const auto channel = m_extensions.find(socket);
+@@ -255,6 +369,8 @@
+     return;
+   m_events->removeHandlers(channel->second.timer);
+   m_events->deleteTimer(channel->second.timer);
++  if (channel->second.clipboard)
++    m_clipboardRelay->departed(channel->second.generation);
+   m_extensions.erase(channel);
+   removeClientSocket(socket);
+ }
+diff --git a/src/lib/server/ClientListener.h b/src/lib/server/ClientListener.h
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -18,6 +18,12 @@
+ #include <map>
+ #include <memory>
+ #include <set>
++
++namespace deskskim {
++class ClipboardRelay;
++class ClipboardSocket;
++class DesktopClipboard;
++}
+
+ class ClientProxy;
+ class ClientProxyUnknown;
+@@ -80,6 +86,9 @@
+   void acceptExtension(SecureSocket *socket);
+   void readExtension(SecureSocket *socket);
+   void closeExtension(SecureSocket *socket);
++  void updateClipboard();
++  bool readClipboard(SecureSocket *socket);
++  void cancelClipboardExcept(const QUuid &source);
+
+   void removeClientSocket(IDataSocket *socket);
+   void cleanupListenSocket();
+@@ -106,8 +115,14 @@
+     QDeadlineTimer deadline;
+     QUuid generation;
+     bool replied = false;
++    std::unique_ptr<deskskim::ClipboardSocket> clipboard;
+   };
+   std::map<SecureSocket *, Extension> m_extensions;
++  EventQueueTimer *m_clipboardTimer = nullptr;
++  std::unique_ptr<deskskim::ClipboardRelay> m_clipboardRelay;
++  std::unique_ptr<deskskim::DesktopClipboard> m_desktopClipboard;
++  std::set<QUuid> m_clipboardPeers;
++  bool m_clipboardEnabled = false;
+   ClientSockets m_clientSockets;
+   NetworkAddress m_address;
+ };
+diff --git a/src/lib/server/Server.cpp b/src/lib/server/Server.cpp
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -52,6 +52,8 @@
+       m_computer(computer),
+       m_events(events)
+ {
++  m_clipboardExtensionRequested = Settings::value(Settings::Security::ExtensionChannel).toBool() &&
++                                  Settings::value(Settings::Security::ClipboardChannel).toBool();
+   // must have a primary client and it must have a canonical name
+   assert(m_primaryClient != nullptr);
+   assert(config.isComputer(primaryClient->getName()));
+@@ -479,7 +481,7 @@
+
+     // update the primary client's clipboards if we're leaving the
+     // primary computer.
+-    if (m_active == m_primaryClient && m_enableClipboard) {
++    if (m_active == m_primaryClient && m_enableClipboard && !m_clipboardExtensionRequested) {
+       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+         const ClipboardInfo &clipboard = m_clipboards[id];
+         if (clipboard.m_clipboardOwner == getName(m_primaryClient)) {
+@@ -509,7 +511,7 @@
+     // enter new computer
+     m_active->enter(x, y, m_seqNum, m_primaryClient->getToggleMask(), forScreensaver);
+
+-    if (m_enableClipboard) {
++    if (m_enableClipboard && !m_clipboardExtensionRequested) {
+       // send the clipboard data to new active computer
+       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+         // Hackity hackity hack
+@@ -1090,6 +1092,14 @@
+     }
+   }
+
++  if (m_clipboardExtensionRequested) {
++    for (size_t i = 0; i + 1 < optionsList.size(); i += 2) {
++      if (optionsList[i] == kOptionClipboardSharing)
++        optionsList[i + 1] = 0;
++    }
++    optionsList.push_back(kOptionClipboardSharing);
++    optionsList.push_back(0);
++  }
+   // send the options
+   client->resetOptions();
+   client->setOptions(optionsList);
+@@ -1180,7 +1190,7 @@
+
+ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber)
+ {
+-  if (!m_enableClipboard || (m_maximumClipboardSize == 0)) {
++  if (m_clipboardExtensionRequested || !m_enableClipboard || (m_maximumClipboardSize == 0)) {
+     return;
+   }
+
+@@ -1456,6 +1466,9 @@
+
+ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum)
+ {
++  if (m_clipboardExtensionRequested)
++    return;
++
+   ClipboardInfo &clipboard = m_clipboards[id];
+
+   // ignore update if sequence number is old
+diff --git a/src/lib/server/Server.h b/src/lib/server/Server.h
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -168,6 +168,10 @@
+   {
+     return m_inputSessions.containsGeneration(generation);
+   }
++
++  bool clipboardExtensionRequested() const { return m_clipboardExtensionRequested; }
++  bool clipboardExtensionAllowed() const { return m_enableClipboard && m_maximumClipboardSize > 0; }
++  QUuid activeInputGeneration() const { return m_inputSessions.generation(m_active); }
+
+   void returnToPrimary();
+   void adoptClient(BaseClientProxy *client);
+@@ -480,4 +484,5 @@
+   bool m_defaultLockToComputerState = false;
+   bool m_disableLockToComputer = false;
+   bool m_enableClipboard = true;
++  bool m_clipboardExtensionRequested = false;
+ };

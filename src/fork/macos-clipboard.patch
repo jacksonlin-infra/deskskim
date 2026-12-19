@@ -1,0 +1,167 @@
+diff --git a/src/lib/platform/CMakeLists.txt b/src/lib/platform/CMakeLists.txt
+--- a/src/lib/platform/CMakeLists.txt
++++ b/src/lib/platform/CMakeLists.txt
+@@ -187,7 +187,7 @@
+ 
+   if(APPLE)
+     find_library(COCOA_LIBRARY Cocoa)
+-    target_link_libraries(platform PUBLIC ${COCOA_LIBRARY})
++    target_link_libraries(platform PUBLIC ${COCOA_LIBRARY} PRIVATE Qt6::Gui)
+   else()
+     if(${LIBXKBCOMMON_VERSION} VERSION_GREATER_EQUAL "1.10")
+       target_compile_definitions(platform PRIVATE HAVE_XKB_KEYMAP_MOD_GET_MASK=1)
+diff --git a/src/lib/platform/OSXClipboard.cpp b/src/lib/platform/OSXClipboard.cpp
+--- a/src/lib/platform/OSXClipboard.cpp
++++ b/src/lib/platform/OSXClipboard.cpp
+@@ -80,11 +80,22 @@
+   if (m_pboard == nullptr)
+     return;
+ 
++  // Each format describes the same single item on the clipboard.
++  const auto itemID = reinterpret_cast<PasteboardItemID>(1);
+   LOG_DEBUG("add %d bytes to clipboard format: %d", data.size(), format);
+   if (format == IClipboard::Format::Text) {
+     LOG_DEBUG("format of data to be added to clipboard was kText");
+   } else if (format == IClipboard::Format::Bitmap) {
+-    LOG_DEBUG("format of data to be added to clipboard was kBitmap");
++    // ImageIO treats the fourth byte of a 32-bit BI_RGB BMP as padding.
++    // Offer PNG first for native image readers and retain BMP for other consumers.
++    const auto png = OSXClipboardBMPConverter::pngFromDIB(data);
++    if (!png.isEmpty()) {
++      auto bytes = CFDataCreate(nullptr, reinterpret_cast<const UInt8 *>(png.constData()), png.size());
++      if (bytes) {
++        PasteboardPutItemFlavor(m_pboard, itemID, CFSTR("public.png"), bytes, kPasteboardFlavorNoFlags);
++        CFRelease(bytes);
++      }
++    }
+   } else if (format == IClipboard::Format::HTML) {
+     LOG_DEBUG("format of data to be added to clipboard was kHTML");
+   }
+@@ -98,7 +109,6 @@
+       std::string osXData = converter->fromIClipboard(data);
+       CFStringRef flavorType = converter->getOSXFormat();
+       CFDataRef dataRef = CFDataCreate(kCFAllocatorDefault, (uint8_t *)osXData.data(), osXData.size());
+-      PasteboardItemID itemID = 0;
+ 
+       if (dataRef) {
+         PasteboardPutItemFlavor(m_pboard, itemID, flavorType, dataRef, kPasteboardFlavorNoFlags);
+diff --git a/src/lib/platform/OSXClipboardBMPConverter.cpp b/src/lib/platform/OSXClipboardBMPConverter.cpp
+--- a/src/lib/platform/OSXClipboardBMPConverter.cpp
++++ b/src/lib/platform/OSXClipboardBMPConverter.cpp
+@@ -9,8 +9,13 @@
+ 
+ #include "base/Log.h"
+ 
++#include <QBuffer>
++#include <QImage>
+ #include <QtEndian>
+ 
++#include <cstdlib>
++#include <cstring>
++
+ quint32 OSXClipboardBMPConverter::dibPixelOffset(const quint8 *dib, qsizetype dibSize)
+ {
+   quint32 pixelOffset = 0;
+@@ -97,3 +102,82 @@
+   }
+   return result;
+ }
++
++QByteArray OSXClipboardBMPConverter::pngFromDIB(const std::string &dib)
++{
++  constexpr size_t maxBytes = 32 * 1024 * 1024;
++  if (dib.size() < 40 || dib.size() > maxBytes)
++    return {};
++
++  const auto *raw = reinterpret_cast<const quint8 *>(dib.data());
++  const auto field = [raw](size_t offset) { return qFromLittleEndian<quint32>(raw + offset); };
++  const auto header = field(0);
++  if ((header != 40 && header != 108 && header != 124) || header > dib.size() ||
++      qFromLittleEndian<quint16>(raw + 12) != 1 || qFromLittleEndian<quint16>(raw + 14) != 32 || field(32) != 0)
++    return {};
++
++  const auto width = qFromLittleEndian<qint32>(raw + 4);
++  const auto signedHeight = qFromLittleEndian<qint32>(raw + 8);
++  const qint64 height = std::abs(static_cast<qint64>(signedHeight));
++  if (width <= 0 || height == 0 || width > 32768 || height > 32768)
++    return {};
++  const auto stride = static_cast<size_t>(width) * 4;
++  const auto pixelBytes = stride * height;
++  if (pixelBytes > dib.size() - header || (field(20) != 0 && field(20) != pixelBytes))
++    return {};
++
++  const auto compression = field(16);
++  size_t offset = header;
++  bool hasAlpha = false;
++  if (header > 40) {
++    // Retain profiled/calibrated images in their original BMP representation.
++    if ((field(56) != 0x73524742 && field(56) != 0x57696e20) ||
++        (header == 124 && (field(112) != 0 || field(116) != 0)))
++      return {};
++  }
++  if (compression == kBiBitfields || compression == kBiAlphabitfields) {
++    if (header == 40) {
++      offset += 12;
++      // Some Windows producers append a fourth mask to a 40-byte BI_BITFIELDS header.
++      if (compression == kBiAlphabitfields || dib.size() == offset + 4 + pixelBytes)
++        offset += 4;
++    }
++    if (offset > dib.size() || field(40) != 0x00ff0000 || field(44) != 0x0000ff00 || field(48) != 0x000000ff)
++      return {};
++    if (offset >= 56) {
++      const auto mask = field(52);
++      if (mask != 0xff000000 && (mask != 0 || compression == kBiAlphabitfields))
++        return {};
++      hasAlpha = mask != 0;
++    }
++  } else if (compression != 0 || header != 40) {
++    return {};
++  }
++  if (dib.size() - offset != pixelBytes)
++    return {};
++
++  // Legacy BI_RGB has no alpha mask. Deskflow transports straight BGRA here;
++  // historical opaque DIBs commonly leave the entire reserved plane zero.
++  if (compression == 0) {
++    for (size_t i = offset + 3; i < dib.size() && !hasAlpha; i += 4)
++      hasAlpha = raw[i] != 0;
++  }
++
++  QImage image(width, static_cast<int>(height), QImage::Format_ARGB32);
++  if (image.isNull())
++    return {};
++  for (int y = 0; y < height; ++y) {
++    const auto sourceY = signedHeight > 0 ? height - 1 - y : y;
++    auto *row = image.scanLine(y);
++    std::memcpy(row, raw + offset + sourceY * stride, stride);
++    if (!hasAlpha) {
++      for (size_t x = 3; x < stride; x += 4)
++        row[x] = 255;
++    }
++  }
++  QByteArray png;
++  QBuffer buffer(&png);
++  if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG") || png.size() > maxBytes)
++    return {};
++  return png;
++}
+diff --git a/src/lib/platform/OSXClipboardBMPConverter.h b/src/lib/platform/OSXClipboardBMPConverter.h
+--- a/src/lib/platform/OSXClipboardBMPConverter.h
++++ b/src/lib/platform/OSXClipboardBMPConverter.h
+@@ -9,6 +9,7 @@
+ 
+ #include "platform/OSXClipboard.h"
+ 
++#include <QByteArray>
+ #include <QtTypes>
+ 
+ class OSXClipboardBMPConverter : public IOSXClipboardConverter
+@@ -23,6 +24,8 @@
+   std::string fromIClipboard(const std::string &) const override;
+   std::string toIClipboard(const std::string &) const override;
+ 
++  static QByteArray pngFromDIB(const std::string &dib);
++
+   static std::string convertString(const std::string &data, CFStringEncoding fromEncoding, CFStringEncoding toEncoding);
+ 
+ private:

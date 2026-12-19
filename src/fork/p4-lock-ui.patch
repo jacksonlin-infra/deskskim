@@ -1,0 +1,137 @@
+--- a/src/lib/common/Action.h
++++ b/src/lib/common/Action.h
+@@ -49,6 +49,7 @@
+     mouseUp,
+     mousebutton,
+     captureRegion,
++    lockGroup,
+   };
+   enum class SwitchDirection
+   {
+@@ -127,7 +128,8 @@
+       QStringLiteral("mouseDown"),
+       QStringLiteral("mouseUp"),
+       QStringLiteral("mousebutton"),
+-      QStringLiteral("captureRegion")
++      QStringLiteral("captureRegion"),
++      QStringLiteral("lockGroup")
+   };
+
+   inline static const QStringList m_switchDirectionNames{
+--- a/src/lib/gui/dialogs/ActionDialog.cpp
++++ b/src/lib/gui/dialogs/ActionDialog.cpp
+@@ -26,6 +26,7 @@
+   for (int i = 0; i < ui->comboActionType->count(); ++i)
+     ui->comboActionType->setItemData(i, i);
+   ui->comboActionType->addItem(tr("Capture a region on the focused device"), static_cast<int>(Action::Type::captureRegion));
++  ui->comboActionType->addItem(tr("Lock all paired desktops"), static_cast<int>(Action::Type::lockGroup));
+   connect(ui->keySequenceWidget, &KeySequenceWidget::keySequenceChanged, this, &ActionDialog::keySequenceChanged);
+   connect(
+       ui->comboActionType, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &ActionDialog::actionTypeChanged
+--- a/src/lib/gui/core/CoreProcess.h
++++ b/src/lib/gui/core/CoreProcess.h
+@@ -92,6 +92,7 @@
+   void secureSocket(bool enabled);
+   void daemonIpcClientConnectionFailed();
+   void connectedClientsChanged(const QStringList &clients);
++  void groupLockSummary(const QString &summary);
+   void securityLevelChanged(QString securityLevel);
+   void unrecognisedClient(const QString &clientName);
+   void connectionRefused(deskflow::core::ConnectionRefusal reason);
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -24,6 +24,8 @@
+ #include <QCoreApplication>
+ #include <QDir>
+ #include <QFile>
++#include <QJsonDocument>
++#include <QJsonObject>
+ #include <QMetaEnum>
+ #include <QMutexLocker>
+ #include <QProcessEnvironment>
+@@ -697,6 +699,30 @@
+   } else if (command == "connectedClients") {
+     const auto clients = args.isEmpty() ? QStringList() : args.split(",");
+     Q_EMIT connectedClientsChanged(clients);
++  } else if (command == "groupLockResults") {
++    const auto receipt = QJsonDocument::fromJson(args.toUtf8()).object();
++    if (receipt.isEmpty())
++      return;
++    const auto label = [this](const QString &state) {
++      if (state == "locked")
++        return tr("Locked");
++      if (state == "requested")
++        return tr("Requested");
++      if (state == "offline")
++        return tr("Offline");
++      if (state == "unavailable")
++        return tr("Unavailable");
++      if (state == "failed" || state == "expired")
++        return tr("Failed");
++      if (state == "unconfirmed")
++        return tr("Unconfirmed");
++      return tr("Pending");
++    };
++    QStringList results{tr("This computer (%1)").arg(label(receipt.value("local").toString()))};
++    const auto devices = receipt.value("devices").toObject();
++    for (auto item = devices.begin(); item != devices.end(); ++item)
++      results.append(tr("%1 (%2)").arg(item.key(), label(item.value().toString())));
++    Q_EMIT groupLockSummary(results.join(QStringLiteral(" · ")));
+   } else if (command == "secureSocket") {
+     Q_EMIT secureSocket(true);
+     if (args != m_secureSocketVersion) {
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -286,6 +286,9 @@
+     connect(m_trayIcon, &QSystemTrayIcon::activated, this, &MainWindow::trayIconActivated);
+
+   connect(&m_coreProcess, &CoreProcess::connectedClientsChanged, this, &MainWindow::serverClientsChanged);
++  connect(&m_coreProcess, &CoreProcess::groupLockSummary, this, [this](const QString &summary) {
++    m_statusBar->showMessage(summary);
++  });
+   connect(&m_coreProcess, &CoreProcess::unrecognisedClient, this, &MainWindow::handleUnrecognisedClient);
+   connect(&m_coreProcess, &CoreProcess::connectionRefused, this, &MainWindow::handleConnectionRefused);
+   connect(&m_coreProcess, &CoreProcess::retryIn, this, &MainWindow::updateTimeoutDelay);
+--- a/src/unittests/server/ServerConfigTests.h
++++ b/src/unittests/server/ServerConfigTests.h
+@@ -12,6 +12,7 @@
+ private Q_SLOTS:
+   void equalityCheck();
+   void microphoneHotkeyDeliversTypedMode();
++  void lockGroupHotkeyRoundTrips();
+   void equalityCheck_diff_options();
+   void equalityCheck_diff_alias();
+   void equalityCheck_diff_filters();
+--- a/src/unittests/server/ServerConfigTests.cpp
++++ b/src/unittests/server/ServerConfigTests.cpp
+@@ -12,6 +12,8 @@
+ #include "../deskflow/MockEventQueue.h"
+
+ #include <optional>
++#include <sstream>
++#include "arch/Arch.h"
+
+ class OnlySystemFilter : public InputFilter::Condition
+ {
+@@ -163,6 +165,21 @@
+   QVERIFY(b.addComputer("computerC"));
+   QVERIFY(b.connect("computerA", Direction::Bottom, 0.0f, 0.5f, "computerC", 0.5f, 1.0f));
+   QVERIFY(a != b);
++}
++
++void ServerConfigTests::lockGroupHotkeyRoundTrips()
++{
++  static Arch arch;
++#ifdef Q_OS_WIN
++  arch.init();
++#endif
++  MockEventQueue queue;
++  Config parsed(&queue);
++  std::istringstream input("section: options\n  keystroke(F20) = lockGroup\nend\n");
++  input >> parsed;
++  std::ostringstream persisted;
++  persisted << parsed;
++  QVERIFY(persisted.str().find(" = lockGroup\n") != std::string::npos);
+ }
+
+ void ServerConfigTests::microphoneHotkeyDeliversTypedMode()

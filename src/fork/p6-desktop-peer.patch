@@ -1,0 +1,176 @@
+--- a/src/lib/server/InputSessions.h
++++ b/src/lib/server/InputSessions.h
+@@ -8,6 +8,7 @@
+ #include <QByteArray>
+ #include "net/ExtensionProtocol.h"
+ #include "net/AudioAssociation.h"
++#include "peer_protocol.h"
+ #include "net/LockAction.h"
+ 
+ #include <QDeadlineTimer>
+@@ -36,6 +37,7 @@
+                                    deskskim::audioAssociation(deskskim::AudioStream::Control, associationToken),
+                                    deskskim::audioAssociation(deskskim::AudioStream::Media, associationToken),
+                                    deskskim::lockAssociation(associationToken),
++                                   deskskim::peer::credential(associationToken,false), deskskim::peer::credential(associationToken,true),
+                                    QDeadlineTimer(45000)});
+     return true;
+   }
+@@ -50,6 +52,9 @@
+     return claim(fingerprint, token, stream == deskskim::AudioStream::Control ? &Session::audioControl :
+                                                                               &Session::audioMedia);
+   }
++
++  QUuid claimDesktop(const QByteArray &fingerprint, const QByteArray &token, bool data)
++  { return claim(fingerprint,token,data ? &Session::peerData : &Session::peerControl); }
+ 
+   QUuid claimLock(const QByteArray &fingerprint, const QByteArray &token)
+   {
+@@ -106,6 +111,7 @@
+     QByteArray audioControl;
+     QByteArray audioMedia;
+     QByteArray lock;
++    QByteArray peerControl, peerData;
+     QDeadlineTimer expires;
+   };
+ 
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -170,6 +170,7 @@
+   {
+     return m_inputSessions.claimAudio(fingerprint, token, stream);
+   }
++  QUuid claimDesktop(const QByteArray &fp,const QByteArray &token,bool data) { return m_inputSessions.claimDesktop(fp,token,data); }
+   QUuid claimLock(const QByteArray &fingerprint, const QByteArray &token)
+   {
+     return m_inputSessions.claimLock(fingerprint, token);
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -12,6 +12,7 @@
+ #include "server/Config.h"
+ 
+ #include "net/KeyAction.h"
++#include "peer_process.h"
+ #include "net/AudioReceiverAvailability.h"
+ 
+ #include <QDeadlineTimer>
+@@ -115,6 +116,13 @@
+   void updateLock();
+   void publishLockResults(qint64 now);
+   void updateWorkbench();
++  void startDesktopPeer();
++  void tickDesktopPeer();
++  void acceptDesktop(SecureSocket *,const QByteArray &,bool);
++  bool readDesktop(SecureSocket *);
++  std::unique_ptr<deskskim::PeerProcess> m_peer;
++  EventQueueTimer *m_peerTimer = nullptr;
++  void stopDesktopPeer();
+   SecureSocket *audioSocket(const QUuid &generation, deskskim::AudioStream kind) const;
+   void sendAudioCommands(const std::vector<deskskim::AudioRouteCommand> &commands);
+   bool readClipboard(SecureSocket *socket);
+@@ -151,6 +162,8 @@
+     deskskim::AudioReceiverAvailability audioAvailability;
+     quint64 latestAudioRoute = 0;
+     bool lock = false;
++    int desktop = 0;
++    QByteArray peerBuffer;
+     quint32 keyCapabilities = 0;
+   };
+   std::map<SecureSocket *, Extension> m_extensions;
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -81,6 +81,7 @@
+ {
+   assert(server != nullptr);
+   m_server = server;
++  startDesktopPeer();
+   m_syntheticAudio = qEnvironmentVariableIntValue("DESKSKIM_P4_SYNTHETIC_AUDIO") == 1;
+   bool microphone = false;
+ #ifdef Q_OS_WIN
+@@ -140,6 +141,8 @@
+ {
+   using enum EventTypes;
+   LOG_VERBOSE("stop listening for clients");
++  if (m_peerTimer) { m_events->removeHandlers(m_peerTimer); m_events->deleteTimer(m_peerTimer); m_peerTimer=nullptr; }
++  stopDesktopPeer();
+   cancelCapture();
+   if (m_workbenchTimer) {
+     m_events->removeHandlers(m_workbenchTimer);
+@@ -294,6 +297,7 @@
+ {
+   namespace ext = deskflow::extension;
+   auto &channel = m_extensions.at(socket);
++  if (channel.desktop) { if (!readDesktop(socket)) closeExtension(socket); return; }
+   if (channel.clipboard) {
+     if (!readClipboard(socket))
+       closeExtension(socket);
+@@ -324,6 +328,7 @@
+   }
+ 
+   auto status = ext::Status::Invalid;
++  if (request.startsWith("DSKP") || request.startsWith("DSKF")) { acceptDesktop(socket,request,request.startsWith("DSKF")); return; }
+   if (request.startsWith(deskskim::lockChannelMagic)) {
+     const auto capabilities = ext::capabilities(request, true);
+     if (request[4] == ext::ProtocolMajor && request[5] == ext::ProtocolMinor &&
+@@ -884,10 +889,11 @@
+     return;
+   m_events->removeHandlers(channel->second.timer);
+   m_events->deleteTimer(channel->second.timer);
++  if (channel->second.desktop && m_peer) m_peer->send({{"op","peerDown"},{"peer",deskskim::peer::generation(channel->second.generation)}});
+   if (channel->second.clipboard)
+     m_clipboardRelay->departed(channel->second.generation);
+   const bool cancel = m_capture && m_captureTarget == channel->second.generation;
+   m_extensions.erase(channel);
+   if (cancel)
+     cancelCapture();
+   removeClientSocket(socket);
+--- a/src/lib/server/CMakeLists.txt
++++ b/src/lib/server/CMakeLists.txt
+@@ -6,6 +6,7 @@
+ add_library(server STATIC
+   BaseClientProxy.cpp
+   BaseClientProxy.h
++  ${PROJECT_SOURCE_DIR}/src/apps/deskskim-actions/PeerListener.cpp
+   ClientListener.cpp
+   ClientListener.h
+   ClientProxy.cpp
+--- a/src/lib/client/Client.h
++++ b/src/lib/client/Client.h
+@@ -7,6 +7,7 @@
+  */
+ 
+ #pragma once
++#include "peer_process.h"
+ 
+ #include "deskflow/IClient.h"
+ 
+@@ -251,6 +252,7 @@
+   QUuid m_lastCapture;
+   std::unique_ptr<deskskim::DesktopCapture> m_desktopCapture;
+   std::unique_ptr<deskskim::AudioHelper> m_audioHelper;
++  std::unique_ptr<deskskim::PeerProcess> m_peer;
+   std::unique_ptr<deskskim::LockClient> m_lockClient;
+   std::unique_ptr<deskskim::ClipboardSocket> m_clipboardSocket;
+   std::unique_ptr<deskskim::DesktopClipboard> m_desktopClipboard;
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -566,6 +568,11 @@
+   if (!input || input->inputAssociationToken().isEmpty())
+     return;
+ 
++  if (input->verifiedPeer().isValid()) {
++    m_peer = std::make_unique<deskskim::PeerProcess>();
++    m_peer->startClient(QString::fromStdString(m_serverAddress.getHostname()),m_serverAddress.getPort(),
++                        Settings::value(Settings::Security::Certificate).toString(),input->verifiedPeer().data,input->inputAssociationToken());
++  }
+   if ((qEnvironmentVariableIntValue("DESKSKIM_ENABLE_REMOTE_LOCK") == 1 || deskskim::enabledKeyActions()) &&
+       input->verifiedPeer().isValid()) {
+     m_lockClient = std::make_unique<deskskim::LockClient>();
+@@ -834,6 +844,7 @@
+ void Client::cleanupStream()
+ {
+   m_audioHelper.reset();
++  m_peer.reset();
+   m_lockClient.reset();
+   closeExtension();
+   delete m_stream;
