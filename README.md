@@ -18,7 +18,7 @@
 
 ![DeskSkim on a Windows controller with two Macs and an Omarchy computer connected](docs/screenshot/main-device-en.png)
 
-**[Watch the 45-second video](https://jacksonlin-infra.github.io/deskskim/#film)** or try the interactive demos on the website.
+**[Watch the film](https://jacksonlin-infra.github.io/deskskim/#film)** to see all of it in under a minute.
 
 DeskSkim is a free and open-source software KVM for people who use several Windows, macOS, and Linux computers side by side. Move the pointer across a screen edge and your keyboard and mouse control the next computer. Text, images, files, and microphone audio can follow you there.
 

@@ -18,7 +18,7 @@
 
 ![DeskSkim 主控设备页：Windows 主控连接两台 Mac 和一台 Omarchy](docs/screenshot/main-device.png)
 
-**[看 45 秒视频](https://jacksonlin-infra.github.io/deskskim/?lang=zh#film)**，也可以在网页上动手试试。
+**[看影片](https://jacksonlin-infra.github.io/deskskim/?lang=zh#film)**，不到一分钟看完全部功能。
 
 DeskSkim 是一款免费开源的软件 KVM，适合同时使用多台 Windows、macOS 和 Linux 电脑的人。鼠标移过屏幕边缘，键盘和鼠标就转去控制另一台电脑，文字、图片、文件和麦克风声音也能一起过去。
 

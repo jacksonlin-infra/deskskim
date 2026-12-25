@@ -3,233 +3,186 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>DeskSkim: one keyboard and mouse for every computer on your desk</title>
-<meta name="description" content="Free, open-source software KVM. Share a keyboard, mouse, clipboard, files, microphone, and sound between Windows, macOS, and Linux computers, and swap files with a phone, all over your local network.">
+<title>DeskSkim: all your computers, working as one</title>
+<meta name="description" content="Slide the pointer off one screen and onto the next. DeskSkim shares one keyboard and mouse, clipboard, files, microphone, and sound between Windows, macOS, and Linux computers. Free and open source.">
 <meta name="color-scheme" content="light">
-<meta name="theme-color" content="#c4e0ff">
+<meta name="theme-color" content="#4a3fe0">
 <link rel="canonical" href="https://jacksonlin-infra.github.io/deskskim/">
 <link rel="icon" type="image/png" href="site/icon.png">
 <link rel="apple-touch-icon" href="site/icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="DeskSkim">
-<meta property="og:title" content="One keyboard and mouse for every computer on your desk">
-<meta property="og:description" content="Free, open-source software KVM for Windows, macOS, and Linux.">
+<meta property="og:title" content="All your computers, working as one">
+<meta property="og:description" content="One keyboard and mouse for Windows, macOS, and Linux. Your clipboard, files, and sound go with it.">
 <meta property="og:url" content="https://jacksonlin-infra.github.io/deskskim/">
 <meta property="og:image" content="https://jacksonlin-infra.github.io/deskskim/site/og.png">
 <meta name="twitter:card" content="summary_large_image">
+<link rel="preload" as="image" href="site/img/hero.webp" media="(min-aspect-ratio: 4/5)">
+<link rel="preload" as="image" href="site/img/hero-m.webp" media="(max-aspect-ratio: 4/5)">
+<link rel="stylesheet" href="site/desk.css">
 <link rel="stylesheet" href="site/style.css">
 </head>
 <body>
 <a class="skip" href="#main" data-zh="跳到正文">Skip to content</a>
-
-<header class="nav">
-  <a class="brand" href="#top"><img src="site/icon.png" width="34" height="34" alt="">DeskSkim</a>
+<header class="nav" id="nav">
+  <a class="brand" href="#hero"><img src="site/icon.png" width="30" height="30" alt="">DeskSkim</a>
   <nav aria-label="Main">
-    <a href="#film" data-zh="视频">Video</a>
-    <a href="#try" data-zh="动手试试">Try it</a>
-    <a href="#screens" data-zh="界面">Screenshots</a>
-    <a href="#start" data-zh="快速开始">Quick start</a>
-    <a href="https://github.com/jacksonlin-infra/deskskim">GitHub</a>
+    <a href="#film" data-zh="影片">Film</a>
+    <a href="#edge" data-zh="功能">Features</a>
+    <a href="#private" data-zh="隐私">Privacy</a>
+    <a href="#start" data-zh="开始使用">Get started</a>
   </nav>
-  <button id="lang" class="lang" type="button" lang="zh-CN">中文</button>
-  <a class="btn small" href="#download" data-zh="下载">Download</a>
+  <button id="lang" type="button" lang="zh-CN">中文</button>
+  <a class="btn" href="#download" data-zh="下载">Download</a>
 </header>
 
 <main id="main">
-
-<section class="hero" id="top">
-  <canvas class="dots" aria-hidden="true"></canvas>
-  <div class="pitch">
-    <h1 data-zh="一套键鼠，控制桌上所有电脑">One keyboard and mouse for every computer on your desk</h1>
-    <p data-zh="鼠标移过屏幕边缘，就到了下一台电脑。剪贴板、文件、麦克风和声音也跟着走。支持 Windows、macOS 和 Linux。">Move the pointer past the edge of one screen and you are on the next computer. Your clipboard, files, microphone, and sound come along. Works with Windows, macOS, and Linux.</p>
-    <div class="cta">
-      <a class="btn" href="#download" id="heroDownload" data-zh="免费下载">Download for free</a>
-      <a class="btn ghost" href="https://github.com/jacksonlin-infra/deskskim" data-zh="查看源码">View the source</a>
-    </div>
-  </div>
-
-  <div class="table" aria-hidden="true"></div>
-  <div class="stagebox">
-    <div class="stage" id="stage" tabindex="0" role="group" aria-label="Interactive demo: three computers sharing one keyboard and mouse" data-zh-label="互动演示：三台电脑共用一套键鼠">
-
-      <div class="pc mac" data-pc="mac">
-        <div class="tag"><svg viewBox="0 0 16 16"><path d="M3 2l10 5-4.500 1.500L7 13z"/></svg><b>MacBook</b><span>macOS</span></div>
-        <div class="lid"><div class="scr">
-          <svg class="wall" viewBox="0 0 280 180" preserveAspectRatio="none"><defs><linearGradient id="m1" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#ffb98a"/><stop offset="1" stop-color="#ffe1b8"/></linearGradient></defs><path fill="url(#m1)" d="M0 0h280v180H0z"/><circle cx="214" cy="62" r="24" fill="#fff3d6"/><path fill="#f58f8f" d="M0 112C50 78 92 120 140 98s92-28 140 6v76H0z"/><path fill="#c9639a" d="M0 142c44-30 96 6 150-12s92-16 130 0v50H0z"/><path fill="#7a4aa8" d="M0 164c60-18 120 6 170-4s80-10 110-2v22H0z"/></svg>
-          <div class="macbar"><i></i><i></i><i></i><i></i><u></u></div>
-          <div class="win w-mac"><div class="bar"><i></i><i></i><i></i></div>
-            <p class="bub in" data-zh="你到哪了？">Where are you?</p>
-            <p class="bub out"><span class="typed"></span><em class="caret"></em></p></div>
-          <div class="dock"><i></i><i></i><i></i><i></i><i></i></div>
-        </div></div>
-        <div class="deck"></div>
-      </div>
-
-      <div class="pc windows on" data-pc="win">
-        <div class="tag"><svg viewBox="0 0 16 16"><path d="M3 2l10 5-4.500 1.500L7 13z"/></svg><b data-zh="Windows 电脑">Windows PC</b><span data-zh="主控">Controller</span></div>
-        <div class="bezel"><div class="scr">
-          <svg class="wall" viewBox="0 0 460 260" preserveAspectRatio="none"><defs><linearGradient id="w1" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#9fd2ff"/><stop offset="1" stop-color="#4f7dff"/></linearGradient><linearGradient id="w2" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e2f3ff"/><stop offset="1" stop-color="#6ea4ff"/></linearGradient><linearGradient id="w3" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#5b5cf6"/><stop offset="1" stop-color="#4636f0"/></linearGradient></defs><path fill="url(#w1)" d="M0 0h460v260H0z"/><path fill="url(#w2)" d="M170 260C150 150 250 40 460 20v240z"/><path fill="#8fbcff" d="M230 260c0-90 90-160 230-170v170z"/><path fill="url(#w3)" d="M300 260c10-60 70-100 160-104v104z"/></svg>
-          <div class="win w-notes"><div class="bar"><b data-zh="记事本">Notes</b><u></u><u></u><u></u></div>
-            <h4 data-zh="周会纪要">Weekly meeting</h4>
-            <div class="ln" style="width:82%"></div><div class="ln" style="width:64%"></div>
-            <p><span class="typed"></span><em class="caret"></em></p></div>
-          <div class="win w-chart"><div class="bar"><b data-zh="报表">Report</b><u></u><u></u><u></u></div><div class="cols"><i style="height:38%"></i><i style="height:56%"></i><i style="height:47%"></i><i style="height:74%"></i><i style="height:92%"></i></div></div>
-          <div class="task"><i></i><i></i><i></i><img src="site/icon.png" alt=""><i></i></div>
-        </div></div>
-        <div class="neck"></div><div class="foot"></div>
-      </div>
-
-      <div class="pc omarchy" data-pc="oma">
-        <div class="tag"><svg viewBox="0 0 16 16"><path d="M3 2l10 5-4.500 1.500L7 13z"/></svg><b>Omarchy</b><span>Linux</span></div>
-        <div class="bezel"><div class="scr dark">
-          <div class="way"><span>1 2 3</span><span>10:24</span><span>wifi</span></div>
-          <div class="tiles">
-            <div class="tile"><p><s>~/app</s> git status</p><p class="g">nothing to commit</p><p><s>~/app</s> <span class="typed"></span><em class="caret"></em></p></div>
-            <div class="tile meter"><i style="width:72%"></i><i style="width:38%"></i><i style="width:55%"></i><i style="width:24%"></i></div>
-            <div class="tile art"><svg viewBox="0 0 120 70" preserveAspectRatio="xMidYMid slice"><path fill="#24283b" d="M0 0h120v70H0z"/><circle cx="84" cy="24" r="12" fill="#bb9af7"/><path fill="#7aa2f7" d="M0 52l28-24 20 16 24-22 48 34v14H0z"/><path fill="#3d59a1" d="M0 62l40-16 30 12 50-14v26H0z"/></svg></div>
-          </div>
-        </div></div>
-        <div class="neck"></div><div class="foot"></div>
-      </div>
-
-      <div class="kb" id="kb" aria-hidden="true"></div>
-      <div class="mousebox" aria-hidden="true"><div class="mouse" id="mouse"><i></i></div></div>
-    </div>
-    <p class="hint"><span class="fine" data-zh="把鼠标移过这三块屏幕。点一下再打字，字会落在指针所在的电脑上。快速晃动鼠标就能回到主控。">Move your mouse across the three screens. Click, then type, and the text lands wherever the pointer is. Shake the mouse to go back to the controller.</span><span class="coarse" data-zh="点任意一块屏幕，键鼠就会过去。">Tap any screen to send the keyboard and mouse there.</span></p>
-  </div>
-  <svg class="cursor" id="cursor" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 2l16 9.500-7.200 1.600L9 20z"/></svg>
-  <canvas class="fx" aria-hidden="true"></canvas>
+<section class="set hero" id="hero" data-set="hero" data-screens="mac win oma">
+  <div class="plate" aria-hidden="true"></div>
+  <div class="over"><div class="copy">
+    <h1 data-zh="几台电脑，<br>用起来像一台。">All your computers,<br>working as one.</h1>
+    <p data-zh="鼠标滑过屏幕边缘，就到了下一台。键盘、剪贴板、文件和声音，都跟着过去。">Slide the pointer off one screen and onto the next. Your keyboard, clipboard, files, and sound go with it.</p>
+    <div class="cta"><a class="btn big" href="#download" data-zh="免费下载">Download for free</a><a class="btn big glassy" href="#film" id="watch" data-zh="看影片">Watch the film</a></div>
+  </div></div>
 </section>
 
-<section class="band filmsec" id="film">
-  <div class="head">
-    <h2 data-zh="45 秒看完 DeskSkim 0.3">DeskSkim 0.3 in 45 seconds</h2>
-    <p data-zh="有背景音乐，点播放就能听到。">With music, once you press play.</p>
-  </div>
-  <video id="filmVideo" controls playsinline preload="none" width="1280" height="720" poster="site/film-en.jpg" src="site/film-en.mp4"></video>
-  <div class="marks" id="marks" role="group" aria-label="New in 0.3">
-    <button type="button" data-at="6"><b data-zh="鼠标到哪，声音到哪">Sound follows the pointer</b><span data-zh="从 Windows 主控播放">Played by the Windows controller</span></button>
-    <button type="button" data-at="12"><b>Sound Stick</b><span data-zh="一直听选定的那台">Keep one computer playing</span></button>
-    <button type="button" data-at="18"><b data-zh="手机互传文件">Files with a phone</b><span data-zh="扫码就行，不装应用">Scan a code, no app</span></button>
-    <button type="button" data-at="32"><b data-zh="自动找到主控">Finds the controller</b><span data-zh="不用填地址">No address to type</span></button>
-    <button type="button" data-at="38"><b data-zh="全部亮屏">Light up every screen</b><span data-zh="快捷键自己设">With a shortcut you set</span></button>
-  </div>
-  <p class="note" data-zh="0.3 还让 Windows 鼠标在 Mac 上滚动得更顺，每台设备可以单独调指针速度，Ubuntu 也能用上共享麦克风。">Version 0.3 also scrolls a Mac smoothly from the controller's wheel, sets the pointer speed for each device, and brings the shared microphone to Ubuntu.</p>
+<section class="pain" id="pain">
+  <h2 data-zh="电脑多了，<br>麻烦不该跟着多。">More computers.<br>Not more hassle.</h2>
+  <ul>
+    <li data-zh="<span>伸手去够另一副键盘</span>"><span>Reaching for the other keyboard</span></li>
+    <li data-zh="<span>给自己发文件</span>"><span>Sending files to yourself</span></li>
+    <li data-zh="<span>把耳机拔下来，换一台再插上</span>"><span>Moving the headphones across</span></li>
+    <li data-zh="<span>开会前满桌子找麦克风</span>"><span>Hunting for the good microphone</span></li>
+    <li data-zh="<span>走之前，一台一台锁屏</span>"><span>Locking up, one by one</span></li>
+  </ul>
+  <p class="after" data-zh="有了 DeskSkim，这些都不用再做。">With DeskSkim, you stop doing all of it.</p>
 </section>
 
-<section class="band layout" id="layout">
-  <div class="split">
-    <div>
-      <h2 data-zh="按桌面上的样子摆屏幕">Arrange the screens the way they sit on your desk</h2>
-      <p data-zh="两块屏幕挨着的边，就是鼠标穿过去的地方。在主控的「设备」页拖动一次，之后就不用再管。">Where two screens touch, the pointer can cross. Drag them into place once on the controller's Devices page and you are done.</p>
-      <p class="do" data-zh="Ubuntu 还没和谁挨着。把它拖到另一块屏幕旁边，指针就会开始经过它。">Ubuntu is not touching anything yet. Drag it next to another screen and the pointer will start visiting it.</p>
-      <p class="state" id="boardState" aria-live="polite"></p>
-    </div>
-    <div class="board" id="board"><canvas class="fx" aria-hidden="true"></canvas></div>
+<section class="film" id="film">
+  <div class="screenbox"><video id="filmVideo" playsinline preload="none" width="1280" height="720" poster="site/film-en.jpg" src="site/film-en.mp4"></video>
+  <button id="play" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.200v13.600L19 12z"/></svg><span data-zh="播放影片">Play the film</span></button></div>
+</section>
+
+<section class="set " id="edge" data-set="edge" data-screens="mac win oma">
+  <div class="plate" aria-hidden="true"></div>
+  <div class="over"><div class="copy">
+    <h2 data-zh="滑过去，就到了。">Slide across. You’re there.</h2>
+    <p data-zh="鼠标从哪条边出去，就从旁边那台进来，键盘也跟着走。不按切换键，也不用买切换器。">The pointer leaves one screen and enters the one beside it, and the keyboard follows. No switch to press. No switch box to buy.</p>
+  </div></div>
+</section>
+
+<section class="set " id="copy" data-set="copy" data-screens="mac win oma">
+  <div class="plate" aria-hidden="true"></div>
+  <div class="over"><div class="copy">
+    <h2 data-zh="别再给自己发文件了。">Stop sending files to yourself.</h2>
+    <p data-zh="在这台复制，到那台粘贴，文字和图片都行。文件和文件夹，拖到设备卡片上就发过去。<a class='fn' href='#n1'>1</a>">Copy here, paste there. Text and images both work. To send files and folders, drop them on a device.<a class='fn' href='#n1'>1</a></p>
+  </div></div>
+</section>
+
+<section class="set gold" id="sound" data-set="sound" data-screens="win oma">
+  <div class="plate" aria-hidden="true"></div>
+  <div class="over"><div class="copy">
+    <h2 data-zh="耳机不用摘，声音自己换。">Keep your headphones on.</h2>
+    <p data-zh="鼠标到哪台，就听到哪台。想让一台的音乐一直放，打开 Sound Stick，鼠标去哪都不断。<a class='fn' href='#n2'>2</a>">You hear whichever computer you are on. Turn on Sound Stick, and one computer keeps playing wherever you go.<a class='fn' href='#n2'>2</a></p>
+    <div class="stick"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500zM15.500 9a4 4 0 010 6M18 6.500a8 8 0 010 11"/></svg><div><b>Sound Stick</b><span id="stickSay" aria-live="polite"></span></div><button id="stick" type="button" role="switch" aria-checked="true" aria-label="Sound Stick"><i></i></button></div>
+  </div></div>
+</section>
+
+<section class="set gold" id="mic" data-set="mic" data-screens="mac win">
+  <div class="plate" aria-hidden="true"></div>
+  <div class="over"><div class="copy">
+    <h2 data-zh="好麦克风，一支就够。">One good microphone is plenty.</h2>
+    <p data-zh="接在主控上的麦克风，其他电脑也能拿来开会、听写和录音。<a class='fn' href='#n3'>3</a>">Plug it into the controller, and use it on the other computers for calls, dictation, and recording.<a class='fn' href='#n3'>3</a></p>
+  </div></div>
+</section>
+
+<section class="set " id="phone" data-set="phone" data-screens="mac win oma phone">
+  <div class="plate" aria-hidden="true"></div>
+  <div class="over"><div class="copy">
+    <h2 data-zh="手机上的照片，扫一下就过来。">Phone photos? Just scan.</h2>
+    <p data-zh="用手机相机扫一下电脑上的二维码，就能在浏览器里互传文件。手机什么都不用装。<a class='fn' href='#n4'>4</a>">Point the phone’s camera at the code on your computer and swap files in the browser. There is nothing to install on the phone.<a class='fn' href='#n4'>4</a></p>
+  </div></div>
+</section>
+
+<section class="set late" id="night" data-set="night" data-screens="mac win oma">
+  <div class="plate" aria-hidden="true"></div>
+  <div class="over"><div class="copy">
+    <h2 data-zh="起身，一起锁。<br>回来，一起亮。">Step away. Locked.<br>Step back. Lit.</h2>
+    <p data-zh="一组快捷键锁住所有电脑，另一组点亮所有屏幕。<a class='fn' href='#n5'>5</a>">One shortcut locks every computer. Another turns every screen back on.<a class='fn' href='#n5'>5</a></p>
+    <button class="keys" id="keys" type="button"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd id="key">L</kbd><span id="keySay"></span></button>
+  </div></div>
+</section>
+
+<section class="little">
+  <h2 data-zh="常用的小动作，也省心。">The little things, too.</h2>
+  <div class="grid">
+    <article class="wide a1"><div class="pic snap" aria-hidden="true"><img src="site/img/lamp.webp" alt="" loading="lazy"><i></i></div><h3 data-zh="一个截图键，管所有电脑">One capture key for all of them</h3><p data-zh="截的是鼠标所在的那台，图片直接进剪贴板。">It captures the computer you are on and puts the image on the clipboard.</p></article>
+    <article class="a2"><div class="pic shake" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 2l16 9.500-7.200 1.600L9 20z"/></svg></div><h3 data-zh="晃一晃，鼠标就回来">Shake to bring it home</h3><p data-zh="一时找不到鼠标，快速晃几下，它就回到主控。">Lost the pointer? Shake the mouse, and it returns to the controller.</p></article>
+    <article class="a3"><div class="pic scroll" aria-hidden="true"><i></i></div><h3 data-zh="普通滚轮，在 Mac 上也顺滑">A plain wheel, smooth on a Mac</h3><p data-zh="页面连续滚动，不再一格一跳。">Pages glide instead of jumping line by line.</p></article>
+    <article class="a4"><div class="pic speed" aria-hidden="true"><i style="--v:78%"></i><i style="--v:46%"></i><i style="--v:62%"></i></div><h3 data-zh="每台都有合适的手感">The right speed on each one</h3><p data-zh="大屏快一点，笔记本慢一点。指针速度分开调。">Faster on the big screen, slower on the laptop. Set the pointer speed per computer.</p></article>
+    <article class="a5"><div class="pic find" aria-hidden="true"><p><b>Studio-PC</b><span data-zh="连接">Connect</span></p><p><b>MacBook</b><span data-zh="已连接">Connected</span></p></div><h3 data-zh="不用记 IP 地址">No IP address to remember</h3><p data-zh="同一个网络里的主控会自己列出来。以后地址变了，也会自动连回去。">Controllers on your network list themselves. If an address changes later, your computers find their way back.</p></article>
   </div>
 </section>
 
-<section class="band try" id="try">
-  <h2 data-zh="跟着指针走的，不只是键鼠">More than the pointer moves across</h2>
-  <div class="lab">
-    <div class="tabs" role="tablist" aria-label="Demos" aria-orientation="vertical">
-      <button role="tab" id="t-clip" data-demo="clip" type="button"><b data-zh="剪贴板">Clipboard</b><span data-zh="在一台复制，到另一台粘贴。文字和图片都行，双向可用。">Copy on one computer, paste on another. Text and images, in both directions.</span></button>
-      <button role="tab" id="t-file" data-demo="file" type="button"><b data-zh="文件">Files</b><span data-zh="把文件或文件夹拖到设备上就能发送，单个文件最大 1 GB。">Drop files or folders on a device to send them, up to 1 GB per file.</span></button>
-      <button role="tab" id="t-phone" data-demo="phone" type="button"><b data-zh="手机">Phone</b><span data-zh="手机相机扫一下二维码，就在浏览器里收发文件，不用装应用。手机和电脑要在同一个网络。">Scan a code with the phone's camera and swap files in its browser. No app needed, just the same network.</span></button>
-      <button role="tab" id="t-sound" data-demo="sound" type="button"><b data-zh="声音">Sound</b><span data-zh="鼠标到哪台，就从 Windows 主控听到哪台。打开 Sound Stick，就一直听选定的那台。">Hear the computer you are on through the Windows controller. Sound Stick keeps one computer playing wherever you go.</span></button>
-      <button role="tab" id="t-shot" data-demo="shot" type="button"><b data-zh="区域截图">Region capture</b><span data-zh="同一个快捷键，截取键鼠当前所在的那台电脑，图片进入剪贴板。">One shortcut captures whichever computer you are controlling and puts the image on the clipboard.</span></button>
-      <button role="tab" id="t-mic" data-demo="mic" type="button"><b data-zh="麦克风">Microphone</b><span data-zh="在其他电脑上用 Windows 主控的麦克风听写、录音和开会。">Use the Windows controller's microphone on the other computers for dictation, recording, and meetings.</span></button>
-      <button role="tab" id="t-lock" data-demo="lock" type="button"><b data-zh="锁屏和亮屏">Lock and light up</b><span data-zh="离开时按一次，选中的电脑全部锁屏。回来再按一次，屏幕一起亮。Ubuntu 的屏幕还点不亮。">One shortcut locks every computer you selected. Another lights the screens up when you are back, except on Ubuntu for now.</span></button>
-    </div>
-    <div class="duo" id="duo" role="tabpanel">
-      <div class="screens">
-        <div class="mon" data-side="win"><div class="face"></div><p data-zh="Windows 电脑">Windows PC</p></div>
-        <div class="mon" data-side="mac"><div class="face"></div><p>MacBook</p></div>
-      </div>
-      <div class="say"><p id="say" aria-live="polite"></p><button class="btn small line" id="act" type="button"></button></div>
-      <canvas class="fx" aria-hidden="true"></canvas>
-    </div>
+<section class="private" id="private">
+  <div class="inner">
+    <h2 data-zh="只走你的局域网。">It stays on your network.</h2>
+    <p class="lead" data-zh="电脑之间直接相连，不要账号，不经过云端。">Your computers talk straight to each other. No account. No cloud.</p>
+    <div class="codes" id="codes" aria-hidden="true"><div><b>Studio-PC</b><code></code></div><i></i><div><b>MacBook</b><code></code></div></div>
+    <dl>
+      <div><dt data-zh="先核对，再连接">Check first, then connect</dt><dd data-zh="新电脑要在两边看到同一组配对码，才能加入。">A new computer joins only after the same code shows on both screens.</dd></div>
+      <div><dt data-zh="全程加密">Encrypted all the way</dt><dd data-zh="电脑之间的连接都使用 TLS。<a class='fn' href='#n4'>4</a>">Connections between computers always use TLS.<a class='fn' href='#n4'>4</a></dd></div>
+      <div><dt data-zh="每台自己做主">Each one decides</dt><dd data-zh="剪贴板、文件、锁屏，每台都能单独允许或关闭。">Clipboard, files, and locking can be allowed or refused on every computer.</dd></div>
+      <div><dt data-zh="代码全公开">Open source</dt><dd data-zh="基于 Deskflow 开发，GPL-2.0 许可，<a href='https://github.com/jacksonlin-infra/deskskim'>随时可以查看</a>。">Built on Deskflow under GPL-2.0. <a href='https://github.com/jacksonlin-infra/deskskim'>Read every line</a>.</dd></div>
+    </dl>
   </div>
 </section>
 
-<section class="band screensec" id="screens">
-  <div class="head">
-    <h2 data-zh="这是它现在的样子">What the app looks like</h2>
-    <div class="seg" id="shots" role="group" aria-label="Screenshots">
-      <button type="button" data-shot="main-device" aria-pressed="true" data-zh="设备">Devices</button>
-      <button type="button" data-shot="main-sharing" data-zh="文件">Files</button>
-      <button type="button" data-shot="phone-code" data-zh="手机">Phone</button>
-      <button type="button" data-shot="main-shortcut" data-zh="快捷操作">Shortcuts</button>
-      <button type="button" data-shot="main-setting" data-zh="设置">Settings</button>
-      <button type="button" data-shot="slaver-device" data-zh="被控端">Controlled Mac</button>
-    </div>
-  </div>
-  <figure>
-    <div class="frame"><img id="shot" src="screenshot/main-device-en.png" width="2240" height="1600" loading="lazy" alt="DeskSkim Devices page with four screens arranged on a dotted board"></div>
-    <figcaption id="shotCap"></figcaption>
-  </figure>
-</section>
-
-<section class="band safe" id="private">
-  <div class="split">
-    <div>
-      <h2 data-zh="电脑之间直接连接">Your computers talk directly to each other</h2>
-      <p data-zh="DeskSkim 走局域网，不需要账号，也不经过云服务。">DeskSkim works over your local network. There is no account and no cloud service in between.</p>
-      <ul>
-        <li data-zh="<b>先核对，再连接。</b>新设备要在两边屏幕上看到相同的配对码才能批准。"><b>Check before you connect.</b> A new device is approved only after the same pairing code shows on both screens.</li>
-        <li data-zh="<b>电脑之间全程加密。</b>连接都使用 TLS。和手机传文件默认不加密，可以在设置里打开。"><b>Encrypted between computers.</b> Those connections always use TLS. Phone transfers are not encrypted unless you turn it on.</li>
-        <li data-zh="<b>每台电脑自己做主。</b>剪贴板、文件、锁屏、打开链接，都可以分别允许或关闭。"><b>Each computer decides.</b> Clipboard, files, locking, and opening links can be allowed or refused one by one.</li>
-      </ul>
-      <p class="note" data-zh="请在可信的局域网里用于你自己的电脑，不要把它的端口（TCP 和 UDP 24881，手机传文件用的 TCP 24882 到 24902）开放到公网。">Use it on a trusted network with computers you own, and do not expose its ports to the internet: TCP and UDP 24881, and TCP 24882 to 24902 for phone transfers.</p>
-    </div>
-    <div class="pair" id="pair">
-      <canvas class="fx" aria-hidden="true"></canvas>
-      <div class="dev"><b data-zh="Windows 电脑">Windows PC</b><code></code><span class="ok"></span></div>
-      <div class="wire" aria-hidden="true"></div>
-      <div class="dev"><b>MacBook</b><code></code><span class="ok"></span></div>
-      <button class="btn light" id="pairBtn" type="button"></button>
-    </div>
-  </div>
-</section>
-
-<section class="band start" id="start">
-  <h2 data-zh="四步开始使用">Set it up in four steps</h2>
+<section class="start" id="start">
+  <h2 data-zh="摆一次，就好了。">Set it up once.</h2>
   <ol>
-    <li><h3 data-zh="每台电脑都装上">Install it on every computer</h3><p data-zh="并连接到同一个可信的局域网。">Connect them all to the same trusted local network.</p></li>
-    <li><h3 data-zh="选出主控">Pick the controller</h3><p data-zh="在接着键盘和鼠标的电脑上选择主控，点「开始共享」。">On the computer with the keyboard and mouse, choose the controller role and click <b>Start sharing</b>.</p></li>
-    <li><h3 data-zh="连接其他电脑">Connect the others</h3><p data-zh="选择被控，在列表里点主控旁边的「连接」，两边配对码一致再允许。">Choose the controlled role, click <b>Connect</b> next to the controller in the list, and approve once the pairing codes match.</p></li>
-    <li><h3 data-zh="摆好屏幕">Arrange the screens</h3><p data-zh="拖成桌面上的样子，鼠标移过边缘即可切换。">Drag them to match your desk, then move the pointer across an edge.</p></li>
+    <li><h3 data-zh="每台都装上">Install it everywhere</h3><p data-zh="连到同一个网络。">On the same network.</p></li>
+    <li><h3 data-zh="挑一台当主控">Pick the controller</h3><p data-zh="接着键盘和鼠标的那台，点「开始共享」。">The one with the keyboard and mouse. Click Start sharing.</p></li>
+    <li><h3 data-zh="核对配对码">Match the code</h3><p data-zh="其他电脑在列表里选它，两边一致就允许。">Choose it from the list on the others, and approve the matching code.</p></li>
   </ol>
-  <p class="note" data-zh="macOS 会请求「辅助功能」和「屏幕录制」权限，请允许。详见<a href='https://github.com/jacksonlin-infra/deskskim/blob/main/docs/configuration.zh-CN.md'>安装与配置</a>。">macOS asks for Accessibility and Screen Recording, so allow both. See <a href="https://github.com/jacksonlin-infra/deskskim/blob/main/docs/configuration.md">setup and configuration</a> for details.</p>
+  <div class="arrange">
+    <div><h3 data-zh="照着桌面摆">Arrange it like your desk</h3><p data-zh="两块屏幕挨着的边，就是鼠标穿过去的地方。拖一下试试。">Where two screens touch, the pointer can cross. Try dragging one.</p><p class="state" id="state" aria-live="polite"></p></div>
+    <div class="board" id="board"></div>
+  </div>
+  <figure class="real"><div class="seg" id="shots" role="group" aria-label="Screenshots"><button type="button" data-shot="main-device" data-zh="设备">Devices</button><button type="button" data-shot="main-sharing" data-zh="文件">Files</button><button type="button" data-shot="phone-code" data-zh="手机">Phone</button><button type="button" data-shot="main-shortcut" data-zh="快捷操作">Shortcuts</button><button type="button" data-shot="slaver-device" data-zh="连接">Connect</button></div>
+    <img id="shot" src="screenshot/main-device-en.png" width="2240" height="1600" loading="lazy" alt="DeskSkim Devices page"></figure>
 </section>
 
-<section class="band get" id="download">
-  <div class="head"><h2 data-zh="下载 DeskSkim">Download DeskSkim</h2><p id="ver" data-zh="免费开源，每台电脑装对应的安装包。">Free and open source. Install the matching package on each computer.</p></div>
-  <div class="pk" id="packages">
-    <a data-os="win" data-file="windows-x64-setup\.exe$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest"><b>Windows 11</b><span data-zh="x64，推荐作主控，可发送麦克风">x64. Recommended controller, can send its microphone</span><i data-zh="下载 .exe">Download .exe</i></a>
-    <a data-os="mac" data-file="macos-arm64\.dmg$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest"><b data-zh="macOS，Apple 芯片">macOS, Apple silicon</b><span data-zh="可作主控或被控">Controller or controlled</span><i data-zh="下载 .dmg">Download .dmg</i></a>
-    <a data-os="mac" data-file="macos-x86_64\.dmg$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest"><b data-zh="macOS，Intel">macOS, Intel</b><span data-zh="macOS 12 或更高版本，可作主控或被控">macOS 12 or later. Controller or controlled</span><i data-zh="下载 .dmg">Download .dmg</i></a>
-    <a data-os="linux" data-file="ubuntu-24\.04-amd64\.deb$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest"><b>Ubuntu 24.04</b><span data-zh="x64，可作主控或被控">x64. Controller or controlled</span><i data-zh="下载 .deb">Download .deb</i></a>
-    <a data-os="linux" data-file="omarchy-x64\.tar\.gz$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest"><b>Omarchy</b><span data-zh="x64，OpenSSL 4，只能作被控">x64 with OpenSSL 4. Controlled only</span><i data-zh="下载 .tar.gz">Download .tar.gz</i></a>
-    <a data-os="linux" data-file="omarchy-x64-openssl3\.tar\.gz$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest"><b data-zh="Omarchy，旧系统库">Omarchy, older libraries</b><span data-zh="x64，OpenSSL 3，只能作被控。用 openssl version 查版本">x64 with OpenSSL 3. Controlled only. Check with <code>openssl version</code></span><i data-zh="下载 .tar.gz">Download .tar.gz</i></a>
+<section class="get" id="download">
+  <div class="inner">
+    <h2 data-zh="现在就装上。">Get DeskSkim.</h2>
+    <p class="lead" id="ver" data-zh="免费，开源。每台电脑装对应的安装包。">Free and open source. Install the matching package on each computer.</p>
+    <div class="os" id="packages">
+      <article data-os="win"><h3>Windows</h3><p data-zh="推荐作主控">Recommended as the controller</p><a class="btn big" data-file="windows-x64-setup\.exe$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest">Windows 11 <small>x64</small></a></article>
+      <article data-os="mac"><h3>macOS</h3><p data-zh="主控、被控都行">Controller or controlled</p><a class="btn big" data-file="macos-arm64\.dmg$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest"><span data-zh="Apple 芯片">Apple silicon</span></a><a class="btn big soft" data-file="macos-x86_64\.dmg$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest">Intel <small>macOS 12+</small></a></article>
+      <article data-os="linux"><h3>Linux</h3><p data-zh="Ubuntu 主控、被控都行，Omarchy 只作被控">Ubuntu does both. Omarchy is controlled only</p><a class="btn big" data-file="ubuntu-24\.04-amd64\.deb$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest">Ubuntu 24.04 <small>x64</small></a><a class="btn big soft" data-file="omarchy-x64\.tar\.gz$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest">Omarchy <small>OpenSSL 4</small></a><a class="btn big soft" data-file="omarchy-x64-openssl3\.tar\.gz$" href="https://github.com/jacksonlin-infra/deskskim/releases/latest">Omarchy <small>OpenSSL 3</small></a></article>
+    </div>
+    <p class="help" data-zh="安装包没有付费的开发者证书签名，第一次打开时系统可能会提醒。macOS 到「系统设置 → 隐私与安全性」点「仍要打开」，并允许「辅助功能」和「屏幕录制」。Windows 点「更多信息 → 仍要运行」。<a href='https://github.com/jacksonlin-infra/deskskim/blob/main/docs/configuration.zh-CN.md'>安装与配置说明</a>">The packages are not signed with a paid developer certificate, so your system may warn you the first time. On macOS, choose Open Anyway under System Settings → Privacy &amp; Security, then allow Accessibility and Screen Recording. On Windows, choose More info → Run anyway. <a href='https://github.com/jacksonlin-infra/deskskim/blob/main/docs/configuration.md'>Setup guide</a></p>
   </div>
-  <p class="note" data-zh="安装包没有付费的开发者证书签名，第一次打开时系统可能提示风险。macOS 到「系统设置 → 隐私与安全性」点「仍要打开」，Windows 点「更多信息 → 仍要运行」。<a href='https://github.com/jacksonlin-infra/deskskim/releases/latest'>发布页</a>提供 SHA-256 供校验。">The packages are not signed with a paid developer certificate, so your system may warn you the first time. On macOS, choose <b>Open Anyway</b> under System Settings → Privacy &amp; Security. On Windows, choose <b>More info → Run anyway</b>. The <a href="https://github.com/jacksonlin-infra/deskskim/releases/latest">release page</a> lists SHA-256 values.</p>
 </section>
 </main>
 
 <footer>
-  <div>
-    <a class="brand" href="#top"><img src="site/icon.png" width="34" height="34" alt="" loading="lazy">DeskSkim</a>
-    <p data-zh="基于 <a href='https://github.com/deskflow/deskflow'>Deskflow</a> 开发，增加了图片剪贴板、区域截图、文件传输、手机传文件、麦克风和声音共享、自动找到主控和全新界面。DeskSkim 是独立项目，与 Deskflow 没有隶属关系。采用 GPL-2.0-only 许可证。">Based on <a href="https://github.com/deskflow/deskflow">Deskflow</a>, with image clipboard, region capture, file transfer, phone transfers, microphone and sound sharing, controller discovery, and a new interface added. DeskSkim is an independent project and is not affiliated with Deskflow. Licensed under GPL-2.0-only.</p>
+  <ol class="notes">
+    <li id="n1" data-zh="单个文件最大 1 GB，文件夹会压缩成 .zip。">Up to 1 GB per file. Folders arrive as a .zip file.</li>
+    <li id="n2" data-zh="需要用 Windows 作主控。能把声音送过来的电脑：macOS 14.2 或更高版本、Ubuntu 和 Omarchy。默认关闭，在被控电脑的「设置 → 声音」里打开。">Needs a Windows controller. Works with computers running macOS 14.2 or later, Ubuntu, or Omarchy. Off by default: turn it on under Settings → Sound on the controlled computer.</li>
+    <li id="n3" data-zh="需要用 Windows 作主控，并在其他电脑上装好虚拟麦克风。">Needs a Windows controller and a virtual microphone on the other computers.</li>
+    <li id="n4" data-zh="手机和电脑要在同一个网络。手机传输默认不加密，可以在设置里打开。">The phone must be on the same network. Phone transfers are not encrypted unless you turn that on in Settings.</li>
+    <li id="n5" data-zh="快捷键需要自己设置。点亮后电脑仍是锁定状态。Ubuntu 的屏幕暂时点不亮。">You choose the shortcuts. The computers stay locked after the screens turn on. Ubuntu screens cannot be turned on yet.</li>
+    <li data-zh="请在可信的局域网里使用，不要把 DeskSkim 的端口（TCP、UDP 24881，TCP 24882 到 24902）开放到公网。">Use DeskSkim on a trusted network. Do not expose its ports to the internet: TCP and UDP 24881, and TCP 24882 to 24902.</li>
+  </ol>
+  <div class="end">
+    <a class="brand" href="#hero"><img src="site/icon.png" width="30" height="30" alt="" loading="lazy">DeskSkim</a>
+    <nav aria-label="Footer"><a href="https://github.com/jacksonlin-infra/deskskim" data-zh="源码">Source</a><a href="https://github.com/jacksonlin-infra/deskskim/releases" data-zh="版本">Releases</a><a href="https://github.com/jacksonlin-infra/deskskim/issues" data-zh="反馈问题">Report a problem</a><a href="https://github.com/jacksonlin-infra/deskskim/blob/main/CONTRIBUTING.md" data-zh="参与贡献">Contribute</a><a href="https://github.com/jacksonlin-infra/deskskim/blob/main/SECURITY.md" data-zh="安全">Security</a></nav>
+    <p data-zh="基于 <a href='https://github.com/deskflow/deskflow'>Deskflow</a> 开发，是独立项目，与 Deskflow 没有隶属关系。采用 GPL-2.0-only 许可证。">Based on <a href='https://github.com/deskflow/deskflow'>Deskflow</a>. DeskSkim is an independent project and is not affiliated with Deskflow. Licensed under GPL-2.0-only.</p>
   </div>
-  <nav aria-label="Footer">
-    <a href="https://github.com/jacksonlin-infra/deskskim" data-zh="源码">Source code</a>
-    <a href="https://github.com/jacksonlin-infra/deskskim/releases" data-zh="版本发布">Releases</a>
-    <a href="https://github.com/jacksonlin-infra/deskskim/issues" data-zh="报告问题">Report a problem</a>
-    <a href="https://github.com/jacksonlin-infra/deskskim/blob/main/CONTRIBUTING.md" data-zh="参与贡献">Contribute</a>
-    <a href="https://github.com/jacksonlin-infra/deskskim/blob/main/SECURITY.md" data-zh="安全">Security</a>
-  </nav>
 </footer>
+<script src="site/desk.js"></script>
 <script src="site/main.js"></script>
 </body>
 </html>
