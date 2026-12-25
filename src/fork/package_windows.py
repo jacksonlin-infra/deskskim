@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,7 +27,7 @@ def package(args):
     # the OpenSSL backend for ALPN and its PEM client identity.
     files["plugins/tls/qopensslbackend.dll"] = args.qt_sbom.parent / "plugins/tls/qopensslbackend.dll"
     for name in ("deskskim.exe", "deskskim-core.exe", "deskskim-daemon.exe",
-                 "deskskim-clipboard.exe", "deskskim-audio-receiver.exe"):
+                 "deskskim-clipboard.exe", "deskskim-audio-receiver.exe", "deskskim-phone.exe"):
         files[name] = build / "bin" / name
     for path in (build / "translations").glob("deskskim_*.qm"):
         files["translations/" + path.name] = path
@@ -70,6 +71,11 @@ def find_iscc(given):
 
 def installer(args, files):
     """Stage the program folder and compile windows-installer.iss into <installer>.exe."""
+    script = Path(__file__).with_name("windows-installer.iss")
+    stopped = re.search(r'#define StopPrograms "(.*)"', script.read_text(encoding="utf-8-sig"))[1].split()
+    for name in files:
+        if re.fullmatch(r"deskskim[\w-]*\.exe", name) and name not in stopped:
+            raise SystemExit(f"Add {name} to StopPrograms in {script.name}")
     iscc = find_iscc(args.iscc)
     output = args.installer.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -83,7 +89,7 @@ def installer(args, files):
         shutil.copy2(Path(__file__).with_name("WINDOWS.txt"), stage / "README.txt")
         subprocess.run([str(iscc), "/Q", f"/DAppVersion={args.version}", f"/DSourceDir={stage}",
                         f"/DOutputDir={output.parent}", f"/DOutputBase={output.stem}",
-                        str(Path(__file__).with_name("windows-installer.iss"))], check=True)
+                        str(script)], check=True)
     if not output.is_file():
         raise SystemExit(f"Inno Setup did not write {output}")
 
@@ -111,8 +117,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "source", "openssl-bin", "msvc-redist", "qt-sbom", "notices"):
         parser.add_argument("--" + name, required=True, type=Path)
-    parser.add_argument("--installer", type=Path, help="Write the installer, e.g. dist/windows/DeskSkim-0.2.1-windows-x64-setup.exe")
-    parser.add_argument("--version", help="Version shown by the installer, e.g. 0.2.1")
+    parser.add_argument("--installer", type=Path, help="Write the installer, e.g. dist/windows/DeskSkim-0.3.0-windows-x64-setup.exe")
+    parser.add_argument("--version", help="Version shown by the installer, e.g. 0.3.0")
     parser.add_argument("--iscc", type=Path, help="Path to ISCC.exe when Inno Setup 6 is not in the usual place")
     parser.add_argument("--output", type=Path, help="Also write a portable ZIP")
     parser.add_argument("--portable-settings", type=Path, help="Seed an independent portable settings profile")

@@ -1,0 +1,28 @@
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+set(phone_resources)
+qt_add_resources(phone_resources phone_web.qrc)
+add_library(deskskim-phone-service STATIC http.cpp network.cpp desktop.cpp identity.cpp service.cpp qrcodegen.cpp ${phone_resources})
+target_include_directories(deskskim-phone-service PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src/lib)
+target_link_libraries(deskskim-phone-service PUBLIC deskskim-actions Qt6::Core Qt6::Network PRIVATE OpenSSL::Crypto)
+if(WIN32)
+  target_link_libraries(deskskim-phone-service PRIVATE advapi32)
+elseif(APPLE)
+  target_link_libraries(deskskim-phone-service PRIVATE "-framework SystemConfiguration")
+endif()
+if(MSVC)
+  target_compile_options(deskskim-phone-service PUBLIC /utf-8)
+endif()
+
+# A program of its own, so that a firewall rule can allow phones without opening anything else.
+add_executable(deskskim-phone main.cpp)
+target_link_libraries(deskskim-phone PRIVATE deskskim-phone-service)
+if(APPLE AND BUILD_OSX_BUNDLE)
+  set_target_properties(deskskim-phone PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "$<TARGET_BUNDLE_CONTENT_DIR:${CMAKE_PROJECT_PROPER_NAME}>/MacOS"
+    BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "@loader_path/../Frameworks;@loader_path/../Libraries")
+  add_dependencies(${CMAKE_PROJECT_PROPER_NAME} deskskim-phone)
+else()
+  include(GNUInstallDirs)
+  install(TARGETS deskskim-phone RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  add_dependencies(${CMAKE_PROJECT_NAME} deskskim-phone)
+endif()

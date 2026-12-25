@@ -33,3 +33,41 @@ if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_dependencies(${CMAKE_PROJECT_NAME} deskskim-audio-receiver)
   endif()
 endif()
+
+# The sound of a controlled computer, played on the controller.
+find_package(Threads REQUIRED)
+add_library(deskskim-audio-return STATIC return_protocol.cpp return_buffer.cpp return_controller.cpp return_synthetic.cpp
+  return_player.cpp return_platform.cpp return_helper.cpp return_recorder.cpp)
+target_include_directories(deskskim-audio-return PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src/lib)
+target_link_libraries(deskskim-audio-return PUBLIC Qt6::Core Threads::Threads)
+if(WIN32)
+  target_sources(deskskim-audio-return PRIVATE return_device_win.cpp)
+  target_link_libraries(deskskim-audio-return PRIVATE ole32 avrt)
+elseif(APPLE)
+  enable_language(OBJCXX)
+  set_source_files_properties(return_tap_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_sources(deskskim-audio-return PRIVATE return_tap_mac.mm)
+  target_link_libraries(deskskim-audio-return PRIVATE "-framework AudioToolbox" "-framework CoreAudio"
+    "-framework Foundation" "-framework Security")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Only the headers (libpipewire-0.3-dev on Ubuntu): the library is loaded when it is needed.
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(RETURN_PIPEWIRE REQUIRED libpipewire-0.3)
+  target_sources(deskskim-audio-return PRIVATE return_tap_pipewire.cpp)
+  target_include_directories(deskskim-audio-return SYSTEM PRIVATE ${RETURN_PIPEWIRE_INCLUDE_DIRS})
+endif()
+
+# A Windows computer can play the sound of others but does not send its own.
+if(NOT WIN32)
+  add_executable(deskskim-audio-sender return_send.cpp)
+  target_link_libraries(deskskim-audio-sender PRIVATE deskskim-audio-return Qt6::Network)
+  if(APPLE AND BUILD_OSX_BUNDLE)
+    set_target_properties(deskskim-audio-sender PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "$<TARGET_BUNDLE_CONTENT_DIR:${CMAKE_PROJECT_PROPER_NAME}>/MacOS"
+      BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "@loader_path/../Frameworks;@loader_path/../Libraries")
+    add_dependencies(${CMAKE_PROJECT_PROPER_NAME} deskskim-audio-sender)
+  else()
+    install(TARGETS deskskim-audio-sender RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    add_dependencies(${CMAKE_PROJECT_NAME} deskskim-audio-sender)
+  endif()
+endif()

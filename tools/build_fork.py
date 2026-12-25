@@ -28,13 +28,16 @@ def add_product_translations(source):
     target = source / "translations/deskskim_en.ts"
     tree = ET.parse(target)
     gui = source / "src/lib/gui"
-    for path in (gui / "product/ProductView.cpp", gui / "product/PeerPanel.h", gui / "MainWindow.cpp", gui / "dialogs/FingerprintDialog.cpp", gui / "dialogs/AboutDialog.cpp"):
+    for path in (gui / "product/ProductView.cpp", gui / "product/PeerPanel.h", gui / "product/PhoneDialog.cpp",
+                 gui / "product/PhoneSession.cpp", gui / "MainWindow.cpp", gui / "dialogs/FingerprintDialog.cpp", gui / "dialogs/AboutDialog.cpp"):
         context = next((item for item in tree.getroot().findall("context")
                         if item.findtext("name") == path.stem), None)
         if context is None:
             context = ET.SubElement(tree.getroot(), "context")
             ET.SubElement(context, "name").text = path.stem
         for phrase in sorted(set(re.findall(r'\btr\("([^"\\]*)"\)', path.read_text(encoding="utf-8")))):
+            if phrase not in catalog and path.parent.name == "product" and not phrase.isascii():
+                raise SystemExit(f"product-languages.json has no English for: {phrase}")
             if phrase in catalog:
                 message = ET.SubElement(context, "message")
                 ET.SubElement(message, "source").text = phrase
@@ -95,7 +98,7 @@ def export_source(scratch):
     )
     for patch in patches:
         apply_patch(source, env, patch)
-    for component in ("clipboard", "audio", "actions"):
+    for component in ("clipboard", "audio", "actions", "scroll", "phone", "discovery"):
         integration = REPO / "src" / component / "integrate.py"
         if integration.exists():
             run([sys.executable, integration, source])
@@ -113,7 +116,9 @@ def export_source(scratch):
                   "p6-file-sharing-activation.patch", "p6-device-layout-address.patch", "input-release.patch", "macos-dock.patch",
                   "ui2-trust.patch", "ui2-test-access.patch", "ui2-login-start.patch", "ui2-menus.patch",
                   "ui2-design.patch", "macos-tis-main-thread.patch", "macos-clean-quit.patch", "microphone-stays-on.patch", "macos-file-picker.patch", "macos-system-quit.patch", "macos-core-background.patch", "about-branding.patch", "about-product-info.patch",
-                  "channels-per-device.patch"):
+                  "channels-per-device.patch", "p9-pointer-scroll.patch", "p9-smooth-scroll.patch", "p11-phone-ui.patch",
+                  "p12-discovery.patch", "p12-light.patch", "p12-accept.patch", "p12-keys.patch", "p10-return.patch", "p10-mac-capture.patch", "p10-sound-status.patch",
+                  "p13-sound-stick.patch"):
         apply_patch(source, env, patch)
     gui_product = source / "src/lib/gui/product"
     gui_product.mkdir()
@@ -136,6 +141,9 @@ create_test(
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 target_include_directories(ProductViewTests PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/deskskim-actions")
+target_link_libraries(ProductViewTests Qt6::Network)
+add_dependencies(ProductViewTests deskskim-phone)
+target_compile_definitions(ProductViewTests PRIVATE DESKSKIM_PHONE_PROGRAM="$<TARGET_FILE:deskskim-phone>")
 set_tests_properties(ProductViewTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 ''')
     app_resources = source / "src/apps/res"
@@ -196,8 +204,10 @@ def main():
     extra = args.configure_args
     if extra[:1] == ["--"]:
         extra = extra[1:]
+    # Without it the programs are built for the macOS version of this computer, and checks for older versions are left out.
+    target = ["-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0"] if sys.platform == "darwin" else []
     run([args.cmake, "-S", source, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-         "-DBUILD_INSTALLER=OFF", "-DBUILD_TESTS=ON", "-DSKIP_BUILD_TESTS=ON", *extra])
+         "-DBUILD_INSTALLER=OFF", "-DBUILD_TESTS=ON", "-DSKIP_BUILD_TESTS=ON", *target, *extra])
     command = [args.cmake, "--build", build, "--parallel"]
     if args.parallel:
         command.append(str(args.parallel))

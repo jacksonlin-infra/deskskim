@@ -1,5 +1,8 @@
 #pragma once
 
+#include "FileWidgets.h"
+#include "PhoneDialog.h"
+#include "PhoneSession.h"
 #include "ProductSettings.h"
 #include "peer_protocol.h"
 #include "peer_store.h"
@@ -16,6 +19,7 @@
 #include <QLocalSocket>
 #include <QMenu>
 #include <QMimeData>
+#include <QPointer>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
@@ -31,38 +35,16 @@
 #include "gui/OSXHelpers.h"
 #endif
 
-// A style sheet can only dot such a thin line, so the dashes are painted here.
-class FileDeviceCard final : public QFrame
-{
-public:
-  using QFrame::QFrame;
-
-protected:
-  void paintEvent(QPaintEvent *event) override
-  {
-    QFrame::paintEvent(event);
-    if (property("dropReady").toBool())
-      return;
-    // A device that can take files now has a solid outline; one that is offline or not allowed, a dashed one.
-    QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing);
-    QPen outline(deskskim::product::themeColor(u"line-strong"), 1);
-    if (!property("receives").toBool()) {
-      outline.setDashPattern({3, 2});
-      outline.setCapStyle(Qt::FlatCap);
-    }
-    painter.setPen(outline);
-    painter.drawRoundedRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5), 9, 9);
-  }
-};
-
 class PeerPanel : public QWidget
 {
   Q_DECLARE_TR_FUNCTIONS(PeerPanel)
 public:
+  // Stands for the phone where a computer has its identity.
+  static inline const QString phoneTarget = QStringLiteral("phone");
+
   // The indicator receives the number of requests waiting for an answer.
   explicit PeerPanel(QWidget *parent, std::function<void(int)> indicator = {})
-      : QWidget(parent), updateIndicator(std::move(indicator))
+      : QWidget(parent), phone(PhoneSession::of(parent)), updateIndicator(std::move(indicator))
   {
     namespace pref = deskskim::product;
     root = pref::peerDataDirectory();
@@ -99,7 +81,7 @@ public:
     cards = new QGridLayout;
     cards->setSpacing(12);
     box->addLayout(cards);
-    emptyRoster = label(tr("开始共享或连接主控后，这里会显示可以传文件的设备。"), "description");
+    emptyRoster = label(tr("开始共享或连接主控后，其他电脑也会显示在这里。"), "description");
     box->addWidget(emptyRoster);
 
     task = new QWidget(surface);
@@ -109,25 +91,19 @@ public:
     taskLayout->addWidget(label(tr("正在传输"), "sectionTitle"));
     auto *taskPanel = new QFrame(task);
     taskPanel->setObjectName("panel");
-    auto *taskRow = new QHBoxLayout(taskPanel);
-    taskRow->setContentsMargins(16, 12, 16, 12);
-    taskRow->setSpacing(16);
-    auto *taskLabels = new QVBoxLayout;
-    taskLabels->setSpacing(1);
-    taskName = label({}, "itemTitle");
-    taskText = label({}, "description");
-    taskLabels->addWidget(taskName);
-    taskLabels->addWidget(taskText);
-    taskRow->addLayout(taskLabels, 1);
-    progress = new QProgressBar(taskPanel);
-    progress->setObjectName("fileTransferProgress");
-    progress->setAccessibleName(tr("文件传输进度"));
-    progress->setTextVisible(false);
-    progress->setFixedWidth(190);
-    taskRow->addWidget(progress);
-    auto *cancel = new QPushButton(tr("取消"), task);
+    auto *taskRows = new QVBoxLayout(taskPanel);
+    taskRows->setContentsMargins(0, 0, 0, 0);
+    taskRows->setSpacing(0);
+    // Computers exchange one file at a time. Every file of the phone has a row of its own below it.
+    peerRow = new TransferRow(taskPanel);
+    peerRow->progress()->setAccessibleName(tr("文件传输进度"));
+    peerRow->progress()->setFixedWidth(190);
+    auto *cancel = new QPushButton(tr("取消"), peerRow);
     cancel->setAccessibleName(tr("取消传输"));
-    taskRow->addWidget(cancel);
+    peerRow->actions()->addWidget(cancel);
+    taskRows->addWidget(peerRow);
+    peerRow->hide();
+    phoneRows = new PhoneRows(*phone, taskRows, false);
     taskLayout->addWidget(taskPanel);
     box->addWidget(task);
     task->hide();
@@ -160,6 +136,11 @@ public:
     outer->addWidget(scroll, 1);
     cardViewport = scroll->viewport();
     cardViewport->installEventFilter(this);
+    buildPhoneCard();
+    deviceCards.append(phoneCard);
+    connect(phone, &PhoneSession::changed, this, &PeerPanel::renderPhone);
+    connect(phone, &PhoneSession::notice, this, &PeerPanel::showStatus);
+    renderPhone();
 
     connect(QApplication::clipboard(), &QClipboard::dataChanged, this, [this] {
       if (isVisible())
@@ -192,6 +173,65 @@ public:
   }
 
   std::function<void()> devicesChanged;
+
+  QString receiveFolder() const { return receiveDirectoryLabel(policy()); }
+
+  // Sends what the user picks. A picker can stay open for long, and what was meant for one phone must not reach the
+  // next one.
+  void pickFor(const QString &id, const std::function<QStringList()> &pick)
+  {
+    const int round = phone->round();
+    const auto paths = pick();
+    if (paths.isEmpty())
+      return;
+    if (id == phoneTarget && !(phone->active() && phone->round() == round))
+      showStatus(tr("连接已经结束，文件没有发送。"));
+    else
+      send(id, paths);
+  }
+
+  // Lets a button pick files for a device.
+  void offerChoice(QPushButton *choose, const QString &id)
+  {
+#ifdef Q_OS_MACOS
+    // The native panel takes files and folders together.
+    connect(choose, &QPushButton::clicked, this, [this, id] {
+      pickFor(id, [] { return chooseFilesAndFolders(tr("选择要发送的文件或文件夹，文件夹会先压缩成 .zip。")); });
+    });
+#else
+    // Windows and Linux pickers take either files or a folder, so the button offers both.
+    auto *menu = new QMenu(choose);
+    menu->addAction(tr("选择文件…"), this, [this, choose, id] {
+      pickFor(id, [choose] { return QFileDialog::getOpenFileNames(choose->window(), tr("选择要发送的文件")); });
+    });
+    menu->addAction(tr("选择文件夹…"), this, [this, choose, id] {
+      pickFor(id, [choose] {
+        const auto folder = QFileDialog::getExistingDirectory(choose->window(), tr("选择要发送的文件夹"));
+        return folder.isEmpty() ? QStringList{} : QStringList{folder};
+      });
+    });
+    choose->setMenu(menu);
+#endif
+  }
+
+  // Lets files be dropped on a widget that stands for a device.
+  void acceptFiles(QWidget *target, const QString &id)
+  {
+    target->setProperty("peer", id);
+    if (kFileDrops) {
+      target->setAcceptDrops(takesFiles(id));
+      target->installEventFilter(this);
+    }
+  }
+
+  void showPhoneCode()
+  {
+    if (phone->linked())
+      return;
+    phone->begin();
+    phoneDialog = new PhoneDialog(*this, *phone);
+    phoneDialog->show();
+  }
 
   static QString receiveDirectoryLabel(const QJsonObject &policy)
   {
@@ -237,7 +277,7 @@ protected:
       }
       paths.append(QFileInfo(url.toLocalFile()).absoluteFilePath());
     }
-    if (paths.isEmpty() || !(drop->possibleActions() & Qt::CopyAction) || !canReceive(peer)) {
+    if (paths.isEmpty() || !(drop->possibleActions() & Qt::CopyAction) || !takesFiles(peer)) {
       highlightCard(static_cast<QWidget *>(object), false);
       drop->ignore();
       return true;
@@ -314,9 +354,7 @@ private:
     if (card->property("dropReady").toBool() == highlighted)
       return;
     card->setProperty("dropReady", highlighted);
-    card->style()->unpolish(card);
-    card->style()->polish(card);
-    card->update();
+    repolish(card);
   }
 
   void arrangeCards()
@@ -374,6 +412,8 @@ private:
     return !id.isEmpty() && id != self && !row["offline"].toBool() && (row["caps"].toInt() & deskskim::peer::receiveFiles);
   }
 
+  bool takesFiles(const QString &id) const { return id == phoneTarget || canReceive(id); }
+
   QString availability(const QString &id, const QJsonObject &row) const
   {
     if (row["offline"].toBool())
@@ -408,7 +448,7 @@ public:
 private:
   void send(const QString &id, const QStringList &paths)
   {
-    if (!canReceive(id) || paths.isEmpty()) {
+    if (!takesFiles(id) || paths.isEmpty()) {
       showStatus(tr("目标设备已离线或未允许接收文件。"));
       return;
     }
@@ -416,11 +456,20 @@ private:
       showStatus(tr("正在压缩上一个文件夹，请稍候。"));
       return;
     }
+    // Files dropped before a phone is connected open the QR code, which says what will be waiting.
+    if (id == phoneTarget && !phone->linked() && !(phoneDialog && phoneDialog->isVisible()))
+      showPhoneCode();
     if (std::ranges::any_of(paths, [](const QString &path) {
           const QFileInfo item(path);
           return item.isDir() && !item.isSymLink();
         })) {
+      packingFor = phone->round();
       pack(id, paths, 0, {});
+      return;
+    }
+    // The service answers for each file, so one that cannot be sent does not hold up the others.
+    if (id == phoneTarget) {
+      phone->add(paths);
       return;
     }
     if (const auto reason = unsendable(paths); !reason.isEmpty()) {
@@ -468,8 +517,11 @@ private:
       ++index;
     if (index == paths.size()) {
       packing = false;
-      summary->hide();
-      if (const auto reason = unsendable(paths); !reason.isEmpty()) {
+      showProgress(id, {});
+      // The phone may have left in the meantime, and another one may have come.
+      const auto reason = id != phoneTarget ? unsendable(paths) :
+                          phone->active() && phone->round() == packingFor ? QString{} : tr("连接已经结束，文件没有发送。");
+      if (!reason.isEmpty()) {
         for (const auto &package : std::as_const(packages))
           QDir(QFileInfo(package).absolutePath()).removeRecursively();
         showStatus(reason);
@@ -484,13 +536,11 @@ private:
     QString program;
     QStringList arguments;
     if (!QDir().mkpath(directory) || !packCommand(folder, archive, program, arguments)) {
-      showStatus(tr("「%1」压缩失败，没有发送。").arg(folder.fileName()));
+      showProgress(id, tr("「%1」压缩失败，没有发送。").arg(folder.fileName()), true);
       return;
     }
     packing = true;
-    statusTimer->stop();
-    summary->setText(tr("正在压缩「%1」…").arg(folder.fileName()));
-    summary->show();
+    showProgress(id, tr("正在压缩「%1」…").arg(folder.fileName()));
     auto *process = new QProcess(this);
     process->setWorkingDirectory(folder.absolutePath());
     process->setProcessChannelMode(QProcess::MergedChannels);
@@ -503,7 +553,7 @@ private:
                 QDir(directory).removeRecursively();
                 for (const auto &package : std::as_const(packages))
                   QDir(QFileInfo(package).absolutePath()).removeRecursively();
-                showStatus(tr("「%1」压缩失败，没有发送。").arg(name));
+                showProgress(id, tr("「%1」压缩失败，没有发送。").arg(name), true);
                 return;
               }
               paths[index] = archive;
@@ -523,6 +573,16 @@ private:
     summary->setText(text);
     summary->setVisible(!text.isEmpty());
     statusTimer->start(8000);
+  }
+
+  // Stays until it is replaced, unless it is final. The QR window covers this page, so it repeats what concerns the phone.
+  void showProgress(const QString &id, const QString &text, bool final = false)
+  {
+    showStatus(text);
+    if (!final)
+      statusTimer->stop();
+    if (id == phoneTarget && phoneDialog)
+      phoneDialog->showNote(text, final);
   }
 
   void poll()
@@ -623,10 +683,91 @@ private:
     request({{"op", "openLink"}, {"id", linkRequest}, {"to", target}, {"url", clipboardUrl}});
   }
 
+  void buildPhoneCard()
+  {
+    phoneCard = new FileDeviceCard(this);
+    phoneCard->setObjectName("fileDeviceCard");
+    phoneCard->setProperty("receives", true);
+    auto *body = new QVBoxLayout(phoneCard);
+    body->setContentsMargins(14, 14, 14, 14);
+    body->setSpacing(1);
+    auto *titles = new QHBoxLayout;
+    titles->setSpacing(5);
+    auto *title = label(tr("手机"), "itemTitle");
+    title->setWordWrap(false);
+    titles->addWidget(title);
+    phoneType = label({}, "description");
+    phoneType->setWordWrap(false);
+    titles->addWidget(phoneType);
+    titles->addStretch();
+    body->addLayout(titles);
+    auto *status = new QHBoxLayout;
+    status->setSpacing(7);
+    phoneDot = new QLabel(phoneCard);
+    phoneDot->setObjectName("dot");
+    phoneDot->setFixedSize(8, 8);
+    status->addWidget(phoneDot);
+    phoneState = label({}, "pill");
+    status->addWidget(phoneState, 1);
+    body->addLayout(status);
+    body->addSpacing(10);
+    auto *actions = new QHBoxLayout;
+    actions->setSpacing(6);
+    phoneShow = new QPushButton(tr("显示二维码"), phoneCard);
+    connect(phoneShow, &QPushButton::clicked, this, [this] { showPhoneCode(); });
+    actions->addWidget(phoneShow);
+    phoneChoose = new QPushButton(tr("选择文件"), phoneCard);
+    phoneChoose->setAccessibleName(tr("选文件发给手机"));
+    offerChoice(phoneChoose, phoneTarget);
+    actions->addWidget(phoneChoose);
+    phoneLeave = new QPushButton(tr("断开"), phoneCard);
+    phoneLeave->setObjectName("link");
+    phoneLeave->setAccessibleName(tr("断开手机"));
+    connect(phoneLeave, &QPushButton::clicked, phone, &PhoneSession::disconnectPhone);
+    actions->addWidget(phoneLeave);
+    actions->addStretch();
+    body->addLayout(actions);
+    acceptFiles(phoneCard, phoneTarget);
+  }
+
+  void renderPhone()
+  {
+    const bool linked = phone->linked();
+    const bool away = phone->away();
+    const bool ended = phone->state() == PhoneSession::State::Ended;
+    const auto ending = ended ? phone->ending() : PhoneSession::Ending{};
+    const int moving = phone->running();
+    phoneType->setText(linked ? phone->phone() : tr("iPhone 或安卓"));
+    phoneState->setText(!linked ? ended ? ending.title : tr("未连接，扫码就能互传文件") :
+                        away ? tr("手机不在网页上") :
+                        moving > 0 ? tr("已连接，正在传输 %1 个文件").arg(moving) : tr("已连接"));
+    const QString tone = away ? "" : linked ? "live" : ending.problem ? "warn" : "";
+    if (phoneDot->property("tone").toString() != tone) {
+      phoneDot->setProperty("tone", tone);
+      repolish(phoneDot);
+    }
+    // The same buttons while the phone is away. Another one would move every card whenever the phone leaves the page.
+    phoneShow->setVisible(!linked);
+    phoneChoose->setVisible(linked);
+    phoneLeave->setVisible(linked);
+    // Otherwise the width still counts the buttons that were just hidden.
+    phoneCard->layout()->activate();
+    arrangeCards();
+    renderTasks();
+  }
+
+  void renderTasks()
+  {
+    const bool peer = !peerRow->isHidden();
+    phoneRows->refresh(peer ? 1 : 0);
+    task->setVisible(peer || !phoneRows->isEmpty());
+  }
+
   void renderCards()
   {
     linkButtons.clear();
     statusLabels.clear();
+    deviceCards.removeOne(phoneCard);
     for (auto *card : deviceCards) {
       cards->removeWidget(card);
       card->hide();
@@ -643,7 +784,6 @@ private:
       if (id == self || !(row["caps"].toInt() & deskskim::peer::sendFiles))
         continue;
       auto *card = new FileDeviceCard(this);
-      card->setProperty("peer", id);
       card->setObjectName("fileDeviceCard");
       card->setProperty("receives", canReceive(id));
       const bool offline = row["offline"].toBool();
@@ -680,28 +820,7 @@ private:
       choose->setAccessibleName(tr("选文件发送给 %1").arg(name));
       choose->setEnabled(canReceive(id));
       actions->addWidget(choose);
-#ifdef Q_OS_MACOS
-      // The native panel takes files and folders together.
-      connect(choose, &QPushButton::clicked, this, [this, id] {
-        const auto paths = chooseFilesAndFolders(tr("选择要发送的文件或文件夹，文件夹会先压缩成 .zip。"));
-        if (!paths.isEmpty())
-          send(id, paths);
-      });
-#else
-      // Windows and Linux pickers take either files or a folder, so the button offers both.
-      auto *menu = new QMenu(choose);
-      menu->addAction(tr("选择文件…"), this, [this, id] {
-        const auto paths = QFileDialog::getOpenFileNames(this, tr("选择要发送的文件"));
-        if (!paths.isEmpty())
-          send(id, paths);
-      });
-      menu->addAction(tr("选择文件夹…"), this, [this, id] {
-        const auto folder = QFileDialog::getExistingDirectory(this, tr("选择要发送的文件夹"));
-        if (!folder.isEmpty())
-          send(id, {folder});
-      });
-      choose->setMenu(menu);
-#endif
+      offerChoice(choose, id);
       auto *link = new QPushButton(tr("打开剪贴板里的链接"), card);
       link->setObjectName("link");
       link->setAccessibleName(tr("在 %1 打开链接").arg(name));
@@ -710,15 +829,13 @@ private:
       actions->addWidget(link);
       actions->addStretch();
       body->addLayout(actions);
-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
-      card->setAcceptDrops(canReceive(id));
-      card->installEventFilter(this);
-#endif
+      acceptFiles(card, id);
       deviceCards.append(card);
     }
+    emptyRoster->setVisible(deviceCards.isEmpty());
+    deviceCards.append(phoneCard);
     cardColumns = -1;
     arrangeCards();
-    emptyRoster->setVisible(deviceCards.isEmpty());
     refreshClipboard();
   }
 
@@ -735,29 +852,28 @@ private:
         devicesChanged();
     }
     emptyRoster->setText(current.isEmpty() || current == "connecting" ?
-      tr("开始共享或连接主控后，这里会显示可以传文件的设备。") :
-      tr("还没有连接可以传文件的设备。"));
+      tr("开始共享或连接主控后，其他电脑也会显示在这里。") :
+      tr("还没有连接可以传文件的电脑。"));
     if (!state.isEmpty())
       renderRequest(state["fileReceipt"].toObject());
     const auto item = state["transfer"].toObject();
     const auto stage = item["stage"].toString();
     const auto inbound = item["direction"] == "in";
     const bool waiting = inbound && stage == "waiting"; // answered in the notice
-    task->setVisible(!item.isEmpty() && !waiting);
+    peerRow->setVisible(!item.isEmpty() && !waiting);
     if (!item.isEmpty()) {
-      taskName->setText(item["name"].toString());
       const auto peer = item["peer"].toString();
       const auto direction = inbound ? tr("来自 %1").arg(peer) : tr("发到 %1").arg(peer);
       const auto total = item["total"].toInteger();
       const auto bytes = item["bytes"].toInteger();
-      progress->setVisible(stage != "waiting");
-      progress->setRange(0, 1000);
-      progress->setValue(total > 0 ? int(std::clamp(double(bytes) / double(total), 0.0, 1.0) * 1000) :
-                         stage == "verifying" ? 1000 : 0);
-      taskText->setText(stage == "waiting" ? tr("%1，%2").arg(direction, state["status"].toString()) :
-                        tr("%1，%2，共 %3").arg(direction, deskskim::peer::fileSizeLabel(bytes),
-                                               deskskim::peer::fileSizeLabel(total)));
+      peerRow->setProgress(stage != "waiting",
+                           total > 0 ? int(std::clamp(double(bytes) / double(total), 0.0, 1.0) * 1000) :
+                           stage == "verifying" ? 1000 : 0);
+      peerRow->setFile(item["name"].toString(), stage == "waiting" ? tr("%1，%2").arg(direction, state["status"].toString()) :
+                       tr("%1，%2，共 %3").arg(direction, deskskim::peer::fileSizeLabel(bytes),
+                                              deskskim::peer::fileSizeLabel(total)));
     }
+    renderTasks();
     if (!state.isEmpty()) {
       const auto text = item.isEmpty() ? state["status"].toString() : QString();
       // What happened before this window opened is in the list already.
@@ -827,7 +943,7 @@ private:
       line->setSpacing(10);
       auto *file = new QVBoxLayout;
       file->setSpacing(1);
-      auto *fileName = label(name, "itemTitle");
+      auto *fileName = new FileNameLabel(name, entry, "itemTitle");
       fileName->setToolTip(path.isEmpty() ? name : path);
       file->addWidget(fileName);
       auto *details = label(tr("%1，%2，%3").arg(inbound ? tr("来自 %1").arg(peer) : tr("发到 %1").arg(peer),
@@ -869,12 +985,18 @@ private:
   QFrame *incoming;
   QLabel *incomingTitle, *incomingDetails;
   QJsonObject fileRequest;
-  QList<QFrame *> deviceCards;
+  QList<FileDeviceCard *> deviceCards;
   int cardColumns = 0;
-  QLabel *emptyRoster, *taskName, *taskText, *summary;
+  PhoneSession *phone;
+  QPointer<PhoneDialog> phoneDialog;
+  FileDeviceCard *phoneCard = nullptr;
+  QLabel *phoneType, *phoneState, *phoneDot;
+  QPushButton *phoneShow, *phoneChoose, *phoneLeave;
+  QLabel *emptyRoster, *summary;
   QTimer *statusTimer;
   QWidget *task;
-  QProgressBar *progress;
+  TransferRow *peerRow;
+  PhoneRows *phoneRows;
   QLineEdit *search;
   QVBoxLayout *history;
   QHash<QString, QPushButton *> linkButtons;
@@ -882,5 +1004,6 @@ private:
   std::function<void(int)> updateIndicator;
   bool pending = false;
   bool packing = false;
+  int packingFor = 0; // the round of the phone session
   bool statusKnown = false;
 };

@@ -15,7 +15,7 @@ def main(staging):
     shutil.copyfile(here / "association.h", staging / "src/lib/net/AudioAssociation.h")
     shutil.copyfile(here / "availability.h", staging / "src/lib/net/AudioReceiverAvailability.h")
     for path in here.iterdir():
-        if path.name not in ("association.h", "availability.h") and (path.name == "CMakeLists.txt" or path.suffix in (".cpp", ".h")):
+        if path.name not in ("association.h", "availability.h") and (path.name == "CMakeLists.txt" or path.suffix in (".cpp", ".h", ".mm")):
             shutil.copyfile(path, target / path.name)
 
     apps = staging / "src/apps/CMakeLists.txt"
@@ -35,6 +35,40 @@ create_test(
   SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../apps/deskskim-audio/route_test.cpp"
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
+create_test(
+  NAME AudioReturnTests
+  DEPENDS deskskim-audio-return
+  SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../apps/deskskim-audio/return_test.cpp"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+create_test(
+  NAME AudioPlaybackTests
+  DEPENDS deskskim-audio-return
+  SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../apps/deskskim-audio/return_player_test.cpp"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+create_test(
+  NAME AudioCaptureTests
+  DEPENDS deskskim-audio-return
+  SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../apps/deskskim-audio/return_recorder_test.cpp"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+if(NOT WIN32)
+  create_test(
+    NAME AudioSenderTests
+    DEPENDS deskskim-audio-return
+    LIBS net Qt6::Network
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../apps/deskskim-audio/return_send_test.cpp"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+  add_dependencies(AudioSenderTests deskskim-audio-sender)
+  target_compile_definitions(AudioSenderTests PRIVATE DESKSKIM_SENDER_PROGRAM="$<TARGET_FILE:deskskim-audio-sender>")
+  if(APPLE)
+    # Qt loads OpenSSL when it is needed. A package has it in Frameworks, a build directory does not.
+    cmake_path(GET OPENSSL_CRYPTO_LIBRARY PARENT_PATH sender_openssl)
+    set_tests_properties(AudioSenderTests PROPERTIES ENVIRONMENT "DYLD_LIBRARY_PATH=${sender_openssl}")
+  endif()
+endif()
 """)
 
 

@@ -10,6 +10,7 @@
 #elif defined(Q_OS_MAC)
 #include <Carbon/Carbon.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #elif defined(Q_OS_LINUX)
 #include <QDir>
 #include <QFileInfo>
@@ -106,6 +107,36 @@ bool requestDesktopLock()
   locker.setProgram(QStringLiteral("/usr/bin/omarchy-shell"));
   locker.setArguments({QStringLiteral("lock"), QStringLiteral("lock")});
   return locker.startDetached();
+#else
+  return false;
+#endif
+}
+
+bool requestDisplayOn()
+{
+#ifdef Q_OS_WIN
+  return SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) != 0;
+#elif defined(Q_OS_MAC)
+  // The same assertion is used again, so that repeated requests do not pile up.
+  static IOPMAssertionID activity = kIOPMNullAssertionID;
+  return IOPMAssertionDeclareUserActivity(CFSTR("DeskSkim controller asked for the display"), kIOPMUserActiveLocal,
+                                          &activity) == kIOReturnSuccess;
+#elif defined(Q_OS_LINUX)
+  // GNOME offers nothing for this: its screen saver call also unlocks, and the one that resets the idle time is for tests.
+  if (qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE"))
+    return false;
+  // Hyprland with a Lua configuration takes the first form, older versions the second one.
+  for (const auto &arguments : {QStringList{QStringLiteral("dispatch"), QStringLiteral("hl.dsp.dpms({action=\"on\"})")},
+                                QStringList{QStringLiteral("dispatch"), QStringLiteral("dpms"), QStringLiteral("on")}}) {
+    QProcess request;
+    request.setProcessEnvironment(graphicalEnvironment());
+    request.start(QStringLiteral("/usr/bin/hyprctl"), arguments);
+    // An old version answers an unknown dispatcher with text, not always with an exit code.
+    if (request.waitForFinished(500) && request.exitStatus() == QProcess::NormalExit && request.exitCode() == 0 &&
+        request.readAllStandardOutput().trimmed() == "ok")
+      return true;
+  }
+  return false;
 #else
   return false;
 #endif

@@ -2,17 +2,20 @@
 #include "ProductView.h"
 
 #include "ProductSettings.h"
+#include "ProductSheet.h"
 #include "ProductStartup.h"
 #include "ProductTheme.h"
 #include "PeerPanel.h"
 #include "common/KeySequence.h"
 #include "common/LogLevel.h"
 #include "common/NetworkProtocol.h"
+#include "discovery/controller_address.h"
 #include "gui/ComputerSetupModel.h"
 #include "gui/MainWindow.h"
 #include "gui/TlsUtility.h"
 #include "gui/widgets/ComputerSetupView.h"
 #include "output.h"
+#include "peer_store.h"
 
 #ifdef Q_OS_WIN
 #include "capture_win.h"
@@ -70,9 +73,12 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPainterPath>
 #include <QSlider>
 #include <QStyleOptionSlider>
+#include <QOperatingSystemVersion>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QProxyStyle>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -88,6 +94,7 @@
 #include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
+#include <QWindow>
 
 #include <algorithm>
 #include <functional>
@@ -107,9 +114,15 @@ constexpr int kVisibleEvents = 9;
 constexpr int kMinSwitchDuration = 10;
 inline const auto kDeviceSystems = QStringLiteral("deskskimProduct/deviceSystems");
 inline const auto kKnownHost = QStringLiteral("deskskimProduct/knownHost");
+inline const auto kPairedHosts = QStringLiteral("deskskimProduct/pairedHosts"); // certificate to address
+// The certificate of the controller that was last reached with an address: {host, fingerprint}.
+inline const auto kControllerIdentity = QStringLiteral("deskskimProduct/controllerIdentity");
+constexpr int kLongestRestart = 10'000;
+constexpr int kAnswerValid = 30'000; // longer than the core waits before it tries again
 constexpr int kMaxSwitchDuration = 10000;
 constexpr int kMaxClipboardMegabytes = 10000;
 constexpr std::array kScrollSpeeds{0.5, 1.0, 1.5, 2.0, 3.0};
+constexpr std::array kPointerSpeeds{0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 
 #if defined(Q_OS_MAC) || defined(Q_OS_WIN) || defined(Q_OS_LINUX)
 #ifdef Q_OS_MAC
@@ -135,7 +148,8 @@ static void loadProductGlyphs()
 }
 
 namespace {
-constexpr std::array kBindingTypes{Action::Type::lockGroup, Action::Type::captureRegion, Action::Type::imeToggle};
+constexpr std::array kBindingTypes{Action::Type::lockGroup, Action::Type::lightScreens, Action::Type::captureRegion,
+                                   Action::Type::imeToggle};
 // macOS already shows thin ones that hide themselves.
 [[maybe_unused]] constexpr auto kScrollBars = R"(
 QScrollBar { background: transparent; border: 0; margin: 0; }
@@ -169,6 +183,7 @@ QDialog QLabel:disabled { color: @disabled; }
 #product QScrollArea, #product QWidget#page { border: none; background: @ground; }
 #product QPushButton, QDialog QPushButton { color: @ink; background: @panel; border: 1px solid @line-strong; font-size: 13px;
                        padding: 5px 13px; min-height: 20px; border-radius: 7px; }
+#product QPushButton::menu-indicator, QDialog QPushButton::menu-indicator { image: none; width: 0; }
 #product QPushButton:hover, QDialog QPushButton:hover { background: @accent-wash; border-color: @accent; }
 #product QPushButton:focus, #product QComboBox:focus, #product QLineEdit:focus,
 #product QAbstractSpinBox:focus,
@@ -179,6 +194,10 @@ QDialog QAbstractSpinBox:focus, QDialog QListView:focus, QDialog QTabBar::tab:fo
 }
 #product QFrame#fileDeviceCard { background: @panel; border: 1px solid transparent; border-radius: 9px; }
 #product QFrame#fileDeviceCard[dropReady="true"] { background: @accent-wash; border: 1px solid @accent; }
+QDialog#phoneDialog { background: @panel; border: 0; }
+QDialog#phoneDialog QScrollArea, QDialog#phoneDialog QWidget#phoneFiles { background: transparent; border: 0; }
+QDialog QFrame#phoneDrop { background: @fill; border: 1px solid transparent; border-radius: 9px; }
+QDialog QFrame#phoneDrop[dropReady="true"] { background: @accent-wash; border: 1px solid @accent; }
 #product QProgressBar#fileTransferProgress { background: @line; border: 0; border-radius: 3px; max-height: 6px; }
 #product QProgressBar#fileTransferProgress::chunk { background: @accent; border-radius: 3px; }
 #product QLabel#keycap {
@@ -303,15 +322,8 @@ QDialog QLabel#lblRemoveComputer, QDialog QLabel#lblNewComputer {
 }
 )";
 
-QLabel *text(const QString &value, QWidget *parent, const char *style = nullptr)
-{
-  auto *label = new QLabel(value, parent);
-  label->setTextFormat(Qt::PlainText);
-  label->setWordWrap(true);
-  if (style)
-    label->setObjectName(QString::fromLatin1(style));
-  return label;
-}
+using pref::Sheet;
+using pref::text;
 
 // Rows need the vertical layout; other content brings its own.
 QFrame *card(QVBoxLayout *page, bool rows = true)
@@ -406,60 +418,6 @@ QSpinBox *settingNumber(QFrame *line, const QString &title, const QString &descr
   content->addLayout(value);
   return field;
 }
-
-// Dialogs share one frame: a heading, the content, and the answers at the bottom right.
-class Sheet final : public QDialog
-{
-public:
-  Sheet(QWidget *parent, const QString &title, const QString &heading = {}) : QDialog(parent)
-  {
-    setWindowTitle(title);
-    auto *outer = new QVBoxLayout(this);
-    outer->setContentsMargins(22, 22, 22, 22);
-    outer->setSpacing(14);
-    outer->addWidget(text(heading.isEmpty() ? title : heading, this, "pageTitle"));
-    body = new QVBoxLayout;
-    body->setSpacing(14);
-    outer->addLayout(body);
-    answers = new QHBoxLayout;
-    answers->setSpacing(8);
-    answers->setContentsMargins(0, 6, 0, 0);
-    answers->addStretch();
-    outer->addLayout(answers);
-    setFixedWidth(470);
-  }
-
-  QPushButton *answer(const QString &title, bool primary = false)
-  {
-    auto *result = button(answers, this, title, primary);
-    result->setAutoDefault(primary);
-    result->setDefault(primary);
-    return result;
-  }
-
-  QVBoxLayout *body;
-  QHBoxLayout *answers;
-
-protected:
-  // Wrapped text makes the natural height a guess, so take the real one.
-  bool event(QEvent *event) override
-  {
-    const bool handled = QDialog::event(event);
-    if (event->type() == QEvent::LayoutRequest || event->type() == QEvent::Show)
-      setFixedHeight(layout()->hasHeightForWidth() ? layout()->heightForWidth(width()) : layout()->sizeHint().height());
-    return handled;
-  }
-
-private:
-  static QPushButton *button(QBoxLayout *layout, QWidget *parent, const QString &title, bool primary)
-  {
-    auto *result = new QPushButton(title, parent);
-    if (primary)
-      result->setObjectName(QStringLiteral("primary"));
-    layout->addWidget(result);
-    return result;
-  }
-};
 
 QFrame *noticeCard(QBoxLayout *parent)
 {
@@ -558,19 +516,65 @@ QString shortcutText(const KeySequence &sequence)
 #endif
 }
 
-KeySequence recordedSequence(const QKeyEvent &event)
+KeySequence recordedSequence(QKeyCombination keys)
 {
   KeySequence sequence;
 #ifdef Q_OS_MACOS
-  if (event.modifiers().testFlag(Qt::AltModifier))
+  if (keys.keyboardModifiers().testFlag(Qt::AltModifier))
     return sequence;
 #endif
   for (const auto &[flag, key] : {std::pair{Qt::ControlModifier, Qt::Key_Control}, std::pair{Qt::AltModifier, Qt::Key_Alt},
                                   std::pair{Qt::ShiftModifier, Qt::Key_Shift}, std::pair{Qt::MetaModifier, Qt::Key_Meta}})
-    if (qtModifiers(flag) & int(event.modifiers()))
+    if (qtModifiers(flag) & int(keys.keyboardModifiers()))
       sequence.appendKey(key, flag);
-  sequence.appendKey(event.key(), event.modifiers());
+  sequence.appendKey(keys.key(), keys.keyboardModifiers());
   return sequence;
+}
+
+// The core cannot read every symbol back from its configuration, and the number pad is a different key for each part that registers one.
+bool ordinaryKey(QKeyCombination keys)
+{
+  const auto key = keys.key();
+#ifdef Q_OS_MACOS
+  const bool arrow = key >= Qt::Key_Left && key <= Qt::Key_Down; // they count as number pad there
+#else
+  constexpr bool arrow = false;
+#endif
+  if (key == Qt::Key_Enter || (keys.keyboardModifiers().testFlag(Qt::KeypadModifier) && !arrow))
+    return false;
+  return key == Qt::Key_Space || key > 0xffff || (key >= Qt::Key_0 && key <= Qt::Key_9) || QChar(ushort(key)).isLetter();
+}
+
+QString symbolKeys()
+{
+  return ProductView::tr("这里不支持符号键和小键盘，请换一个键。");
+}
+
+#ifdef Q_OS_WIN
+constexpr bool kOneEnter = true; // the system does not tell the two Enter keys apart
+#else
+constexpr bool kOneEnter = false;
+#endif
+
+// Whether the system takes both for the same shortcut.
+bool sameKeys(const KeySequence &one, const KeySequence &other)
+{
+  const auto trigger = [](const KeySequence &keys) {
+    auto held = keys.sequence();
+    const int key = held.takeLast();
+    int modifiers = 0;
+    for (const int each : std::as_const(held))
+      modifiers |= each;
+    return std::pair{modifiers, kOneEnter && key == Qt::Key_Enter ? int(Qt::Key_Return) : key};
+  };
+  const auto usable = [](const KeySequence &keys) { return keys.valid() && !keys.sequence().isEmpty(); };
+  return usable(one) && usable(other) && trigger(one) == trigger(other);
+}
+
+bool opensFiles(const KeySequence &keys)
+{
+  const auto files = pref::fileSharingShortcut();
+  return !files.isEmpty() && sameKeys(recordedSequence(files[0]), keys);
 }
 
 QString unusableKeys()
@@ -796,6 +800,10 @@ struct ScreenCard
   bool online = true;
   bool focused = false;
   bool microphone = false;
+  bool sharesSound = false;
+  bool playingSound = false;
+  bool soundStick = false;   // heard on the controller wherever the mouse is
+  bool stickWaiting = false; // chosen for that, but not available now
   bool selected = false;
   bool keyboard = false; // the arrow keys move this one
 };
@@ -809,6 +817,8 @@ void paintDots(QPainter *painter, const QRect &area)
     for (int x = area.left() + step / 2; x <= area.right(); x += step)
       painter->drawEllipse(QPointF(x, y), 1.1, 1.1);
 }
+
+constexpr int kStickBand = 23; // with the outline
 
 void paintScreen(QPainter *painter, const QRectF &area, QFont font, const ScreenCard &card)
 {
@@ -825,6 +835,17 @@ void paintScreen(QPainter *painter, const QRectF &area, QFont font, const Screen
   }
   painter->setBrush(!card.online ? QBrush(Qt::NoBrush) :
                     pref::themeColor(card.focused ? u"live-wash" : u"panel"));
+  if (card.soundStick) {
+    // The band belongs to the screen, so the outline goes over both.
+    painter->setPen(Qt::NoPen);
+    painter->drawRoundedRect(glass.adjusted(1, 1, -1, -1), 6, 6);
+    QPainterPath screen;
+    screen.addRoundedRect(glass.adjusted(1, 1, -1, -1), 6, 6);
+    QPainterPath bottom;
+    bottom.addRect(QRectF(glass.left(), glass.bottom() - kStickBand, glass.width(), kStickBand));
+    painter->fillPath(screen.intersected(bottom), pref::themeColor(card.stickWaiting ? u"line" : u"accent"));
+    painter->setBrush(Qt::NoBrush);
+  }
   QPen outline(edge, 2);
   if (!card.online)
     outline.setDashPattern({3, 2.2});
@@ -832,7 +853,7 @@ void paintScreen(QPainter *painter, const QRectF &area, QFont font, const Screen
   painter->setPen(outline);
   painter->drawRoundedRect(glass.adjusted(1, 1, -1, -1), 6, 6);
 
-  const auto inner = glass.adjusted(13, 10, -13, -12);
+  const auto inner = glass.adjusted(13, 10, -13, card.soundStick ? -kStickBand - 4 : -12);
   const auto line = [&](const QRectF &place, const QString &value, int flags) {
     painter->drawText(place, flags | Qt::AlignLeft,
                       painter->fontMetrics().elidedText(value, Qt::ElideRight, qMax(0, int(place.width()))));
@@ -845,18 +866,39 @@ void paintScreen(QPainter *painter, const QRectF &area, QFont font, const Screen
   font.setPixelSize(12);
   font.setWeight(QFont::Normal);
   painter->setFont(font);
-  if (!card.system.isEmpty()) {
+  const auto textHeight = painter->fontMetrics().height();
+  // In a low window the name and the state matter more.
+  if (!card.system.isEmpty() && inner.height() >= 21 + 2 * textHeight) {
     painter->setPen(pref::themeColor(u"soft"));
     line(inner.adjusted(0, 21, 0, 0), card.system, Qt::AlignTop);
   }
+  if (card.soundStick) {
+    const auto color = card.stickWaiting ? u"soft" : u"accent-ink";
+    const QRectF band(inner.left(), glass.bottom() - kStickBand, inner.width(), kStickBand - 1);
+    painter->drawPixmap(QPointF(band.left(), band.center().y() - 7),
+                        pref::glyphPixmap(card.stickWaiting ? pref::glyph::speaker : pref::glyph::playing,
+                                          pref::themeColor(color), 14, painter->device()->devicePixelRatioF()));
+    font.setWeight(QFont::DemiBold);
+    painter->setFont(font);
+    painter->setPen(pref::themeColor(color));
+    line(band.adjusted(19, 0, 0, 0), card.stickWaiting ? ProductView::tr("Sound Stick · 等待") : QStringLiteral("Sound Stick"),
+         Qt::AlignVCenter);
+    font.setWeight(QFont::Normal);
+    painter->setFont(font);
+  }
   auto foot = inner;
-  const auto icon = [&](const char *shape, qreal x) {
-    painter->drawPixmap(QPointF(x, inner.bottom() - 15), pref::glyphPixmap(shape, pref::themeColor(u"live"), 14,
+  const auto icon = [&](const char *shape, qreal x, QStringView color = u"live") {
+    painter->drawPixmap(QPointF(x, inner.bottom() - 15), pref::glyphPixmap(shape, pref::themeColor(color), 14,
                                                                            painter->device()->devicePixelRatioF()));
   };
   if (card.microphone) {
-    icon(pref::glyph::microphone, inner.right() - 14);
-    foot.setRight(inner.right() - 18);
+    icon(pref::glyph::microphone, foot.right() - 14);
+    foot.setRight(foot.right() - 18);
+  }
+  if (!card.soundStick && (card.playingSound || card.sharesSound)) {
+    icon(card.playingSound ? pref::glyph::playing : pref::glyph::speaker, foot.right() - 14,
+         card.playingSound ? u"live" : u"soft");
+    foot.setRight(foot.right() - 18);
   }
   if (card.focused) {
     font.setWeight(QFont::DemiBold);
@@ -868,6 +910,11 @@ void paintScreen(QPainter *painter, const QRectF &area, QFont font, const Screen
   }
   painter->setPen(pref::themeColor(card.focused ? u"live" : u"ink"));
   line(foot, card.status, Qt::AlignBottom);
+}
+
+QString soundStick()
+{
+  return Settings::value(pref::kSoundStick).toString();
 }
 
 // The surface below the screens.
@@ -913,22 +960,16 @@ class ConnectionView final : public QWidget
 public:
   using QWidget::QWidget;
 
-  void show(const QString &host, const QString &hostSystem, const QString &self, bool connected, bool pointerHere)
+  void show(const QString &host, const QString &hostSystem, const QString &self, bool pointerHere)
   {
-    const auto name = host.isEmpty() ? ProductView::tr("主控") : host;
     const auto role = [](const QString &system, const QString &value) {
       return system.isEmpty() ? value : ProductView::tr("%1，%2").arg(system, value);
     };
-    // The pointer is on exactly one of the two while they are connected.
-    const auto status = [connected](bool pointer) {
-      return !connected ? ProductView::tr("未连接") : pointer ? ProductView::tr("键鼠在这里") : ProductView::tr("已连接");
-    };
-    m_host = {name, host.isEmpty() ? hostSystem : role(hostSystem, ProductView::tr("主控")), status(!pointerHere),
-              connected, connected && !pointerHere};
-    m_self = {self, role(deskskim::peer::systemName(), ProductView::tr("本机")), status(pointerHere), connected,
-              connected && pointerHere};
-    m_connected = connected;
-    setAccessibleName(connected ? ProductView::tr("已连接到 %1").arg(name) : ProductView::tr("未连接主控"));
+    // The pointer is on exactly one of the two.
+    const auto status = [](bool pointer) { return pointer ? ProductView::tr("键鼠在这里") : ProductView::tr("已连接"); };
+    m_host = {host, role(hostSystem, ProductView::tr("主控")), status(!pointerHere), true, !pointerHere};
+    m_self = {self, role(deskskim::peer::systemName(), ProductView::tr("本机")), status(pointerHere), true, pointerHere};
+    setAccessibleName(ProductView::tr("已连接到 %1").arg(host));
     update();
   }
 
@@ -945,10 +986,8 @@ protected:
     const QRectF host(area.left(), area.top(), (area.width() - gap) / 2., area.height());
     const auto self = host.translated(host.width() + gap, 0);
     const auto y = host.center().y();
-    QPen link(pref::themeColor(m_connected ? u"live-fill" : u"line-strong"), m_connected ? 4 : 3);
+    QPen link(pref::themeColor(u"live-fill"), 4);
     link.setCapStyle(Qt::FlatCap);
-    if (!m_connected)
-      link.setDashPattern({3, 2});
     painter.setPen(link);
     painter.drawLine(QPointF(host.right(), y), QPointF(self.left(), y));
     paintScreen(&painter, host, font(), m_host);
@@ -958,8 +997,16 @@ protected:
 private:
   ScreenCard m_host;
   ScreenCard m_self;
-  bool m_connected = false;
 };
+
+void setPrimary(QPushButton *button, bool primary)
+{
+  const auto style = primary ? QStringLiteral("primary") : QString{};
+  if (button->objectName() == style)
+    return;
+  button->setObjectName(style);
+  repolish(button);
+}
 
 void setTone(QLabel *dot, const char *tone)
 {
@@ -968,6 +1015,19 @@ void setTone(QLabel *dot, const char *tone)
   dot->setProperty("tone", QString::fromLatin1(tone));
   dot->style()->unpolish(dot);
   dot->style()->polish(dot);
+}
+
+void showState(QLabel *label, const std::pair<QString, bool> &state)
+{
+  label->setText(state.first);
+  setTone(label, state.second ? "warn" : "");
+}
+
+// What the program that sends the sound of this computer has reported last, a name from return_state.h.
+QString storedReturnState()
+{
+  QFile file(deskskim::returnStatePath(Settings::settingsFile()));
+  return file.open(QIODevice::ReadOnly) ? QString::fromLatin1(file.read(64)).trimmed() : QString{};
 }
 
 QLabel *dot(QWidget *parent)
@@ -1099,6 +1159,11 @@ public:
                          device ? device->address : QString{};
     tooltip += QStringLiteral("<br>") +
                (address.isEmpty() ? ProductView::tr("IP 地址 · 未获取") : ProductView::tr("IP 地址 · %1").arg(address)).toHtmlEscaped();
+    if (device && device->input && !device->primary)
+      tooltip += QStringLiteral("<br>") + (device->sharesSound && soundStick() == name ? ProductView::tr("声音 · Sound Stick 已开启，一直在主控播放") :
+                                           device->playingSound ? ProductView::tr("声音 · 正在主控播放") :
+                                           device->sharesSound ? ProductView::tr("声音 · 已开启，鼠标移过去时播放") :
+                                                                 ProductView::tr("声音 · 未开启")).toHtmlEscaped();
     QToolTip::showText(event->globalPos(), tooltip, view->viewport(), option.rect);
     return true;
   }
@@ -1115,6 +1180,8 @@ public:
     }
     bool online = !m_state;
     bool receiving = false;
+    bool sharesSound = false;
+    bool playingSound = false;
     auto status = m_state ? ProductView::tr("等待状态") : QString{};
     if (view && m_state) {
       online = isOnline(*view, name);
@@ -1126,6 +1193,8 @@ public:
       for (const auto &peer : m_state->devices()) {
         if (peer.name != name || !sharing) continue;
         receiving = online && peer.receivingAudio && microphoneEnabled(m_state->microphoneMode());
+        sharesSound = online && peer.sharesSound;
+        playingSound = online && peer.playingSound;
         if (peer.primary) status = ProductView::tr("本机");
         else if (peer.input)
           status = screenReachable(index.model(), view->property("primary").toString(), name) ? ProductView::tr("已连接")
@@ -1139,10 +1208,11 @@ public:
     const bool focused = online && m_state && m_state->focus() == name;
     if (focused)
       status = ProductView::tr("键鼠在这里");
+    const bool chosen = m_state && soundStick() == name;
     const bool selected = option.state.testFlag(QStyle::State_Selected);
     paintScreen(painter, QRectF(option.rect).adjusted(4, 4, -4, -4), option.font,
                 {name, view ? view->property("systems").toMap().value(name).toString() : QString{}, status, online, focused,
-                 receiving, selected, selected && view && view->hasFocus() && view->property("keyboard").toBool()});
+                 receiving, sharesSound, playingSound, chosen, chosen && !sharesSound, selected, selected && view && view->hasFocus() && view->property("keyboard").toBool()});
     painter->restore();
   }
 
@@ -1322,13 +1392,51 @@ ProductView::ProductView(MainWindow &window, const ProductView *previous) : QWid
     m_dropped = previous->m_dropped;
     m_lastSettings = previous->m_lastSettings;
     m_coreSettings = previous->m_coreSettings;
+    m_corePointerSpeeds = previous->m_corePointerSpeeds;
+    m_coreSoundStick = previous->m_coreSoundStick;
     m_audioReceiving = previous->m_audioReceiving;
     m_clientState = previous->m_clientState;
     m_eventDevice = previous->m_eventDevice;
     m_pointerHere = previous->m_pointerHere;
+    m_recovery = previous->m_recovery;
+    m_recovery->disconnect(previous);
+    m_recovery->setParent(this);
+    m_switching = previous->m_switching;
+    m_returnProblem = previous->m_returnProblem;
+    m_returnOver = previous->m_returnOver;
+    m_returnCheck = previous->m_returnCheck;
+    if (m_returnCheck) {
+      m_returnCheck->disconnect(previous);
+      m_returnCheck->setParent(this);
+      followReturnCheck();
+    }
+  } else {
+    // An attempt that was cut short says nothing about the address.
+    if (!deskskim::discovery::foundAddress().confirmed)
+      deskskim::discovery::clearFoundAddress();
+    m_recovery = new deskskim::discovery::Recovery(this);
   }
+  m_switchAddress = [this] {
+    if (m_window.m_coreProcess.isStarted())
+      restartCore();
+    else
+      m_window.startCore();
+  };
+  m_answered.setSingleShot(true);
+  m_answered.setInterval(kAnswerValid);
+  connect(&m_answered, &QTimer::timeout, this, &ProductView::lookForController);
+  followRecovery();
+  m_finder = finderSetup ? new deskskim::discovery::Finder(*finderSetup, this) : new deskskim::discovery::Finder(this);
+  connect(m_finder, &deskskim::discovery::Finder::found, this, &ProductView::showFoundController);
+  connect(m_finder, &deskskim::discovery::Finder::finished, this, [this] {
+    QStringList answered;
+    for (const auto &controller : m_finder->controllers())
+      answered.append(controller.identity);
+    keepFoundControllers(answered);
+    refresh();
+  });
   if (!previous)
-    m_coreSettings = pref::coreSettings();
+    rememberCoreSettings();
   // A running core keeps the settings it started with.
   // A controlled computer learns where the pointer is from its core's log.
   connect(&m_window.m_coreProcess, &deskflow::gui::CoreProcess::logLine, this, [this](const QString &line) {
@@ -1344,14 +1452,27 @@ ProductView::ProductView(MainWindow &window, const ProductView *previous) : QWid
   });
   // A new connection starts with the pointer on the controller.
   connect(&m_window.m_coreProcess, &deskflow::gui::CoreProcess::connectionStateChanged, this, [this](auto state) {
-    if (state != deskflow::core::ConnectionState::Connected)
+    if (state != deskflow::core::ConnectionState::Connected) {
       m_pointerHere = false;
+      m_returnOver.clear();
+    }
   });
   connect(&m_window.m_coreProcess, &deskflow::gui::CoreProcess::processStateChanged, this, [this](auto state) {
     if (state == deskflow::core::ProcessState::Starting || state == deskflow::core::ProcessState::Started)
-      m_coreSettings = pref::coreSettings();
+      rememberCoreSettings();
+    // What the last connection left there says nothing about the next one.
+    if (state == deskflow::core::ProcessState::Starting) {
+      m_returnProblem.clear();
+      m_returnOver.clear();
+      QFile::remove(deskskim::returnStatePath(Settings::settingsFile()));
+    }
+    if (state == deskflow::core::ProcessState::Started)
+      m_switching = {};
   });
+  connect(&m_window.m_coreProcess, &deskflow::gui::CoreProcess::verifiedController, this,
+          &ProductView::reachedController);
   connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
+    stopReturnCheck();
     if (m_window.m_product == this && m_window.m_saveOnExit)
       saveLayoutDraft();
   });
@@ -1387,7 +1508,7 @@ ProductView::ProductView(MainWindow &window, const ProductView *previous) : QWid
   brand->addWidget(brandName, 1);
   navigation->addLayout(brand);
   navigation->addSpacing(18);
-  const std::array labels{tr("设备"), tr("文件"), tr("快捷操作"), tr("麦克风"), tr("通用"), tr("切屏"), tr("诊断"),
+  const std::array labels{tr("设备"), tr("文件"), tr("快捷操作"), tr("声音"), tr("通用"), tr("切屏"), tr("诊断"),
                           tr("权限"), tr("滚动与键盘"), tr("自动启停"), tr("高级")};
   const auto openPage = [this](Page page) {
     if (page == Diagnostics) showDiagnostics();
@@ -1452,7 +1573,7 @@ ProductView::ProductView(MainWindow &window, const ProductView *previous) : QWid
   navigation->addSpacing(10);
   // This computer's name, then its role beside the button that changes it.
   auto *self = new QVBoxLayout;
-  self->setContentsMargins(10, 0, 4, 10);
+  self->setContentsMargins(10, 0, 0, 10);
   self->setSpacing(6);
   m_selfName = shortText(side, "itemTitle");
   self->addWidget(m_selfName);
@@ -1462,7 +1583,7 @@ ProductView::ProductView(MainWindow &window, const ProductView *previous) : QWid
   roleLine->addWidget(m_role, 1, Qt::AlignVCenter);
   auto *changeRole = button(roleLine, side, tr("更换角色"));
   changeRole->setObjectName(QStringLiteral("changeRole"));
-  changeRole->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+  changeRole->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
   connect(changeRole, &QPushButton::clicked, this, &ProductView::editRole);
   self->addLayout(roleLine);
   navigation->addLayout(self);
@@ -1626,6 +1747,12 @@ ProductView::ProductView(MainWindow &window, const ProductView *previous) : QWid
   m_files->devicesChanged = [this] { refresh(); };
 }
 
+ProductView::~ProductView()
+{
+  // While it is destroyed with the other children it would still report here.
+  stopReturnCheck();
+}
+
 QWidget *ProductView::addPage(Page page, const QString &title, const QString &description)
 {
   auto *scroll = new QScrollArea(m_pages);
@@ -1746,13 +1873,15 @@ void ProductView::buildDevices(QWidget *page)
   m_connection = new ConnectionView(m_clientPanel);
   m_connection->setFixedHeight(208);
   client->addWidget(m_connection);
+  buildFoundControllers(client);
   auto *connection = settingsCard(client);
   auto *addressLine = settingsLine(connection);
   m_address = new QLineEdit(addressLine);
   m_address->setAccessibleName(tr("主控地址"));
   m_address->setPlaceholderText(tr("主机名或 IP 地址"));
   m_address->setFixedWidth(167);
-  auto *address = row(addressLine, tr("主控地址"), tr("更换地址后，需要在两台电脑上重新核对配对码。"));
+  auto *address = row(addressLine, tr("主控地址"), QStringLiteral(" "));
+  m_addressNote = addressLine->findChild<QLabel *>(QStringLiteral("description"));
   address->addWidget(m_address, 0, Qt::AlignVCenter);
   m_changeAddress = button(address, addressLine, tr("连接"));
   address->setAlignment(m_changeAddress, Qt::AlignVCenter);
@@ -1795,10 +1924,156 @@ void ProductView::buildDevices(QWidget *page)
   layout->addStretch();
 }
 
+// Controllers that are sharing on this network, shown until this computer is connected to one.
+void ProductView::buildFoundControllers(QVBoxLayout *layout)
+{
+  m_foundPanel = new QFrame(m_clientPanel);
+  m_foundPanel->setObjectName(QStringLiteral("plain"));
+  auto *body = new QVBoxLayout(m_foundPanel);
+  body->setContentsMargins(0, 0, 0, 0);
+  body->setSpacing(layout->spacing());
+  layout->addWidget(m_foundPanel);
+  auto *heading = new QHBoxLayout;
+  heading->addWidget(text(tr("找到的主控"), m_foundPanel, "sectionTitle"), 1);
+  m_searchAgain = button(heading, m_foundPanel, tr("再找一次"));
+  m_searchAgain->setObjectName(QStringLiteral("link"));
+  auto policy = QSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+  policy.setRetainSizeWhenHidden(true);
+  m_searchAgain->setSizePolicy(policy);
+  connect(m_searchAgain, &QPushButton::clicked, this, [this] {
+    startSearch();
+    refresh();
+  });
+  body->addLayout(heading);
+  m_foundCard = settingsCard(body);
+  m_noneFound = settingsLine(m_foundCard);
+  row(m_noneFound, QStringLiteral(" "), tr("请确认主控正在共享，并且两台电脑在同一个网络。"));
+  m_noneTitle = m_noneFound->findChild<QLabel *>(QStringLiteral("itemTitle"));
+}
+
+void ProductView::startSearch()
+{
+  m_finder->start(deskskim::discovery::chosenController().host);
+}
+
+// While the user can see the list. macOS hides the whole app without hiding its windows, so visible is not enough.
+bool ProductView::searchWanted() const
+{
+  const auto *handle = window()->windowHandle();
+  return m_window.coreMode() == Mode::Client && m_pages->currentIndex() == Devices && isVisible() && handle &&
+         handle->isExposed() &&
+         m_window.m_coreProcess.connectionState() != deskflow::core::ConnectionState::Connected;
+}
+
+// Finding the paired controller again after its address changed is Recovery's work, which has a finder of its own.
+void ProductView::updateSearch()
+{
+  const bool wanted = searchWanted();
+  if (wanted == m_searchWanted)
+    return;
+  m_searchWanted = wanted;
+  if (wanted) {
+    keepFoundControllers({});
+    startSearch();
+  } else {
+    m_finder->stop();
+  }
+}
+
+void ProductView::showEvent(QShowEvent *event)
+{
+  QWidget::showEvent(event);
+  if (auto *handle = window()->windowHandle())
+    handle->installEventFilter(this);
+  refresh();
+}
+
+void ProductView::hideEvent(QHideEvent *event)
+{
+  QWidget::hideEvent(event);
+  updateSearch();
+}
+
+// The name and the system are what the network said, so they are only shown as plain text.
+void ProductView::showFoundController(const deskskim::discovery::Controller &controller)
+{
+  auto shown = std::ranges::find(m_found, controller.identity, &FoundController::identity);
+  if (shown == m_found.end()) {
+    FoundController added;
+    added.identity = controller.identity;
+    added.line = settingsLine(m_foundCard);
+    added.line->setProperty("divided", !m_found.isEmpty());
+    auto *content = new QHBoxLayout;
+    content->setSpacing(16);
+    auto *labels = new QVBoxLayout;
+    labels->setSpacing(1);
+    added.name = new FileNameLabel({}, added.line, "itemTitle");
+    labels->addWidget(added.name);
+    added.details = text({}, added.line, "description");
+    labels->addWidget(added.details);
+    content->addLayout(labels, 1);
+    added.connect = button(content, added.line, tr("连接"));
+    added.connect->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    content->setAlignment(added.connect, Qt::AlignVCenter);
+    static_cast<QVBoxLayout *>(added.line->layout())->addLayout(content);
+    setTabOrder(m_found.isEmpty() ? m_searchAgain : m_found.last().connect, added.connect);
+    connect(added.connect, &QPushButton::clicked, this, [this, identity = added.identity] {
+      if (const auto found = std::ranges::find(m_found, identity, &FoundController::identity); found != m_found.end()) {
+        m_address->setText(found->address);
+        connectToAddress();
+      }
+    });
+    m_found.append(added);
+    shown = std::prev(m_found.end());
+  }
+  const auto &address = controller.addresses.first();
+  shown->address = controller.port == Settings::value(Settings::Core::Port).toInt()
+                       ? address : address + u':' + QString::number(controller.port);
+  shown->name->setText(controller.name);
+  shown->details->setText(controller.system.isEmpty() ? shown->address : tr("%1，%2").arg(controller.system, shown->address));
+  shown->connect->setAccessibleName(tr("连接 %1").arg(controller.name));
+  refresh();
+}
+
+void ProductView::keepFoundControllers(const QStringList &identities)
+{
+  m_found.removeIf([&](const FoundController &controller) {
+    if (identities.contains(controller.identity))
+      return false;
+    m_foundCard->layout()->removeWidget(controller.line);
+    controller.line->hide();
+    controller.line->deleteLater();
+    return true;
+  });
+  if (!m_found.isEmpty() && m_found.first().line->property("divided").toBool()) {
+    m_found.first().line->setProperty("divided", false);
+    repolish(m_found.first().line);
+  }
+}
+
+void ProductView::refreshFoundControllers(bool started)
+{
+  const bool searching = m_finder->isSearching();
+  m_noneFound->setVisible(m_found.isEmpty());
+  m_noneTitle->setText(searching ? tr("正在找主控…") : tr("没有找到主控"));
+  // With an empty list the card says it already.
+  m_searchAgain->setVisible(!searching || !m_found.isEmpty());
+  m_searchAgain->setEnabled(!searching);
+  m_searchAgain->setText(searching ? tr("正在找…") : tr("再找一次"));
+  const auto chosen = Settings::value(Settings::Client::RemoteHost).toString();
+  for (const auto &controller : std::as_const(m_found)) {
+    const bool trying = started && controller.address == chosen;
+    controller.connect->setText(trying ? tr("正在连接") : tr("连接"));
+    controller.connect->setEnabled(!trying);
+    setPrimary(controller.connect, m_found.size() == 1 && !started);
+  }
+}
+
 void ProductView::buildDeviceDetails(QVBoxLayout *layout)
 {
-  auto *frame = card(layout, false);
-  auto *body = new QHBoxLayout(frame);
+  auto *frame = settingsCard(layout);
+  auto *body = new QHBoxLayout;
+  static_cast<QVBoxLayout *>(frame->layout())->addLayout(body);
   body->setContentsMargins(0, 0, 0, 0);
   body->setSpacing(0);
   m_detailBody = body;
@@ -1843,7 +2118,7 @@ void ProductView::buildDeviceDetails(QVBoxLayout *layout)
     m_capabilityGrid->setColumnStretch(half * 4 + 2, 1);
   }
   m_capabilityGrid->setColumnMinimumWidth(3, 12);
-  const std::array names{tr("键鼠"), tr("剪贴板"), tr("截图"), tr("文件"), tr("麦克风"), tr("锁屏")};
+  const std::array names{tr("键鼠"), tr("剪贴板"), tr("截图"), tr("文件"), tr("麦克风"), tr("声音"), tr("锁屏")};
   for (int i = 0; i < int(m_capabilities.size()); ++i) {
     auto &capability = m_capabilities[i];
     capability = {new QLabel(frame), text({}, frame, "description"), shortText(frame, "itemTitle")};
@@ -1853,13 +2128,25 @@ void ProductView::buildDeviceDetails(QVBoxLayout *layout)
   }
   body->addLayout(m_capabilityGrid, 1);
   arrangeCapabilities(false);
+
+  m_soundStickLine = settingsLine(frame);
+  m_soundStick = settingSwitch(m_soundStickLine, QStringLiteral("Sound Stick"), QStringLiteral(" "));
+  m_soundStick->setObjectName(QStringLiteral("soundStick"));
+  m_soundStickText = m_soundStickLine->findChild<QLabel *>(QStringLiteral("description"));
+  m_soundStickMark = new QLabel(m_soundStickLine);
+  m_soundStickMark->setFixedSize(20, 20);
+  static_cast<QHBoxLayout *>(m_soundStickLine->layout()->itemAt(0)->layout())->insertWidget(0, m_soundStickMark, 0, Qt::AlignVCenter);
+  connect(m_soundStick, &QCheckBox::clicked, this, [this](bool enabled) {
+    // The device this line was showing when it was clicked.
+    setSoundStick(enabled ? m_soundStick->property("device").toString() : QString{});
+  });
 }
 
 // The controller itself has only two lines, which stay side by side.
 void ProductView::arrangeCapabilities(bool self)
 {
   const QList<int> shown = self ? QList<int>{Pointer, Microphone}
-                                : QList<int>{Pointer, Clipboard, Screenshot, FileTransfer, Microphone, Lock};
+                                : QList<int>{Pointer, Clipboard, Screenshot, FileTransfer, Microphone, Sound, Lock};
   if (m_shownCapabilities == shown)
     return;
   m_shownCapabilities = shown;
@@ -1974,6 +2261,25 @@ void ProductView::showDeviceOptions()
     control->setAccessibleName(title);
     return control;
   };
+  const bool service = Settings::value(Settings::Core::ProcessMode).value<Settings::ProcessMode>() ==
+                       Settings::ProcessMode::Service;
+  auto *speed = settingChoice(options, tr("指针速度"), service ? tr("只影响这台设备，重连后生效。")
+                                                               : tr("只影响这台设备，选好后立即生效。"));
+  speed->setObjectName(QStringLiteral("pointerSpeed"));
+  speed->setEnabled(Settings::isWritable());
+  const auto speedText = [](double value) {
+    const auto number = QString::number(value, 'g', QLocale::FloatingPointShortest);
+    return number.contains(u'.') ? number : number + QStringLiteral(".0");
+  };
+  for (const double value : kPointerSpeeds)
+    speed->addItem(speedText(value), value);
+  const auto stored = pref::pointerSpeed(name);
+  if (speed->findData(stored) < 0)
+    speed->addItem(speedText(stored), stored);
+  speed->setCurrentIndex(speed->findData(stored));
+  connect(speed, &QComboBox::activated, &dialog, [this, speed, name](int index) {
+    setPointerSpeed(name, speed->itemData(index).toDouble());
+  });
   auto *remove = option(tr("移出布局"), tr("保留配对，以后可以再摆回来。"), tr("移出"));
   remove->setEnabled(m_layoutGrid->isEnabled());
   connect(remove, &QPushButton::clicked, &dialog, [&] {
@@ -1999,10 +2305,70 @@ void ProductView::showDeviceOptions()
   dialog.exec();
 }
 
+void ProductView::setPointerSpeed(const QString &device, double speed)
+{
+  if (speed == pref::pointerSpeed(device))
+    return;
+  auto speeds = Settings::value(pref::kPointerSpeeds).toMap();
+  speeds.insert(device, speed);
+  Settings::setValue(pref::kPointerSpeeds, speeds);
+  Settings::save();
+  refresh();
+}
+
+// Returns false while the running core still uses an older speed. A core that has just started takes it as soon as it
+// listens. A core run by the service takes no live changes, so the user decides when to reconnect.
+bool ProductView::applyPointerSpeeds()
+{
+  auto &core = m_window.m_coreProcess;
+  if (m_window.coreMode() != Mode::Server || !core.isStarted())
+    return true;
+  const auto saved = Settings::value(pref::kPointerSpeeds).toMap();
+  bool applied = true;
+  for (auto entry = saved.cbegin(); entry != saved.cend(); ++entry) {
+    const auto speed = pref::pointerSpeedValue(entry.value());
+    if (speed == pref::pointerSpeedValue(m_corePointerSpeeds.value(entry.key())))
+      continue;
+    if (core.canControlWorkbench()) {
+      core.sendWorkbenchAction(pref::pointerSpeedAction(entry.key(), speed));
+      m_corePointerSpeeds.insert(entry.key(), speed);
+    } else {
+      applied = false;
+    }
+  }
+  return applied;
+}
+
+void ProductView::setSoundStick(const QString &device)
+{
+  const auto before = soundStick();
+  if (device == before)
+    return;
+  Settings::setValue(pref::kSoundStick, device);
+  Settings::save();
+  recordEvent(device.isEmpty() ? QStringLiteral("soundStick/off") : QStringLiteral("soundStick/on"),
+              device.isEmpty() ? before : device);
+  refresh();
+}
+
+// Like applyPointerSpeeds().
+bool ProductView::applySoundStick()
+{
+  auto &core = m_window.m_coreProcess;
+  const auto chosen = soundStick();
+  if (m_window.coreMode() != Mode::Server || !core.isStarted() || chosen == m_coreSoundStick)
+    return true;
+  if (!core.canControlWorkbench())
+    return false;
+  core.sendWorkbenchAction(actionCommand(QStringLiteral("soundStick"), chosen));
+  m_coreSoundStick = chosen;
+  return true;
+}
+
 QList<std::pair<Fingerprint, QString>> ProductView::pairedDevices() const
 {
   const bool host = m_window.coreMode() == Mode::Server;
-  const auto names = Settings::value(host ? "deskskimProduct/pairedClients" : "deskskimProduct/pairedHosts").toMap();
+  const auto names = Settings::value(host ? QStringLiteral("deskskimProduct/pairedClients") : kPairedHosts).toMap();
   QList<std::pair<Fingerprint, QString>> devices;
   FingerprintDatabase db;
   if (db.read(m_window.trustedFingerprintDatabase()))
@@ -2059,15 +2425,20 @@ void ProductView::connectToAddress()
   m_window.setProductAddress(address);
   m_window.m_checkedServers.clear();
   m_clientState.clear();
-  if (started)
-    restartCore();
-  else
-    m_window.startCore();
+  m_switchAddress();
   refresh();
 }
 
 bool ProductView::eventFilter(QObject *object, QEvent *event)
 {
+  if (event->type() == QEvent::Expose) {
+    // It arrives while the window is being drawn.
+    QMetaObject::invokeMethod(this, [this] {
+      if (searchWanted() != m_searchWanted)
+        refresh();
+    }, Qt::QueuedConnection);
+    return false;
+  }
   const bool grid = object == m_layoutGrid;
   if (grid && (event->type() == QEvent::FocusIn || event->type() == QEvent::FocusOut)) {
     const auto reason = static_cast<QFocusEvent *>(event)->reason();
@@ -2127,6 +2498,9 @@ void ProductView::removeScreen(const QString &name)
 {
   if (!m_layoutGrid->isEnabled())
     return;
+  // First, because the new layout can restart the core.
+  if (soundStick() == name)
+    setSoundStick({});
   for (auto &screen : m_layoutComputers)
     if (!screen.isNull() && !screen.isServer() && screen.name() == name)
       screen = Computer();
@@ -2145,6 +2519,8 @@ void ProductView::buildController(QWidget *page)
   auto *layout = static_cast<QVBoxLayout *>(page->layout());
   auto *shared = settingsCard(layout);
   buildShortcut(LockShortcut, shared, tr("锁定全部设备"), tr("本机和下面选中的设备一起锁屏。"));
+  buildShortcut(LightShortcut, shared, tr("点亮全部屏幕"),
+                tr("本机和连着的设备一起亮屏，锁着的不会解锁。设备要打开扩展功能才有效。"));
   buildShortcut(CaptureShortcut, shared, tr("区域截图"), tr("在键鼠所在的设备上圈选，图片进入那台的剪贴板。"));
   buildShortcut(FileShortcut, shared, tr("打开文件窗口"), tr("在任何应用里打开「文件」。"));
   buildShortcut(ImeShortcut, shared, tr("切换中英文"), tr("作用等同单按 Caps Lock，可以不设。"));
@@ -2281,8 +2657,246 @@ void ProductView::buildAudio(QWidget *page)
   });
   connect(m_volume, &QSlider::sliderReleased, this, [] { Settings::save(); });
 #endif
+  buildReturnAudio(layout);
   layout->addStretch();
   refreshInputSources();
+}
+
+// The other direction: the sound of a controlled computer, played on the controller.
+void ProductView::buildReturnAudio(QVBoxLayout *layout)
+{
+  m_returned = settingsCard(layout);
+  auto *playing = settingsLine(m_returned);
+  auto *returned = row(playing, tr("被控电脑的声音"), QStringLiteral(" "));
+  m_returnedText = playing->findChild<QLabel *>(QStringLiteral("description"));
+  m_allowReturned = button(returned, playing, tr("允许播放"));
+  returned->setAlignment(m_allowReturned, Qt::AlignVCenter);
+  connect(m_allowReturned, &QPushButton::clicked, this, [this] {
+    if (openExtensions()) {
+      recordEvent("permissions");
+      Settings::save();
+    }
+    refresh();
+  });
+
+  m_returning = settingsCard(layout);
+#ifdef Q_OS_WIN
+  row(settingsLine(m_returning), tr("这台电脑的声音还不能在主控播放"), tr("目前支持 macOS 14.2 以上和 Linux。"));
+#else
+  auto *line = settingsLine(m_returning);
+  m_returnAudio = settingSwitch(line, tr("在主控播放这台电脑的声音"), QStringLiteral(" "));
+  m_returnAudio->setObjectName(QStringLiteral("returnAudio"));
+  m_returningText = line->findChild<QLabel *>(QStringLiteral("description"));
+  connect(m_returnAudio, &QCheckBox::clicked, this, [this](bool enabled) {
+    stopReturnCheck();
+    m_returnProblem.clear();
+    // It uses the extension channel. Everything else that depends on it stays off.
+    if (!enabled || openExtensions()) {
+      Settings::setValue(deskskim::kReturnAudio, enabled);
+      recordEvent("permissions");
+      Settings::save();
+      if (enabled)
+        checkReturnAudio();
+    }
+    refresh();
+  });
+#endif
+}
+
+bool ProductView::returnCaptureSupported()
+{
+#ifdef Q_OS_MACOS
+  return returnSupported.value_or(QOperatingSystemVersion::current() >= QOperatingSystemVersion(QOperatingSystemVersion::MacOS, 14, 2));
+#else
+  return returnSupported.value_or(true); // without PipeWire the core reports it
+#endif
+}
+
+// macOS cannot be asked whether it allows this, only tried. That may show its question, so it happens when the user
+// turns the switch on and never by itself.
+void ProductView::checkReturnAudio()
+{
+#ifdef Q_OS_MACOS
+  if (!returnCaptureSupported())
+    return;
+  // The check reports into the file of the connection. After one of these the core does not try again before it connects anew,
+  // so being allowed to capture does not make the sound ready.
+  using enum deskskim::ReturnState;
+  const auto state = storedReturnState();
+  const auto over = {ControllerTooOld, ControllerCannotPlay, Failed, Disconnected};
+  m_returnOver = std::ranges::any_of(over, [&state](auto name) { return state == returnStateName(name); }) ? state : QString{};
+  m_returnCheck = new QProcess(this);
+  auto environment = QProcessEnvironment::systemEnvironment();
+  environment.insert(QLatin1String(deskskim::returnStateVariable), deskskim::returnStatePath(Settings::settingsFile()));
+  m_returnCheck->setProcessEnvironment(environment);
+  m_returnCheck->setStandardOutputFile(QProcess::nullDevice());
+  m_returnCheck->setStandardErrorFile(QProcess::nullDevice());
+  followReturnCheck();
+  m_returnCheck->start(returnProgram.isEmpty() ?
+                           QCoreApplication::applicationDirPath() + QStringLiteral("/deskskim-audio-sender") : returnProgram,
+                       {QStringLiteral("--check")});
+#endif
+}
+
+// Puts back what the check has replaced, unless the core has written something newer.
+void ProductView::restoreReturnState()
+{
+  using enum deskskim::ReturnState;
+  const auto state = storedReturnState();
+  const auto checked = {Standby, NoPermission, Failed, Unsupported};
+  if (!m_returnOver.isEmpty() &&
+      std::ranges::any_of(checked, [&state](auto name) { return state == returnStateName(name); })) {
+    QSaveFile file(deskskim::returnStatePath(Settings::settingsFile()));
+    if (file.open(QIODevice::WriteOnly) && file.write(m_returnOver.toLatin1()) > 0)
+      file.commit();
+  }
+  m_returnOver.clear();
+}
+
+void ProductView::followReturnCheck()
+{
+  auto *check = m_returnCheck.data();
+  const auto finish = [this, check](const QString &problem) {
+    if (m_returnCheck != check)
+      return;
+    m_returnCheck.clear();
+    check->deleteLater();
+    m_returnProblem = problem;
+    restoreReturnState();
+    refresh();
+  };
+  connect(check, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus status) {
+    if (status == QProcess::NormalExit && code == deskskim::ReturnExitNormal) {
+      finish({});
+      return;
+    }
+    const auto state = status == QProcess::NormalExit ? storedReturnState() : QString{};
+    finish(state == returnStateName(deskskim::ReturnState::NoPermission) ||
+                   state == returnStateName(deskskim::ReturnState::Unsupported) ?
+               state : returnStateName(deskskim::ReturnState::Failed));
+  });
+  connect(check, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
+    if (error == QProcess::FailedToStart)
+      finish(returnStateName(deskskim::ReturnState::Failed));
+  });
+}
+
+void ProductView::stopReturnCheck()
+{
+  auto *check = m_returnCheck.data();
+  if (!check || check->parent() != this) // a new view has taken it over
+    return;
+  m_returnCheck.clear();
+  check->disconnect(this);
+  connect(check, &QProcess::finished, check, &QObject::deleteLater);
+  check->kill();
+  restoreReturnState();
+}
+
+// Under the switch of a controlled computer, and whether the user has to do something about it.
+std::pair<QString, bool> ProductView::returningText() const
+{
+  using enum deskskim::ReturnState;
+  if (!pref::encrypted(Mode::Client))
+    return {tr("需要先恢复加密。"), true};
+#ifdef Q_OS_MACOS
+  const auto unsupported = tr("需要 macOS 14.2 或更高版本。");
+  const auto denied = tr("没有权限。先在「系统设置 → 隐私与安全性 → 录屏与系统录音」里允许 DeskSkim，再回来把这个开关关掉重新打开。");
+  if (!returnCaptureSupported())
+    return {unsupported, true};
+#else
+  const auto unsupported = tr("需要 PipeWire。安装并启动 PipeWire 后重新连接主控。");
+  const auto denied = QString{};
+#endif
+  const auto usual = tr("鼠标移到这台电脑，或主控对它开启 Sound Stick 时，声音改从主控播放，这台电脑的扬声器不响。");
+  if (!m_returnAudio->isChecked())
+    return {usual, false};
+  if (m_returnCheck)
+    return {tr("正在检查。系统询问是否允许 DeskSkim 录制系统音频时，请点允许。"), false};
+
+  const auto &core = m_window.m_coreProcess;
+  const bool connected = core.isStarted() && core.connectionState() == deskflow::core::ConnectionState::Connected &&
+                         m_coreSettings.value(deskskim::kReturnAudio) == QStringLiteral("true");
+  // The check is newer than what the core has tried, unless the sound is playing.
+  auto state = connected ? storedReturnState() : QString{};
+  const bool checked = !m_returnProblem.isEmpty() && state != returnStateName(Playing);
+  if (checked)
+    state = m_returnProblem;
+  const auto is = [&state](deskskim::ReturnState expected) { return state == returnStateName(expected); };
+  if (is(Playing)) return {tr("正在把声音送到主控，这台电脑的扬声器不响。听不到时，看主控的「设置 → 声音」。"), false};
+  if (is(ControllerTooOld)) return {tr("主控的 DeskSkim 版本太旧，不能播放。更新主控的 DeskSkim，再重新连接。"), true};
+  if (is(ControllerCannotPlay)) return {tr("主控的系统还不能播放。目前只有 Windows 主控支持。"), true};
+  if (is(Unsupported)) return {unsupported, true};
+  if (is(NoPermission)) return {denied, true};
+  if (is(Disconnected)) return {tr("声音的连接断开了。断开主控再重新连接就能恢复。"), true};
+#ifdef Q_OS_MACOS
+  if (is(Failed) && checked)
+    return {tr("没能完成检查。确认这台电脑有可用的输出设备，再把这个开关关掉重新打开。"), true};
+  // Known before the pointer comes here: nothing is captured until the check has succeeded.
+  if (!QFile::exists(deskskim::returnAllowedPath(deskskim::returnStatePath(Settings::settingsFile()))))
+    return {denied, true};
+  if (is(Failed))
+    return {tr("没能播放。主控要用 Windows，DeskSkim 要更新到最新版，并在「设置 → 声音」里允许播放。也确认这台电脑有可用的输出设备，再重新连接。"), true};
+#else
+  if (is(Failed))
+    return {tr("没能播放。主控要用 Windows，DeskSkim 要更新到最新版，并在「设置 → 声音」里允许播放。也确认这台电脑的 WirePlumber 在运行，再重新连接。"), true};
+#endif
+  if (is(Standby)) return {tr("已就绪。鼠标移到这台电脑，或主控对它开启 Sound Stick 时，声音改从主控播放。"), false};
+  return {usual, false};
+}
+
+// The core of a controller reports it. Without a core only Windows is known to.
+bool ProductView::returnedCanPlay() const
+{
+#ifdef Q_OS_WIN
+  return true;
+#else
+  const auto output = m_state.devices().isEmpty() ? QString{} : m_window.m_workbenchSnapshot.value("returnOutput").toString();
+  return !output.isEmpty() && output != "unavailable";
+#endif
+}
+
+// On the controller.
+std::pair<QString, bool> ProductView::returnedText() const
+{
+  const auto &snapshot = m_window.m_workbenchSnapshot;
+  const auto output = m_state.devices().isEmpty() ? QString{} : snapshot.value("returnOutput").toString();
+  if (!returnedCanPlay())
+    return {tr("这台主控还不能播放。目前只有 Windows 主控支持。"), false};
+  if (!pref::encrypted(Mode::Server))
+    return {tr("需要先恢复加密。"), true};
+  if (!pref::extensionPermission(Mode::Server))
+    return {tr("允许后，打开了这项功能的被控电脑可以在这里播放声音。"), false};
+  if (output == "no-device")
+    return {tr("没有可用的输出设备。接上扬声器或耳机后会自动播放。"), true};
+  if (output == "no-session")
+    return {tr("Windows 现在不让播放声音。登录并解锁后会自动重试。"), true};
+  if (output == "failed")
+    return {tr("没能打开输出设备，正在重试。一直没有声音时，在 Windows 的声音设置里换一个输出设备。"), true};
+  if (const auto device = snapshot.value("returnDevice").toString(); output == "playing" && !device.isEmpty())
+    return {tr("正在播放 %1 的声音。").arg(device), false};
+  return {tr("在被控电脑的「设置 → 声音」里打开后，鼠标移过去就能在这里听到它的声音。"), false};
+}
+
+void ProductView::refreshReturnAudio()
+{
+  const bool client = m_window.coreMode() == Mode::Client;
+  if (m_returnCheck && (!client || !pref::returnAudio()))
+    stopReturnCheck();
+  if (m_pages->currentIndex() != Audio)
+    return;
+  if (!client) {
+    showState(m_returnedText, returnedText());
+    m_allowReturned->setVisible(returnedCanPlay() && pref::encrypted(Mode::Server) &&
+                                !pref::extensionPermission(Mode::Server));
+    m_allowReturned->setEnabled(Settings::isWritable());
+  } else if (m_returnAudio) {
+    // Nothing is sent while the extension channel is off, whatever was chosen before.
+    const bool on = pref::returnAudio() && pref::encrypted(Mode::Client) && pref::extensionPermission(Mode::Client);
+    m_returnAudio->setChecked(on);
+    m_returnAudio->setEnabled(Settings::isWritable() && pref::encrypted(Mode::Client) && (on || returnCaptureSupported()));
+    showState(m_returningText, returningText());
+  }
 }
 
 #if defined(Q_OS_MAC) || defined(Q_OS_WIN) || defined(Q_OS_LINUX)
@@ -2525,9 +3139,17 @@ void ProductView::setRecording(ShortcutId id, bool recording)
 void ProductView::recordShortcut(ShortcutId id, const QKeyEvent &event)
 {
   const bool clear = event.modifiers() == Qt::NoModifier && (event.key() == Qt::Key_Backspace || event.key() == Qt::Key_Delete);
-  const auto problem = id == FileShortcut || id == ClientFileShortcut
-                           ? saveFileShortcut(clear ? QKeySequence{} : QKeySequence(event.keyCombination()))
-                           : saveShortcut(kBindingTypes[id], clear ? nullptr : &event);
+  const bool files = id == FileShortcut || id == ClientFileShortcut;
+  // The file window has its shortcut in a setting of its own, so each side looks at the other one.
+  const auto &hotkeys = std::as_const(m_window.m_serverConfig).hotkeys();
+  const auto keys = recordedSequence(event.keyCombination());
+  const bool taken = !clear && (files ? std::ranges::any_of(hotkeys, [&](const Hotkey &entry) {
+                                  return sameKeys(entry.keySequence(), keys);
+                                }) : opensFiles(keys));
+  const auto problem = !clear && !ordinaryKey(event.keyCombination()) ? symbolKeys()
+                       : taken ? tr("这个组合键已用于其他操作。")
+                       : files ? saveFileShortcut(clear ? QKeySequence{} : QKeySequence(event.keyCombination()))
+                               : saveShortcut(kBindingTypes[id], clear ? nullptr : &event);
   if (problem.isEmpty()) {
     setRecording(id, false);
     refresh();
@@ -2558,13 +3180,13 @@ QString ProductView::saveFileShortcut(const QKeySequence &shortcut)
 QString ProductView::saveShortcut(Action::Type type, const QKeyEvent *event)
 {
   const auto isTarget = [type](const Action &action) { return action.type() == static_cast<int>(type); };
-  const auto candidate = event ? recordedSequence(*event) : KeySequence{};
+  const auto candidate = event ? recordedSequence(event->keyCombination()) : KeySequence{};
   if (event && !candidate.valid())
     return unusableKeys();
   HotkeyList updated;
   bool current = false;
   for (auto entry : std::as_const(m_window.m_serverConfig).hotkeys()) {
-    const bool same = event && candidate.sameTrigger(entry.keySequence());
+    const bool same = event && sameKeys(candidate, entry.keySequence());
     if (same && !std::ranges::all_of(entry.actions(), isTarget))
       return tr("这个组合键已用于其他操作。");
     current |= same;
@@ -2939,7 +3561,157 @@ void ProductView::restartCore()
 {
   if (m_window.m_coreProcess.isStarted())
     m_window.resetCore();
+  rememberCoreSettings();
+}
+
+// The certificate of the paired controller at the address in the settings, or empty. Only this one is looked for: an
+// address the user typed must not lead back to an earlier controller.
+QString ProductView::pairedController() const
+{
+  const auto host = Settings::value(Settings::Client::RemoteHost).toString();
+  if (host.isEmpty() || !Settings::value(Settings::Security::TlsEnabled).toBool())
+    return {};
+  const auto known = Settings::value(kControllerIdentity).toMap();
+  auto fingerprint = known.value("fingerprint").toString();
+  if (known.value("host").toString() != host) {
+    const auto paired = Settings::value(kPairedHosts).toMap().keys(host);
+    fingerprint = paired.size() == 1 ? paired.first() : QString{};
+  }
+  const Fingerprint sha256{QCryptographicHash::Sha256, QByteArray::fromHex(fingerprint.toLatin1())};
+  FingerprintDatabase db;
+  return sha256.isValid() && db.read(m_window.trustedFingerprintDatabase()) && db.isTrusted(sha256) ? fingerprint :
+                                                                                                      QString{};
+}
+
+void ProductView::followRecovery()
+{
+  connect(m_recovery, &deskskim::discovery::Recovery::proposed, this, &ProductView::useFoundAddress);
+  connect(m_recovery, &deskskim::discovery::Recovery::abandoned, this, [this] { useFoundAddress({}); });
+}
+
+// After the address of the controller changed, look for it under a new one.
+void ProductView::lookForController()
+{
+  if (!m_switching.hasExpired())
+    return;
+  const auto &core = m_window.m_coreProcess;
+  const bool connected = core.connectionState() == deskflow::core::ConnectionState::Connected;
+  // Only a controller that refuses the session has an answer worth remembering.
+  if (connected || !core.isStarted())
+    m_answered.stop();
+  // Nobody will tell any more whether this attempt was right.
+  if (const auto found = deskskim::discovery::foundAddress();
+      !core.isStarted() && !found.address.isEmpty() && !found.confirmed)
+    deskskim::discovery::clearFoundAddress();
+  deskskim::discovery::Recovery::Target target;
+  if (m_window.coreMode() == Mode::Client && core.isStarted() && !connected && !m_answered.isActive()) {
+    target.identity = deskskim::peer::desktopIdentity(QByteArray::fromHex(pairedController().toLatin1()));
+    for (const auto &address : deskskim::discovery::serverAddresses())
+      target.addresses.append(deskskim::discovery::endpoint(address).host);
+    target.port = static_cast<quint16>(deskskim::discovery::chosenController().port);
+  }
+  m_recovery->update(target);
+}
+
+// Lets the core try this address before the one in the settings, or only the latter again.
+void ProductView::useFoundAddress(const QString &address)
+{
+  m_chosenRefused = false;
+  if (address.isEmpty()) {
+    deskskim::discovery::clearFoundAddress();
+  } else {
+    const auto chosen = Settings::value(Settings::Client::RemoteHost).toString().section(u',', 0, 0).trimmed();
+    const auto port = deskskim::discovery::endpoint(chosen).port;
+    deskskim::discovery::setFoundAddress({port > 0 ? address + u':' + QString::number(port) : address, pairedController()});
+  }
+  if (!m_window.m_coreProcess.isStarted())
+    return;
+  m_switching.setRemainingTime(kLongestRestart);
+  m_switchAddress();
+}
+
+// The core reached somebody else than the paired controller. False when the user has to know.
+bool ProductView::refuseFoundController()
+{
+  // Still from the core that is being replaced.
+  if (!m_switching.hasExpired())
+    return true;
+  const auto found = deskskim::discovery::foundAddress().address;
+  if (found.isEmpty())
+    return false;
+  if (deskskim::discovery::endpoint(found).host != m_window.m_coreProcess.triedController()) {
+    // At the chosen address. The core goes on to the found one, so ask only when that did not help.
+    return !std::exchange(m_chosenRefused, true);
+  }
+  m_recovery->refused();
+  useFoundAddress({});
+  return true;
+}
+
+// The user paired with this one at the address in the settings, whoever was there before.
+void ProductView::choseController(const QString &fingerprint)
+{
+  deskskim::discovery::clearFoundAddress();
+  rememberController(fingerprint);
+}
+
+void ProductView::rememberController(const QString &fingerprint)
+{
+  Settings::setValue(kControllerIdentity,
+                     QVariantMap{{"host", Settings::value(Settings::Client::RemoteHost)}, {"fingerprint", fingerprint}});
+}
+
+// The core reached a trusted controller. It may still refuse the session, for example because of the name.
+void ProductView::reachedController(const QString &fingerprint, const QString &address)
+{
+  using namespace deskskim::discovery;
+  const auto host = Settings::value(Settings::Client::RemoteHost).toString();
+  const auto known = Settings::value(kControllerIdentity).toMap();
+  const auto before = pairedController();
+  m_chosenRefused = false;
+  if (const auto found = foundAddress(); !found.address.isEmpty() && address == endpoint(found.address).host) {
+    // Another controller that this computer is paired with was not asked for either. The core left it already.
+    if (fingerprint != found.fingerprint) {
+      refuseFoundController();
+      return;
+    }
+    if (host.contains(u',') || QHostAddress(endpoint(host).host).isNull()) {
+      // A name stays, it works again as soon as the network knows its new address. So does a list of addresses.
+      setFoundAddress({found.address, fingerprint, true});
+    } else {
+      m_window.setProductAddress(found.address);
+      auto paired = Settings::value(kPairedHosts).toMap();
+      if (paired.contains(fingerprint)) {
+        paired.insert(fingerprint, found.address);
+        Settings::setValue(kPairedHosts, paired);
+      }
+      if (auto shown = Settings::value(kKnownHost).toMap(); shown.value("address").toString() == host) {
+        shown.insert("address", found.address);
+        Settings::setValue(kKnownHost, shown);
+      }
+      clearFoundAddress();
+    }
+  } else if (fingerprint != before && known.value("host").toString() == host &&
+             known.value("fingerprint").toString() == before) {
+    // Its address or name went to another paired controller. This one may be used as always, but the user chose the other.
+    if (!found.confirmed)
+      clearFoundAddress();
+    m_answered.start();
+    return;
+  } else if (!found.confirmed || fingerprint != found.fingerprint) {
+    clearFoundAddress();
+  }
+  rememberController(fingerprint);
+  Settings::save();
+  m_answered.start();
+  refresh();
+}
+
+void ProductView::rememberCoreSettings()
+{
   m_coreSettings = pref::coreSettings();
+  m_corePointerSpeeds = Settings::value(pref::kPointerSpeeds).toMap();
+  m_coreSoundStick = soundStick();
 }
 
 void ProductView::buildServerSettings(QWidget *page)
@@ -2995,6 +3767,12 @@ void ProductView::buildScrolling(QWidget *page)
     Settings::setValue(Settings::Client::InvertXScroll, invert);
     saveSettings();
   });
+  m_smoothScrolling = settingSwitch(settingsLine(scrolling), tr("平滑滚动"),
+                                    tr("用主控的滚轮时，页面连续滚动。不要和 LinearMouse 的平滑滚动同时打开。"));
+  connectSettingSwitch(m_smoothScrolling, pref::kSmoothScrolling);
+#ifndef Q_OS_MACOS
+  m_smoothScrolling->parentWidget()->hide();
+#endif
   m_scrollSpeed = settingChoice(scrolling, tr("滚动速度"));
   for (const double speed : kScrollSpeeds)
     m_scrollSpeed->addItem(QString::number(speed, 'f', 1), speed);
@@ -3149,7 +3927,7 @@ void ProductView::editRole()
 {
   const bool host = m_window.coreMode() == Mode::Server;
   const auto peer = m_connectedHost.isEmpty() ? tr("主控") : m_connectedHost;
-  Sheet dialog(this, tr("更换角色"), tr("更换角色？"));
+  Sheet dialog(this, tr("更换角色？"), tr("更换角色？"));
   dialog.setObjectName(QStringLiteral("changeRole"));
   dialog.body->addWidget(text((host ? tr("改成被控后，这台电脑会停止共享，已连接的设备会断开。")
                                     : tr("改成主控后，会断开与 %1 的连接。").arg(peer)) +
@@ -3181,6 +3959,7 @@ bool ProductView::openExtensions()
                           pref::kAllowIme, pref::kAllowVoice})
     Settings::setValue(key, false);
   Settings::setValue(pref::kAudioOutput, QStringLiteral(""));
+  Settings::setValue(deskskim::kReturnAudio, false);
   Settings::setValue(Settings::Security::ExtensionChannel, true);
   const QSignalBlocker blocked(m_window.m_actionExtensionChannel);
   m_window.m_actionExtensionChannel->setChecked(true);
@@ -3286,6 +4065,9 @@ void ProductView::buildPermissions(QWidget *page)
     }
     refresh();
   });
+  // Phones have nothing to do with paired computers, so this works whatever is allowed here.
+  m_encryptPhone = settingSwitch(settingsLine(incoming), tr("加密手机传输"), tr("手机连接时会先提示不安全，需要手动继续。"));
+  connectSettingSwitch(m_encryptPhone, pref::kEncryptPhone);
   m_receiveLinks = settingSwitch(settingsLine(incoming), tr("打开对方发来的网页链接"), tr("用本机默认浏览器打开。"));
   connectSwitch(m_receiveLinks, [this](bool enabled) {
     saveSharingPolicy(this, [enabled](QJsonObject &policy) { policy["receiveLinks"] = enabled; });
@@ -3337,6 +4119,8 @@ void ProductView::refreshPermissions(bool host)
   describe(m_receiveFiles, tr("保存到「%1」。").arg(PeerPanel::receiveDirectoryLabel(policy)));
   m_receiveLinks->setChecked(extensions && deskskim::peer::receivesLinks(policy));
   m_receiveLinks->setEnabled(encrypted);
+  m_encryptPhone->setChecked(Settings::value(pref::kEncryptPhone).toBool());
+  m_encryptPhone->setEnabled(Settings::isWritable());
 
   m_clientPermissions->setVisible(!host);
   m_clientPermissions->setEnabled(encrypted);
@@ -3359,7 +4143,7 @@ void ProductView::refreshSettings(bool host)
   for (auto *control : std::initializer_list<QWidget *>{
            m_launchAtLogin, m_startWithApp, m_closeBehavior, m_preventSleep, m_language, m_appearance,
            m_edgeSwitch, m_switchDelay, m_switchDoubleTap, m_screenLock, m_relativeMouse, m_invertScroll,
-           m_scrollSpeed, m_keyboardLayout, m_detailedLog, m_startInTray})
+           m_smoothScrolling, m_scrollSpeed, m_keyboardLayout, m_detailedLog, m_startInTray})
     control->setEnabled(writable);
 
   const bool atLogin = pref::launchesAtLogin();
@@ -3397,6 +4181,7 @@ void ProductView::refreshSettings(bool host)
   m_relativeMouse->setChecked(Settings::value(Settings::Server::RelativeMouseMoves).toBool());
 
   m_invertScroll->setChecked(Settings::value(Settings::Client::InvertYScroll).toBool());
+  m_smoothScrolling->setChecked(pref::smoothScrollingEnabled());
   if (!m_scrollSpeed->view()->isVisible()) {
     const auto stored = Settings::value(Settings::Client::YScrollScale);
     const auto speed = stored.toDouble();
@@ -3427,14 +4212,16 @@ void ProductView::refreshSettings(bool host)
 void ProductView::refreshReconnect(int devices)
 {
   const auto current = pref::coreSettings();
-  const bool pending = m_window.m_coreProcess.isStarted() && current != m_coreSettings;
+  const bool speedsApplied = applyPointerSpeeds();
+  const bool applied = applySoundStick() && speedsApplied;
+  const bool pending = m_window.m_coreProcess.isStarted() && (current != m_coreSettings || !applied);
   m_reconnect->setVisible(pending);
   if (!pending)
     return;
   const QStringList permissions{Settings::Security::ExtensionChannel, Settings::Security::ClipboardChannel,
                                 Settings::Server::EnableClipboard,    pref::kAllowCapture,
                                 pref::kAllowLock,                     pref::kAllowIme,
-                                pref::kAllowVoice};
+                                pref::kAllowVoice,                    deskskim::kReturnAudio};
   const bool revoked = std::ranges::any_of(permissions, [&](const QString &key) {
     return m_coreSettings.value(key) == QStringLiteral("true") && current.value(key) != QStringLiteral("true");
   });
@@ -3538,6 +4325,8 @@ bool ProductView::editShortcutRule(HotkeyList &rules, qsizetype hotkey, qsizetyp
   const auto previous = adding ? Action{} : std::as_const(rules).at(hotkey).actions().at(index);
   quint32 virtualKey = 0;
   Qt::KeyboardModifiers modifiers;
+  bool files = false;
+  bool ordinary = true;
   KeySequence sent;
 
   Sheet dialog(this, adding ? tr("添加规则") : tr("更改规则"));
@@ -3560,22 +4349,26 @@ bool ProductView::editShortcutRule(HotkeyList &rules, qsizetype hotkey, qsizetyp
   QPushButton *save = nullptr;
   const auto validate = [&] {
     QString message;
-    if (!candidate.valid())
+    if (!ordinary)
+      message = symbolKeys();
+    else if (!candidate.valid())
       message = adding && std::as_const(candidate).sequence().isEmpty() ? QString{} : unusableKeys();
-    else if (std::ranges::any_of(rules, [&](const Hotkey &entry) {
-               return entry.keySequence().sameTrigger(candidate) && !entry.keySequence().sameTrigger(original);
+    else if (files || std::ranges::any_of(rules, [&](const Hotkey &entry) {
+               return sameKeys(entry.keySequence(), candidate) && !sameKeys(entry.keySequence(), original);
              }))
       message = tr("这个组合键已用于其他操作。");
-    else if (virtualKey && !candidate.sameTrigger(original) && !systemShortcutAvailable(virtualKey, modifiers))
+    else if (virtualKey && !sameKeys(candidate, original) && !systemShortcutAvailable(virtualKey, modifiers))
       message = tr("此组合键已被系统或其他应用占用。");
     feedback->setText(message);
     save->setEnabled(candidate.valid() && message.isEmpty() && (choice->currentIndex() != sendKeys || sent.valid()));
   };
   const auto prompt = tr("直接按下新的组合键");
   auto *recorder = new ShortcutRecorder(&dialog, [&](const QKeyEvent &event, QLineEdit &field) {
-    candidate = recordedSequence(event);
+    candidate = recordedSequence(event.keyCombination());
     virtualKey = event.nativeVirtualKey();
     modifiers = event.modifiers();
+    files = opensFiles(candidate);
+    ordinary = ordinaryKey(event.keyCombination());
     field.setText(candidate.valid() ? shortcutText(candidate) : QString());
     validate();
   });
@@ -3584,7 +4377,7 @@ bool ProductView::editShortcutRule(HotkeyList &rules, qsizetype hotkey, qsizetyp
   recorder->setPlaceholderText(prompt);
   recorder->setText(shortcutText(candidate));
   auto *output = new ShortcutRecorder(&dialog, [&](const QKeyEvent &event, QLineEdit &field) {
-    sent = recordedSequence(event);
+    sent = recordedSequence(event.keyCombination());
     field.setText(sent.valid() ? shortcutText(sent) : QString());
     validate();
   });
@@ -3620,7 +4413,7 @@ bool ProductView::editShortcutRule(HotkeyList &rules, qsizetype hotkey, qsizetyp
       action = previous;
     else
       action.setActiveOnRelease(previous.activeOnRelease());
-    if (candidate.sameTrigger(original)) {
+    if (sameKeys(candidate, original)) {
       rules[hotkey].actionAt(int(index)) = action;
       return true;
     }
@@ -3761,6 +4554,8 @@ void ProductView::applyLayout()
 
 void ProductView::refresh()
 {
+  lookForController();
+  updateSearch();
   const auto mode = m_window.coreMode();
   const bool host = mode == Mode::Server;
   const bool client = mode == Mode::Client;
@@ -3785,11 +4580,7 @@ void ProductView::refresh()
     service = connected == deskflow::core::ConnectionState::Listening ||
               connected == deskflow::core::ConnectionState::Connected ? tr("共享运行中") : tr("正在开始共享");
   m_toggle->setText(client ? (started ? tr("断开连接") : tr("连接")) : (started ? tr("停止共享") : tr("开始共享")));
-  if (const auto style = started ? QString{} : QStringLiteral("primary"); m_toggle->objectName() != style) {
-    m_toggle->setObjectName(style);
-    m_toggle->style()->unpolish(m_toggle);
-    m_toggle->style()->polish(m_toggle);
-  }
+  setPrimary(m_toggle, !started);
   m_toggle->setEnabled(!busy && (started || !client || !m_address->text().trimmed().isEmpty()));
   m_hostPanel->setVisible(!client);
   m_hostPanel->setEnabled(host);
@@ -3808,6 +4599,8 @@ void ProductView::refresh()
   m_navigation[Permissions]->setVisible(host || client);
   m_sender->setVisible(host);
   m_receiver->setVisible(client);
+  m_returned->setVisible(host);
+  m_returning->setVisible(client);
   const auto home = client ? tr("连接") : tr("设备");
   m_navigation[Devices]->setProperty("title", home);
   m_navigation[Devices]->setAccessibleName(home);
@@ -3827,10 +4620,11 @@ void ProductView::refresh()
   const auto address = Settings::value(Settings::Client::RemoteHost).toString();
   if (client) {
     const bool live = started && connected == deskflow::core::ConnectionState::Connected;
-    const auto state = live ? QStringLiteral("connected") : QStringLiteral("disconnected");
-    if (m_clientState != state && (live || !m_clientState.isEmpty()))
+    // The first attempt has no connection to lose.
+    const auto state = live ? QStringLiteral("connected") : m_clientState.isEmpty() ? QString{} : QStringLiteral("disconnected");
+    if (m_clientState != state)
       recordEvent(state, address);
-    m_clientState = state;
+    m_clientState = started ? state : QString{};
     learnController(live, address);
     if (live) service = tr("已连接到 %1").arg(m_connectedHost);
     else if (started && m_clientState == QStringLiteral("disconnected"))
@@ -4047,12 +4841,22 @@ void ProductView::refreshConnection(bool connected, bool started)
                        started ? tr("正在连接 %1").arg(host) : tr("还没有连接主控"));
   m_homeDescription->setText(connected ? tr("把鼠标移过屏幕边缘，就能回到主控。") :
                              started ? tr("正在自动重试。请确认主控已开机，并且正在共享。") :
-                                       tr("输入主控「添加设备」里显示的地址。"));
-  static_cast<ConnectionView *>(m_connection)->show(host, m_connectedSystem, m_window.m_serverConfig.getServerName(),
-                                                    connected, m_pointerHere);
+                             !m_found.isEmpty() ? tr("选一台主控，再核对两台电脑上的配对码。") :
+                             m_finder->isSearching() ? tr("等它出现在列表里，或者直接填地址。") :
+                                                       tr("再找一次，或者直接填地址。"));
+  m_connection->setVisible(connected);
+  if (connected)
+    static_cast<ConnectionView *>(m_connection)->show(host, m_connectedSystem, m_window.m_serverConfig.getServerName(),
+                                                      m_pointerHere);
+  m_foundPanel->setVisible(!connected);
+  refreshFoundControllers(started);
+  m_addressNote->setText(connected ? tr("更换地址后，需要在两台电脑上重新核对配对码。")
+                                   : tr("列表里没有时，填主控「添加设备」里显示的地址。"));
+  // Some fonts need more than the design has.
+  m_address->setFixedWidth(std::max(167, m_address->fontMetrics().horizontalAdvance(m_address->placeholderText()) + 28));
   m_changeAddress->setText(connected ? tr("更换") : tr("连接"));
   m_changeAddress->setEnabled(!m_address->text().trimmed().isEmpty());
-  m_permissionsTitle->setText(tr("%1 可以在这台电脑上做什么").arg(host.isEmpty() ? tr("主控") : host));
+  m_permissionsTitle->setText(host.isEmpty() ? tr("主控可以在这台电脑上做什么") : tr("%1 可以在这台电脑上做什么").arg(host));
 
   const bool extensions = pref::encrypted(Mode::Client) && pref::extensionPermission(Mode::Client);
   const bool clipboard = extensions && Settings::value(Settings::Security::ClipboardChannel).toBool();
@@ -4133,6 +4937,8 @@ void ProductView::refreshDevice()
   m_deviceState->setToolTip(self ? QString{} : device.address);
 
   arrangeCapabilities(self);
+  const bool windows = system.startsWith(QStringLiteral("Windows"));
+  refreshSoundStick(self ? QString{} : name, device, windows);
   if (self) {
     m_capabilities[Pointer].show(true, tr("来自这台电脑"));
     const bool microphone = microphoneEnabled(m_state.microphoneMode());
@@ -4163,9 +4969,50 @@ void ProductView::refreshDevice()
   m_capabilities[Microphone].show(device.receivingAudio || device.microphone,
                                   device.audioSuspended ? tr("接收已暂停，检查那台电脑的录音设备。") :
                                   device.receivingAudio || device.microphone ? tr("可以接收") :
-                                  local ? tr("未选择虚拟麦克风。在 %1 的「设置 → 麦克风」中设置。").arg(name) :
-                                          tr("本机未共享麦克风。在「设置 → 麦克风」中打开。"));
+                                  local ? tr("未选择虚拟麦克风。在 %1 的「设置 → 声音」中设置。").arg(name) :
+                                          tr("本机未共享麦克风。在「设置 → 声音」中打开。"));
+  const auto [problem, broken] = returnedText();
+  m_capabilities[Sound].show(device.sharesSound && !broken,
+                             device.sharesSound && broken ? problem :
+                             device.sharesSound && soundStick() == name ? tr("一直在这里播放") :
+                             device.playingSound ? tr("正在这里播放") :
+                             device.sharesSound ? tr("已开启，鼠标移过去时在这里播放") :
+                             !returnedCanPlay() ? tr("这台主控还不能播放") :
+                             windows ? tr("还不支持 Windows 被控") :
+                             local ? tr("未开启。在 %1 的「设置 → 声音」中开启或查看原因。").arg(name) :
+                                     tr("本机未允许播放。在「设置 → 声音」中允许。"));
   m_capabilities[Lock].show(device.lock, device.lock ? tr("随「锁定全部设备」一起锁") : missing(local, tr("权限")));
+}
+
+// The name is empty for the controller itself.
+void ProductView::refreshSoundStick(const QString &name, const WorkbenchDevice &device, bool windows)
+{
+  // The list of capabilities already says so on a controller that cannot play anything.
+  m_soundStickLine->setVisible(!name.isEmpty() && returnedCanPlay());
+  const auto stick = soundStick();
+  const bool chosen = !name.isEmpty() && stick == name;
+  m_soundStick->setProperty("device", name);
+  m_soundStick->setChecked(chosen);
+  m_soundStick->setEnabled(Settings::isWritable() && (chosen || device.sharesSound));
+  m_soundStickMark->setPixmap(pref::glyphPixmap(chosen ? pref::glyph::playing : pref::glyph::speaker,
+                                                pref::themeColor(chosen ? u"accent" : u"soft"), 20));
+  const auto [problem, broken] = returnedText();
+  const auto state = [&]() -> std::pair<QString, bool> {
+    if (!device.input)
+      return {chosen ? tr("等待 %1 连接，连上后自动继续播放。").arg(name) : tr("%1 连接后可以打开。").arg(name), false};
+    if (!device.sharesSound) {
+      if (windows) return {tr("还不支持 Windows 被控。"), chosen};
+      if (!pref::extensionPermission(Mode::Server)) return {tr("本机未允许播放。在「设置 → 声音」中允许。"), chosen};
+      return {tr("先在 %1 的「设置 → 声音」里打开「在主控播放这台电脑的声音」。").arg(name), chosen};
+    }
+    if (chosen)
+      return broken ? std::pair{problem, true} :
+                      std::pair{tr("不管鼠标在哪台电脑，都在这里播放 %1 的声音。%1 自己的扬声器不响。").arg(name), false};
+    if (!stick.isEmpty())
+      return {tr("现在是 %1。打开后换成 %2，%1 恢复为鼠标移过去时播放。").arg(stick, name), false};
+    return {tr("打开后，不管鼠标在哪台电脑，都在这里播放 %1 的声音。现在只在鼠标移过去时播放。").arg(name), false};
+  }();
+  showState(m_soundStickText, state);
 }
 
 void ProductView::applyTheme()
@@ -4432,9 +5279,9 @@ void ProductView::refreshAudio(bool host)
       m_audioInstallStatus.clear();
       m_audioOutputStatus->setText(!pref::encrypted(Mode::Client) ? tr("需要先恢复加密。") :
 #ifdef Q_OS_LINUX
-          tr("连接主控后自动创建，主控的声音会送到这里。"));
+          tr("连接主控后自动创建，主控的麦克风声音会送到这里。"));
 #else
-          tr("%1 已安装。主控的声音会送到这里。").arg(virtualMicrophoneLabel));
+          tr("%1 已安装。主控的麦克风声音会送到这里。").arg(virtualMicrophoneLabel));
 #endif
     } else {
       m_audioOutputStatus->setText(m_audioInstallStatus.isEmpty()
@@ -4448,6 +5295,7 @@ void ProductView::refreshAudio(bool host)
     }
   }
 #endif
+  refreshReturnAudio();
   const bool receiving = client && receivedLevel() >= 0;
   m_microphoneMeter->setVisible(receiving);
   if (client) {
@@ -4607,6 +5455,8 @@ QString ProductView::eventDescription(const QJsonObject &event, const QHash<QStr
   else if (type == "audioMode/follow") message = tr("麦克风跟随控制焦点");
   else if (type == "audioMode/fixed") message = device.isEmpty() ? tr("麦克风已固定目标") : tr("麦克风已固定到 %1").arg(device);
   else if (type == "audioMode/off") message = tr("麦克风共享已关闭");
+  else if (type == "soundStick/on") message = tr("%1 已开启 Sound Stick").arg(device);
+  else if (type == "soundStick/off") message = tr("%1 已关闭 Sound Stick").arg(device);
   else if (type == "paired") message = device.isEmpty() ? tr("已批准配对") : tr("已与 %1 配对").arg(device);
   else if (type == "revoked") message = device.isEmpty() ? tr("已撤销配对") : tr("已撤销 %1 的配对").arg(device);
   else if (type == "layout") message = tr("布局已保存");

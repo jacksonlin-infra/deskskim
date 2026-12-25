@@ -56,6 +56,8 @@ STYLE = """
 .deskskim-product button.primary { background: @accent; color: @accent-ink; border-color: @accent; font-weight: 600; }
 .deskskim-product button.primary:hover { background: @accent-strong; }
 .deskskim-product button.primary:disabled { background: @panel; color: @disabled; border-color: @line; }
+.deskskim-product menubutton.primary > button { background: @accent; color: @accent-ink; border-color: @accent; font-weight: 600; }
+.deskskim-product menubutton.primary > button:hover { background: @accent-strong; }
 .deskskim-product button.danger { color: @bad; }
 .deskskim-product button.danger:disabled { color: @disabled; }
 .deskskim-product button.text-link { background: transparent; color: @accent; border-color: transparent; padding: 5px 7px; }
@@ -86,8 +88,8 @@ STYLE = """
 .deskskim-product .dot.warn { background: @warn; }
 
 .deskskim-product .card { background: @panel; border: 1px solid @line; border-radius: 9px; }
-.deskskim-product .line { padding: 12px 16px; min-height: 32px; }
-.deskskim-product .line:not(:first-child) { border-top: 1px solid @line; }
+.deskskim-product .line, .deskskim-product .transfer { padding: 12px 16px; min-height: 32px; }
+.deskskim-product .line:not(:first-child), .deskskim-product .transfer.below { border-top: 1px solid @line; }
 .deskskim-product .event { padding: 0 15px; min-height: 36px; }
 .deskskim-product .event:not(:first-child) { border-top: 1px solid @line; }
 .deskskim-product .permission-grid { padding: 15px 16px; }
@@ -102,10 +104,15 @@ STYLE = """
   background: @fill; border-radius: 8px; padding: 12px 0; font-family: monospace; font-size: 22px;
   font-weight: 600; letter-spacing: 2px;
 }
-.deskskim-product .sheet { padding: 22px; }
+.deskskim-product .sheet { background: @panel; padding: 22px; }
+.deskskim-product .info-box { background: @fill; border-radius: 8px; padding: 12px 14px; }
+.deskskim-product .address { font-size: 21px; font-weight: 600; }
+.deskskim-product .drop-zone { background: @fill; border: 1px dashed @line-strong; border-radius: 9px; }
+.deskskim-product .drop-zone.drop-ready { background: @accent-wash; border: 1px solid @accent; }
 .deskskim-product .log { background: @panel; border: 1px solid @line-strong; border-radius: 6px; padding: 10px; }
 
 .deskskim-product .file-card { background: @panel; border: 1px solid @line-strong; border-radius: 9px; padding: 13px; }
+.deskskim-product .file-card > box > label { line-height: 20px; }
 .deskskim-product .file-card.unavailable { border-style: dashed; }
 .deskskim-product .file-card.drop-ready { background: @accent-wash; border-color: @accent; }
 .deskskim-product flowboxchild { padding: 0; border-radius: 9px; background: none; }
@@ -180,6 +187,8 @@ GLYPHS = {
     "settings": "M3 6h7M14 6h3M3 14h3M10 14h7" + _circle(12, 6, 2) + _circle(8, 14, 2),
     "yes": "m4.5 10.5 3.5 3.5 7.5-8",
     "no": _circle(10, 10, 6.5) + "M5.5 14.5l9-9",
+    "fold": "m5 7.5 5 5 5-5",
+    "unfold": "m5 12.5 5-5 5 5",
 }
 
 

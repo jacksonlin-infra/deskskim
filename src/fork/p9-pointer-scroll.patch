@@ -1,0 +1,323 @@
+diff --git a/src/lib/deskflow/Computer.cpp b/src/lib/deskflow/Computer.cpp
+index 3485781..70d0969 100644
+--- a/src/lib/deskflow/Computer.cpp
++++ b/src/lib/deskflow/Computer.cpp
+@@ -447,7 +447,7 @@ void Computer::enterPrimary() const
+ 
+ void Computer::enterSecondary(KeyModifierMask) const
+ {
+-  // do nothing
++  m_computer->resetScrollRemainder();
+ }
+ 
+ void Computer::leavePrimary()
+diff --git a/src/lib/deskflow/ISecondaryComputer.h b/src/lib/deskflow/ISecondaryComputer.h
+index 3d3d867..c77870e 100644
+--- a/src/lib/deskflow/ISecondaryComputer.h
++++ b/src/lib/deskflow/ISecondaryComputer.h
+@@ -11,6 +11,7 @@
+ #include "common/Coordinate.h"
+ #include "common/Settings.h"
+ #include "deskflow/MouseTypes.h"
++#include "scroll/remainder.h"
+ 
+ //! Secondary comptuer interface
+ /*!
+@@ -58,16 +59,22 @@ public:
+   virtual void fakeMouseWheel(ScrollDelta delta) const = 0;
+ 
+   /**
+-   * @brief Applies any scroll modfifers to the provided delta, This should only be done inside the subclasses
+-   * fakeMouseWheel impl
+-   * @param delta a ScrollDelta to be modified
+-   * @return the delta with inversion and scale applied
++   * @brief Applies scroll settings and retains fractional platform units between events.
++   * @param delta the raw scroll delta
++   * @param unit the number of platform units per raw unit
++   * @return whole platform units for each axis
+    */
+-  ScrollDelta applyScrollModifier(ScrollDelta delta) const
++  ScrollDelta applyScrollModifier(ScrollDelta delta, double unit = 1.0) const
+   {
+-    delta.y = static_cast<int32_t>(m_invertYScroll ? delta.y * -m_yScrollScale : delta.y * m_yScrollScale);
+-    delta.x = static_cast<int32_t>(m_invertXScroll ? delta.x * -m_xScrollScale : delta.x * m_xScrollScale);
+-    return delta;
++    const double xScale = m_invertXScroll ? -m_xScrollScale : m_xScrollScale;
++    const double yScale = m_invertYScroll ? -m_yScrollScale : m_yScrollScale;
++    return {m_xScrollRemainder.add(delta.x * xScale * unit), m_yScrollRemainder.add(delta.y * yScale * unit)};
++  }
++
++  void resetScrollRemainder() const
++  {
++    m_xScrollRemainder.reset();
++    m_yScrollRemainder.reset();
+   }
+ 
+ private:
+@@ -94,5 +101,8 @@ private:
+    * It is used in the applyScrollModifier method
+    */
+   double m_xScrollScale = 1.0;
++
++  mutable deskskim::scroll::Remainder m_xScrollRemainder{true};
++  mutable deskskim::scroll::Remainder m_yScrollRemainder{true};
+   //@}
+ };
+diff --git a/src/lib/deskflow/ServerApp.cpp b/src/lib/deskflow/ServerApp.cpp
+index 2270012..51d5a67 100644
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -19,6 +19,7 @@
+ #include "deskflow/DisplayException.h"
+ #include "deskflow/ProtocolTypes.h"
+ #include "deskflow/ipc/CoreIpc.h"
++#include "gui/product/ProductSettings.h"
+ #include "net/SocketException.h"
+ #include "net/SocketMultiplexer.h"
+ #include "net/TCPSocketFactory.h"
+@@ -117,7 +118,8 @@ void ServerApp::requestWorkbenchAction(const QString &action)
+ {
+   const bool audioChoice = action.size() <= 1024 && (action.startsWith("source:") || action.startsWith("fixed:"));
+   if (!audioChoice && action != "returnPrimary" && action != "follow" && action != "fixed" && action != "pause" &&
+-      action != "off" && action != "mouseShakeOn" && action != "mouseShakeOff" && action != "recheckTrust")
++      action != "off" && action != "mouseShakeOn" && action != "mouseShakeOff" && action != "recheckTrust" &&
++      !deskskim::product::parsePointerSpeedAction(action))
+     return;
+   auto *events = getEvents();
+   events->addEvent(Event(EventTypes::ServerAppWorkbenchAction, events->getSystemTarget(), new GuiActionRequest(action)));
+@@ -667,6 +669,8 @@ int ServerApp::mainLoop()
+       m_server->closeUntrustedClients();
+     else if (action == "mouseShakeOn" || action == "mouseShakeOff")
+       m_server->setCursorShakeEnabled(action == "mouseShakeOn");
++    else if (const auto speed = deskskim::product::parsePointerSpeedAction(action))
++      m_server->setPointerSpeed(speed->first.toStdString(), speed->second);
+     else if (action == "follow")
+       m_server->setMicrophoneMode(Mode::Follow);
+     else if (action == "fixed")
+diff --git a/src/lib/platform/EiComputer.cpp b/src/lib/platform/EiComputer.cpp
+index e099518..014a12f 100644
+--- a/src/lib/platform/EiComputer.cpp
++++ b/src/lib/platform/EiComputer.cpp
+@@ -375,12 +375,17 @@ void EiComputer::fakeMouseWheel(ScrollDelta delta) const
+   if (!m_eiPointer)
+     return;
+ 
+-  delta = applyScrollModifier(delta);
++  // Mutter divides each discrete event by one wheel step and drops the rest,
++  // so keep the small deltas until they make a whole step.
++  delta = applyScrollModifier(delta, 1.0 / s_scrollDelta);
++  if (delta.x == 0 && delta.y == 0)
++    return;
++
+   // libei and deskflow seem to use opposite directions, so we have
+   // to send EI the opposite of the value received if we want to remain
+   // compatible with other platforms (including X11).
+   ensureEmulating();
+-  ei_device_scroll_discrete(m_eiPointer, -delta.x, -delta.y);
++  ei_device_scroll_discrete(m_eiPointer, -delta.x * s_scrollDelta, -delta.y * s_scrollDelta);
+   ei_device_frame(m_eiPointer, ei_now(m_ei));
+ }
+ 
+diff --git a/src/lib/platform/MSWindowsComputer.cpp b/src/lib/platform/MSWindowsComputer.cpp
+index d9dc2f1..5aa9664 100644
+--- a/src/lib/platform/MSWindowsComputer.cpp
++++ b/src/lib/platform/MSWindowsComputer.cpp
+@@ -723,6 +723,8 @@ void MSWindowsComputer::fakeMouseRelativeMove(int32_t dx, int32_t dy) const
+ void MSWindowsComputer::fakeMouseWheel(ScrollDelta delta) const
+ {
+   delta = applyScrollModifier(delta);
++  if (delta.x == 0 && delta.y == 0)
++    return;
+   m_desks->fakeMouseWheel(delta.x, delta.y);
+ }
+ 
+diff --git a/src/lib/platform/OSXComputer.mm b/src/lib/platform/OSXComputer.mm
+index 88bc0e0..40ac598 100644
+--- a/src/lib/platform/OSXComputer.mm
++++ b/src/lib/platform/OSXComputer.mm
+@@ -624,12 +624,9 @@ void OSXComputer::fakeMouseRelativeMove(int32_t dx, int32_t dy) const
+ 
+ void OSXComputer::fakeMouseWheel(ScrollDelta delta) const
+ {
++  // One wheel step is three macOS scroll lines.
++  delta = applyScrollModifier(delta, 3.0 / s_scrollDelta);
+   if (delta.x != 0 || delta.y != 0) {
+-    // use server's acceleration with a little boost since other platforms
+-    // take one wheel step as a larger step than the mac does.
+-    delta = applyScrollModifier(
+-        {static_cast<int32_t>(3.0 * delta.x / s_scrollDelta), static_cast<int32_t>(3.0 * delta.y / s_scrollDelta)}
+-    );
+     // create a scroll event, post it and release it.  not sure if kCGScrollEventUnitLine
+     // is the right choice here over kCGScrollEventUnitPixel
+     CGEventRef scrollEvent = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 2, delta.y, delta.x);
+diff --git a/src/lib/platform/XWindowsComputer.cpp b/src/lib/platform/XWindowsComputer.cpp
+index 6651451..549dc39 100644
+--- a/src/lib/platform/XWindowsComputer.cpp
++++ b/src/lib/platform/XWindowsComputer.cpp
+@@ -793,39 +793,29 @@ void XWindowsComputer::fakeMouseRelativeMove(int32_t dx, int32_t dy) const
+ 
+ void XWindowsComputer::fakeMouseWheel(ScrollDelta delta) const
+ {
+-  if (delta.y == 0 && delta.x == 0) {
++  delta = applyScrollModifier(delta, 1.0 / s_scrollDelta);
++  if (delta.x == 0 && delta.y == 0)
+     return;
+-  }
+-  delta = applyScrollModifier(delta);
+-  bool isYScroll = delta.y != 0;
+-  int32_t axisDelta = delta.y == 0 ? delta.x : delta.y;
+-
+-  ButtonID btn = kButtonNone;
+-  if (isYScroll) {
+-    btn = axisDelta >= 0 ? kX11ScrollWheelUp : kX11ScrollWheelDown;
+-  } else {
+-    btn = axisDelta >= 0 ? kX11ScrollWheelLeft : kX11ScrollWheelRight;
+-  }
+-  const unsigned int button = mapButtonToX(btn);
+-
+-  // If the XServer does not support the Y scroll send PageUp/PageDown keystrokes instead.
+-  if (const KeyCode keycode = XKeysymToKeycode(m_display, delta.y >= 0 ? XK_Page_Up : XK_Page_Down);
+-      button == 0 && isYScroll && keycode != 0) {
+-    XTestFakeKeyEvent(m_display, keycode, True, CurrentTime);
+-    XTestFakeKeyEvent(m_display, keycode, False, CurrentTime);
+-    return;
+-  }
+ 
+-  // now use absolute value of delta
+-  if (axisDelta < 0) {
+-    axisDelta = -axisDelta;
++  const auto click = [this](unsigned int button, int32_t count) {
++    for (auto steps = std::abs(int64_t{count}); steps > 0; --steps) {
++      XTestFakeButtonEvent(m_display, button, True, CurrentTime);
++      XTestFakeButtonEvent(m_display, button, False, CurrentTime);
++    }
++  };
++
++  if (delta.y != 0) {
++    if (const auto button = mapButtonToX(delta.y > 0 ? kX11ScrollWheelUp : kX11ScrollWheelDown)) {
++      click(button, delta.y);
++    } else if (const auto keycode = XKeysymToKeycode(m_display, delta.y > 0 ? XK_Page_Up : XK_Page_Down)) {
++      // Fall back to one page key when the vertical wheel button is unavailable.
++      XTestFakeKeyEvent(m_display, keycode, True, CurrentTime);
++      XTestFakeKeyEvent(m_display, keycode, False, CurrentTime);
++    }
+   }
+-
+-  // send as many clicks as necessary
+-  while (axisDelta > 0) {
+-    XTestFakeButtonEvent(m_display, button, True, CurrentTime);
+-    XTestFakeButtonEvent(m_display, button, False, CurrentTime);
+-    axisDelta -= s_scrollDelta;
++  if (delta.x != 0) {
++    if (const auto button = mapButtonToX(delta.x > 0 ? kX11ScrollWheelLeft : kX11ScrollWheelRight))
++      click(button, delta.x);
+   }
+   XFlush(m_display);
+ }
+diff --git a/src/lib/server/Server.cpp b/src/lib/server/Server.cpp
+index ce7bbba..058f365 100644
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -42,6 +42,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <ctime>
++#include <tuple>
+ 
+ using namespace deskflow::server;
+ 
+@@ -65,6 +66,11 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
+   assert(config.isComputer(primaryClient->getName()));
+   assert(m_computer != nullptr);
+ 
++  const auto pointerSpeeds = Settings::value(deskskim::product::kPointerSpeeds).toMap();
++  for (auto speed = pointerSpeeds.cbegin(); speed != pointerSpeeds.cend(); ++speed)
++    m_pointerSpeeds.emplace(speed.key().toStdString(), deskskim::product::pointerSpeedValue(speed.value()));
++  activatePointerSpeed();
++
+   std::string primaryName = getName(primaryClient);
+ 
+   // clear clipboards
+@@ -309,6 +315,21 @@ void Server::setCursorShakeEnabled(bool enabled)
+   m_cursorShake.reset();
+ }
+ 
++void Server::setPointerSpeed(const std::string &device, double speed)
++{
++  speed = deskskim::scroll::validPointerSpeed(speed);
++  m_pointerSpeeds.insert_or_assign(device, speed);
++  if (device == getName(m_active))
++    m_pointerSpeed.set(speed);
++}
++
++void Server::activatePointerSpeed()
++{
++  const auto speed = m_pointerSpeeds.find(getName(m_active));
++  m_pointerSpeed.set(speed == m_pointerSpeeds.end() ? deskskim::scroll::kDefaultPointerSpeed : speed->second);
++  m_pointerSpeed.reset();
++}
++
+ bool Server::returnOnCursorShake(int32_t dx, int32_t dy)
+ {
+   if (!m_cursorShakeEnabled || (dx == 0 && dy == 0))
+@@ -652,6 +673,7 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
+     // cut over
+     const auto previousScreen = QString::fromStdString(getName(m_active));
+     m_active = dst;
++    activatePointerSpeed();
+     const QJsonArray transition{previousScreen, QString::fromStdString(getName(dst))};
+     ipcSendToClient("focusChanged", QString::fromLatin1(QJsonDocument(transition).toJson(QJsonDocument::Compact).toBase64()));
+ 
+@@ -2025,6 +2047,7 @@ void Server::onMouseMoveSecondary(int32_t dx, int32_t dy)
+   }
+   if (returnOnCursorShake(dx, dy))
+     return;
++  std::tie(dx, dy) = m_pointerSpeed.move(dx, dy);
+ 
+   // if doing relative motion on secondary computers and we're locked
+   // to the computer (which activates relative moves) then send a
+@@ -2387,6 +2410,7 @@ void Server::forceLeaveClient(const BaseClientProxy *client)
+ 
+     dispatchKeyActions(m_keyActions.focusChanged(keyActionTarget(m_primaryClient)));
+     m_active = m_primaryClient;
++    activatePointerSpeed();
+ 
+     // enter new computer (unless we already have because of the
+     // screen saver)
+diff --git a/src/lib/server/Server.h b/src/lib/server/Server.h
+index f88c465..01d7e11 100644
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -19,6 +19,7 @@
+ #include "server/CursorShake.h"
+ #include "server/InputSessions.h"
+ #include "net/KeyAction.h"
++#include "scroll/pointer_speed.h"
+ 
+ #include <climits>
+ #include <map>
+@@ -200,6 +201,7 @@ public:
+ 
+   void returnToPrimary();
+   void setCursorShakeEnabled(bool enabled);
++  void setPointerSpeed(const std::string &device, double speed);
+ 
+   // Disconnect every client whose verified certificate is no longer trusted.
+   // Side channels follow once their input session is gone.
+@@ -384,6 +386,7 @@ private:
+   void onMouseMoveSecondary(int32_t dx, int32_t dy);
+   void onMouseWheel(int32_t xDelta, int32_t yDelta);
+   bool returnOnCursorShake(int32_t dx, int32_t dy);
++  void activatePointerSpeed();
+ 
+   // add client to list and attach event handlers for client
+   bool addClient(BaseClientProxy *);
+@@ -441,6 +444,8 @@ private:
+ 
+   // the client with focus
+   BaseClientProxy *m_active = nullptr;
++  std::map<std::string, double> m_pointerSpeeds;
++  deskskim::scroll::PointerSpeed m_pointerSpeed;
+ 
+   // current configuration
+   ServerConfig *m_config = nullptr;

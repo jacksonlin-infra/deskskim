@@ -16,7 +16,9 @@
 
 </div>
 
-![DeskSkim on a Windows controller with three Macs and an Omarchy computer connected](docs/screenshot/main-device-en.png)
+![DeskSkim on a Windows controller with two Macs and an Omarchy computer connected](docs/screenshot/main-device-en.png)
+
+**[Watch the 45-second video](https://jacksonlin-infra.github.io/deskskim/#film)** or try the interactive demos on the website.
 
 DeskSkim is a free and open-source software KVM for people who use several Windows, macOS, and Linux computers side by side. Move the pointer across a screen edge and your keyboard and mouse control the next computer. Text, images, files, and microphone audio can follow you there.
 
@@ -26,12 +28,16 @@ DeskSkim is based on [Deskflow](https://github.com/deskflow/deskflow). It adds i
 
 ## Features
 
-- **Keyboard and mouse sharing.** Arrange the screens to match your desk and cross any touching edge. Shake the mouse to return to the controller.
+- **Keyboard and mouse sharing.** Arrange the screens to match your desk and cross any touching edge. Shake the mouse to return to the controller. Set the pointer speed for each device.
+- **Finds the controller for you.** Pick it from a list on the same network instead of typing an address. If its address changes later, paired computers reconnect by themselves.
+- **Smooth scrolling on a Mac.** The controller's mouse wheel scrolls a controlled Mac continuously instead of jumping line by line.
 - **Clipboard for text and images.** Copy on one computer and paste on another, in both directions. Screenshots work too.
 - **Region capture.** One shortcut captures an area on whichever computer you are controlling and puts it on the clipboard.
 - **Files and links.** Drop files or folders on a device to send them, up to 1 GB per file. Open a copied web link in another computer's browser.
+- **Files to and from a phone.** Scan a QR code with the phone's camera and exchange files in its browser. The phone needs no app.
 - **Microphone sharing.** Use the microphone on a Windows controller for dictation, recording, and meetings on the other computers.
-- **Shortcuts across devices.** Lock several computers at once, open the file window, or switch input methods with Caps Lock.
+- **Sound on the controller.** [Hear the computer you are controlling](docs/configuration.md#playing-the-sound-of-a-controlled-computer) through the speakers or headphones of a Windows controller. Turn on Sound Stick to keep one computer playing wherever the pointer is.
+- **Shortcuts across devices.** Lock several computers at once, [turn on their screens](docs/configuration.md#turn-on-all-screens), open the file window, or switch input methods with Caps Lock.
 - **Pairing and permissions.** Connections use TLS, and new devices must match a pairing code. Each computer decides what the others may do.
 
 ## Screenshots
@@ -54,9 +60,9 @@ The **controller** is the computer with the physical keyboard and mouse. The oth
 | macOS, Apple silicon | Yes | Yes | No | `macos-arm64.dmg` |
 | macOS 12 or later, Intel | Yes | Yes | No | `macos-x86_64.dmg` |
 | Ubuntu 24.04, x64 | Yes | Yes | No | `ubuntu-24.04-amd64.deb` |
-| Omarchy, x64 | No | Yes | No | `omarchy-x64.tar.gz` |
+| Omarchy, x64 | No | Yes | No | [`omarchy-x64.tar.gz`](docs/configuration.md#omarchy) |
 
-Any controlled computer can receive microphone audio through a [virtual microphone](docs/configuration.md#virtual-microphone).
+Any controlled computer can receive microphone audio through a [virtual microphone](docs/configuration.md#virtual-microphone). Computers controlled with macOS 14.2 or later, Ubuntu, or Omarchy can play their own sound on a Windows controller.
 
 ## Install
 
@@ -72,8 +78,8 @@ The packages are not signed with a paid developer certificate, so the system may
 ## Quick start
 
 1. Install DeskSkim on every computer, and connect them to the same trusted local network.
-2. On the computer with the keyboard and mouse, choose the controller role and click **Start sharing**. Then click **Add device** to see its address.
-3. On each other computer, choose the controlled role and enter that address on the **Connect** page. Compare the pairing code on both screens before you approve.
+2. On the computer with the keyboard and mouse, choose the controller role and click **Start sharing**.
+3. On each other computer, choose the controlled role. On the **Connect** page, click **Connect** next to your controller, and compare the pairing code on both screens before you approve. If the controller is not listed, enter the address it shows under **Add device**, or see [The controller is not found](docs/configuration.md#the-controller-is-not-found).
 4. On the controller's **Devices** page, drag the screens to match your desk. Move the pointer across an edge to switch.
 5. On each computer, choose what the others may do under **Settings → Permissions**.
 
@@ -81,11 +87,11 @@ On macOS, allow Accessibility and Screen Recording when asked. After an update, 
 
 ## Security and privacy
 
-DeskSkim is designed for computers you own on a trusted local network. Do not expose TCP port 24881 to the internet. A paired controller can type and click on a controlled computer, so only approve devices you recognize. [SECURITY.md](SECURITY.md) explains how to report a vulnerability privately.
+DeskSkim is designed for computers you own on a trusted local network. Do not expose its ports to the internet: TCP and UDP 24881, and TCP 24882 to 24902 for phones. A paired controller can type and click on a controlled computer, so only approve devices you recognize. Exchange files with a phone only on a Wi-Fi network you trust. These transfers are not encrypted by default. [Encryption](docs/configuration.md#encrypt-phone-transfers) stops others from reading along, but not someone who actively pretends to be your computer. [SECURITY.md](SECURITY.md) explains how to report a vulnerability privately.
 
 ## Documentation
 
-- [Setup and configuration](docs/configuration.md): permissions, virtual microphone, file locations, and Omarchy
+- [Setup and configuration](docs/configuration.md): permissions, finding the controller, turning on all screens, virtual microphone, scrolling and pointer speed, files to and from a phone, file locations, and Omarchy
 - [Build from source](docs/building.md): requirements, tests, and packaging
 - [Contributing](CONTRIBUTING.md): bug reports and pull requests
 - [Releases](https://github.com/jacksonlin-infra/deskskim/releases): downloads and release notes
@@ -105,7 +111,10 @@ python3 tools/build_fork.py --work-dir /path/to/deskskim-build --parallel 4 -- \
 | --- | --- |
 | `upstream/deskflow/` | Unmodified Deskflow v1.27.0 source |
 | `src/fork/` | Patches to Deskflow, the DeskSkim interface, and packaging scripts |
-| `src/clipboard/`, `src/audio/`, `src/actions/` | Clipboard and capture, microphone, and files and shortcuts |
+| `src/clipboard/`, `src/audio/`, `src/actions/` | Clipboard and capture, microphone and sound, and files and shortcuts |
+| `src/discovery/` | Finding controllers on the local network |
+| `src/scroll/` | Smooth scrolling and pointer speed |
+| `src/phone/` | The phone transfer service and its web page |
 | `src/omarchy-clipboard/`, `tools/omarchy/` | The Omarchy client and its GTK window |
 | `tools/` | Build and test entry points |
 
@@ -119,4 +128,4 @@ DeskSkim is licensed under [GPL-2.0-only](LICENSE) with an [OpenSSL linking exce
 
 ## Acknowledgments
 
-DeskSkim builds on the work of the [Deskflow](https://github.com/deskflow/deskflow) community and its predecessors, Synergy and Barrier. The Omarchy client uses [Waynergy](https://github.com/r-c-f/waynergy).
+DeskSkim builds on the work of the [Deskflow](https://github.com/deskflow/deskflow) community and its predecessors, Synergy and Barrier. Smooth scrolling is ported from [LinearMouse](https://github.com/linearmouse/linearmouse). The Omarchy client uses [Waynergy](https://github.com/r-c-f/waynergy).

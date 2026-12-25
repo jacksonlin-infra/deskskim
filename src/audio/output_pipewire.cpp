@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
 #include "output.h"
+#include "pipewire_tools.h"
 
 #include <QCoreApplication>
 #include <QJsonDocument>
@@ -9,6 +10,8 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <algorithm>
+#include <csignal>
+#include <sys/prctl.h>
 #include <utility>
 
 namespace deskskim {
@@ -17,6 +20,7 @@ using namespace std::chrono_literals;
 const auto nativeMicrophone = QStringLiteral("deskskim-native-microphone");
 constexpr auto initialRetryDelay = 250ms;
 constexpr auto maximumRetryDelay = 2s;
+constexpr int optionCheckMilliseconds = 100;
 
 class PipeWireOutput : public AudioOutput
 {
@@ -25,6 +29,10 @@ public:
   {
     m_process.setStandardOutputFile(QProcess::nullDevice());
     m_process.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    // Without this the virtual microphone would stay when this process is killed.
+    for (auto *process : {&m_process, &m_loopback})
+      process->setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGKILL); });
+    m_rawOption.check(m_program);
     QObject::connect(&m_process, &QProcess::started, [&] { complete(m_start, true); });
     QObject::connect(&m_process, &QProcess::finished, [&](int, QProcess::ExitStatus) {
       if (m_active && !m_retrying)
@@ -67,9 +75,8 @@ public:
     m_loopback.setStandardOutputFile(QProcess::nullDevice());
     m_loopback.setProcessChannelMode(QProcess::ForwardedErrorChannel);
     m_loopback.start(QStandardPaths::findExecutable(QStringLiteral("pw-loopback")),
-        {"--name", "deskskim-native", "--channels", "1", "--channel-map", "[ MONO ]", "--latency", "20",
-         "--capture-props", properties(m_device, "DeskSkim Virtual Microphone Input", "Audio/Sink"),
-         "--playback-props", properties(nativeMicrophone + '-' + suffix, "DeskSkim Virtual Microphone", "Audio/Source")});
+        pipeWireLoopbackArguments(properties(m_device, "DeskSkim Virtual Microphone Input", "Audio/Sink"),
+                                  properties(nativeMicrophone + '-' + suffix, "DeskSkim Virtual Microphone", "Audio/Source")));
     return m_loopback.waitForStarted(800);
   }
 
@@ -133,9 +140,10 @@ private:
     m_retryAt = now + m_retryDelay;
     if (m_retrying)
       m_retryDelay = std::min(m_retryDelay * 2, std::chrono::milliseconds(maximumRetryDelay));
-    m_process.start(m_program, {"--playback", "--raw", "--target", m_device, "--latency", "20ms", "--rate", "48000",
-                                "--properties", R"({"node.dont-fallback":true,"node.dont-move":true,"node.dont-reconnect":true})",
-                                "--channels", "1", "--format", "s16", "-"});
+    // The answer is normally there long before. If it comes too late, the retry uses it.
+    if (!m_retrying)
+      m_rawOption.wait(optionCheckMilliseconds);
+    m_process.start(m_program, pipeWirePlaybackArguments(m_device, m_rawOption.needed()));
   }
 
   static void complete(Complete &callback, bool result)
@@ -148,6 +156,7 @@ private:
   QString m_device;
   QProcess m_process;
   QProcess m_loopback;
+  PipeWireRawOption m_rawOption;
   QTimer m_deadline;
   Complete m_start;
   Complete m_stop;

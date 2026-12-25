@@ -103,9 +103,13 @@ inline constexpr auto files = R"(<path d="M3 15.5v-10A1.5 1.5 0 0 1 4.5 4H8l2 2.
 inline constexpr auto keys = R"(<rect x="2" y="5" width="16" height="10.5" rx="1.5"/><path d="M5.5 8.5h.01M8.5 8.5h.01M11.5 8.5h.01M14.5 8.5h.01M6.5 12h7"/>)";
 inline constexpr auto settings = R"(<path d="M3 6h7M14 6h3M3 14h3M10 14h7"/><circle cx="12" cy="6" r="2"/><circle cx="8" cy="14" r="2"/>)";
 inline constexpr auto microphone = R"(<rect x="7.5" y="2.5" width="5" height="9" rx="2.5"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5"/>)";
+inline constexpr auto speaker = R"(<path d="M5.5 7.5v5H9l5 4v-13l-5 4z"/>)";
+inline constexpr auto playing = R"(<path d="M2 8v4h3l4 3.5v-11L5 8zM12 7.5a3.5 3.5 0 0 1 0 5M14.5 5a7 7 0 0 1 0 10"/>)";
 inline constexpr auto pointer = R"(<path d="M5 3.5 15.5 10l-4.7 1.2L8.4 16z"/>)";
 inline constexpr auto yes = R"(<path d="m4.5 10.5 3.5 3.5 7.5-8"/>)";
 inline constexpr auto no = R"(<circle cx="10" cy="10" r="6.5"/><path d="m5.5 14.5 9-9"/>)";
+inline constexpr auto fold = R"(<path d="m5 7.5 5 5 5-5"/>)";
+inline constexpr auto unfold = R"(<path d="m5 12.5 5-5 5 5"/>)";
 inline constexpr auto plus = R"(<path d="M10 4v12M4 10h12"/>)";
 }
 

@@ -1,0 +1,216 @@
+diff --git a/src/lib/base/EventTypes.h b/src/lib/base/EventTypes.h
+index c076260..566927c 100644
+--- a/src/lib/base/EventTypes.h
++++ b/src/lib/base/EventTypes.h
+@@ -154,6 +154,7 @@ enum class EventTypes : uint32_t
+   ServerAdjustMicrophone,
+   ServerLockGroup,
+   ServerToggleIme,
++  ServerLightScreens,
+ 
+   /// This event is sent when the computer has been switched to a client.
+   ServerComputerSwitched,
+diff --git a/src/lib/common/Action.h b/src/lib/common/Action.h
+index 04dfd95..d880b8c 100644
+--- a/src/lib/common/Action.h
++++ b/src/lib/common/Action.h
+@@ -55,6 +55,7 @@ public:
+     microphoneFix,
+     microphonePause,
+     microphoneOff,
++    lightScreens,
+   };
+   enum class SwitchDirection
+   {
+@@ -139,7 +140,8 @@ private:
+       QStringLiteral("microphone(follow)"),
+       QStringLiteral("microphone(fixCurrent)"),
+       QStringLiteral("microphone(pause)"),
+-      QStringLiteral("microphone(off)")
++      QStringLiteral("microphone(off)"),
++      QStringLiteral("lightScreens")
+   };
+ 
+   inline static const QStringList m_switchDirectionNames{
+diff --git a/src/lib/server/ClientListener.h b/src/lib/server/ClientListener.h
+index f7e4b9b..0cf4b33 100644
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -72,6 +72,7 @@ public:
+   void setServer(Server *server, const QString &microphoneSource = {});
+   void startCapture();
+   void lockGroup();
++  void lightScreens();
+   quint32 keyCapabilities(const QUuid &session) const;
+   void sendKeyAction(deskskim::KeyAction action, const QUuid &session);
+   void adjustMicrophone(InputFilter::MicrophoneAction::Mode mode, const QString &deviceName = {});
+diff --git a/src/lib/server/Config.cpp b/src/lib/server/Config.cpp
+index 246ed1e..30d4560 100644
+--- a/src/lib/server/Config.cpp
++++ b/src/lib/server/Config.cpp
+@@ -891,6 +891,12 @@ void Config::parseAction(
+     action = new InputFilter::ToggleImeAction(m_events);
+   }
+ 
++  else if (name == "lightScreens") {
++    if (!args.empty())
++      throw ServerConfigReadException(s, "syntax for action: lightScreens");
++    action = new InputFilter::LightScreensAction(m_events);
++  }
++
+   else if (name == "lockGroup") {
+     if (!args.empty())
+       throw ServerConfigReadException(s, "syntax for action: lockGroup");
+diff --git a/src/lib/server/InputFilter.cpp b/src/lib/server/InputFilter.cpp
+index 8611a9e..21d77a4 100644
+--- a/src/lib/server/InputFilter.cpp
++++ b/src/lib/server/InputFilter.cpp
+@@ -212,6 +212,12 @@ void InputFilter::ToggleImeAction::perform(const Event &event)
+                            Event::EventFlags::DeliverImmediately));
+ }
+ 
++void InputFilter::LightScreensAction::perform(const Event &event)
++{
++  m_events->addEvent(Event(EventTypes::ServerLightScreens, event.getTarget(), nullptr,
++                           Event::EventFlags::DeliverImmediately));
++}
++
+ void InputFilter::LockGroupAction::perform(const Event &event)
+ {
+   m_events->addEvent(Event(EventTypes::ServerLockGroup, event.getTarget(), nullptr,
+diff --git a/src/lib/server/InputFilter.h b/src/lib/server/InputFilter.h
+index ece0017..0c2eb31 100644
+--- a/src/lib/server/InputFilter.h
++++ b/src/lib/server/InputFilter.h
+@@ -151,6 +151,18 @@ public:
+     IEventQueue *m_events;
+   };
+ 
++  class LightScreensAction : public Action
++  {
++  public:
++    explicit LightScreensAction(IEventQueue *events) : m_events(events) {}
++    Action *clone() const override { return new LightScreensAction(*this); }
++    std::string format() const override { return "lightScreens"; }
++    void perform(const Event &event) override;
++
++  private:
++    IEventQueue *m_events;
++  };
++
+   class LockGroupAction : public Action
+   {
+   public:
+diff --git a/src/lib/server/Server.cpp b/src/lib/server/Server.cpp
+index 058f365..febb2c1 100644
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -149,6 +149,10 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
+     if (m_clientListener)
+       m_clientListener->lockGroup();
+   });
++  m_events->addHandler(EventTypes::ServerLightScreens, m_inputFilter, [this](const auto &) {
++    if (m_clientListener)
++      m_clientListener->lightScreens();
++  });
+   m_events->addHandler(EventTypes::ServerAdjustMicrophone, m_inputFilter, [this](const auto &event) {
+     const auto *info = static_cast<const MicrophoneInfo *>(event.getDataObject());
+     if (info)
+@@ -213,6 +217,7 @@ Server::~Server()
+   m_events->removeHandler(ServerCaptureRegion, m_inputFilter);
+   m_events->removeHandler(ServerAdjustMicrophone, m_inputFilter);
+   m_events->removeHandler(ServerLockGroup, m_inputFilter);
++  m_events->removeHandler(ServerLightScreens, m_inputFilter);
+   m_events->removeHandler(ServerToggleIme, m_inputFilter);
+   if (m_keyActionTimer) {
+ #ifdef _WIN32
+diff --git a/src/unittests/server/ServerConfigTests.cpp b/src/unittests/server/ServerConfigTests.cpp
+index ce6ea42..c7570e7 100644
+--- a/src/unittests/server/ServerConfigTests.cpp
++++ b/src/unittests/server/ServerConfigTests.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "ServerConfigTests.h"
+ 
++#include "common/Action.h"
+ #include "server/Config.h"
+ #include "server/Server.h"
+ #include "../deskflow/MockEventQueue.h"
+@@ -15,6 +16,16 @@
+ #include <sstream>
+ #include "arch/Arch.h"
+ 
++// Parsing a shortcut needs it, and there can be only one.
++static void prepareArch()
++{
++  static Arch arch;
++#ifdef Q_OS_WIN
++  static const bool ready = (arch.init(), true);
++  Q_UNUSED(ready)
++#endif
++}
++
+ class OnlySystemFilter : public InputFilter::Condition
+ {
+ public:
+@@ -169,10 +180,7 @@ void ServerConfigTests::equalityCheck_diff_neighbours3()
+ 
+ void ServerConfigTests::lockGroupHotkeyRoundTrips()
+ {
+-  static Arch arch;
+-#ifdef Q_OS_WIN
+-  arch.init();
+-#endif
++  prepareArch();
+   MockEventQueue queue;
+   Config parsed(&queue);
+   std::istringstream input("section: options\n  keystroke(F20) = lockGroup\nend\n");
+@@ -182,6 +190,36 @@ void ServerConfigTests::lockGroupHotkeyRoundTrips()
+   QVERIFY(persisted.str().find(" = lockGroup\n") != std::string::npos);
+ }
+ 
++void ServerConfigTests::lightScreensHotkeyRoundTripsAndFires()
++{
++  class LightEvents : public MockEventQueue
++  {
++  public:
++    void addEvent(Event &&event) override
++    {
++      types.append(event.getType());
++      Event::deleteData(event);
++    }
++    QList<EventTypes> types;
++  };
++  prepareArch();
++  LightEvents queue;
++  Config parsed(&queue);
++  std::istringstream input("section: options\n  keystroke(F20) = lightScreens\nend\n");
++  input >> parsed;
++  std::ostringstream persisted;
++  persisted << parsed;
++  QVERIFY(persisted.str().find(" = lightScreens\n") != std::string::npos);
++
++  // The name that the window writes into the configuration.
++  Action action;
++  action.setType(static_cast<int>(Action::Type::lightScreens));
++  QCOMPARE(action.text(), QStringLiteral("lightScreens"));
++
++  InputFilter::LightScreensAction(&queue).perform(Event(EventTypes::System));
++  QCOMPARE(queue.types, QList{EventTypes::ServerLightScreens});
++}
++
+ void ServerConfigTests::microphoneHotkeyDeliversTypedMode()
+ {
+   using Mode = InputFilter::MicrophoneAction::Mode;
+diff --git a/src/unittests/server/ServerConfigTests.h b/src/unittests/server/ServerConfigTests.h
+index 8e94a65..08b0e8b 100644
+--- a/src/unittests/server/ServerConfigTests.h
++++ b/src/unittests/server/ServerConfigTests.h
+@@ -13,6 +13,7 @@ private Q_SLOTS:
+   void equalityCheck();
+   void microphoneHotkeyDeliversTypedMode();
+   void lockGroupHotkeyRoundTrips();
++  void lightScreensHotkeyRoundTripsAndFires();
+   void equalityCheck_diff_options();
+   void equalityCheck_diff_alias();
+   void equalityCheck_diff_filters();

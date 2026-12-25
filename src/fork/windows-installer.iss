@@ -1,5 +1,5 @@
 ﻿; DeskSkim Windows installer. package_windows.py stages the program folder and runs ISCC with:
-;   /DAppVersion=0.2.1 /DSourceDir=<staged DeskSkim folder> /DOutputDir=<folder> /DOutputBase=<file name without .exe>
+;   /DAppVersion=0.3.0 /DSourceDir=<staged DeskSkim folder> /DOutputDir=<folder> /DOutputBase=<file name without .exe>
 ; Settings, certificates and the pairing key stay in %APPDATA%\DeskSkim; installing, upgrading and uninstalling
 ; leave them alone.
 
@@ -15,6 +15,8 @@
 #ifndef OutputBase
   #define OutputBase "DeskSkim-" + AppVersion + "-windows-x64-setup"
 #endif
+; Every DeskSkim program. Windows cannot replace or remove a program that still runs. package_windows.py checks this list.
+#define StopPrograms "/F /T /IM deskskim.exe /IM deskskim-core.exe /IM deskskim-clipboard.exe /IM deskskim-audio-receiver.exe /IM deskskim-daemon.exe /IM deskskim-phone.exe"
 
 [Setup]
 ; Keep this id: Windows uses it to find the installed copy for upgrades and uninstalling.
@@ -28,7 +30,7 @@ AppSupportURL=https://github.com/jacksonlin-infra/deskskim/issues
 VersionInfoVersion={#AppVersion}
 DefaultDirName={autopf}\DeskSkim
 DisableProgramGroupPage=yes
-; Program Files, the firewall rule and the optional login-screen service need an administrator.
+; Program Files, the firewall rules and the optional login-screen service need an administrator.
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -76,17 +78,22 @@ Name: "{autoprograms}\DeskSkim"; Filename: "{app}\deskskim.exe"
 Name: "{autodesktop}\DeskSkim"; Filename: "{app}\deskskim.exe"; Tasks: desktopicon
 
 [Run]
-; Let other computers reach the core on the local network without a firewall prompt.
+; Let other computers reach the core, and phones the phone transfer, on the local network without a firewall prompt.
+; Both rules have the same name, so deleting that name first clears what any earlier version added.
+; Phones are allowed on private networks only. Never widen this to public ones: anyone can join those.
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""DeskSkim"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""DeskSkim"" dir=in action=allow program=""{app}\deskskim-core.exe"" enable=yes profile=private,domain"; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""DeskSkim"" description=""Phone file transfer"" dir=in action=allow program=""{app}\deskskim-phone.exe"" enable=yes profile=private"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start DeskSkim"; Flags: runhidden waituntilterminated; Check: ServiceWasRunning
 Filename: "{app}\deskskim.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\sc.exe"; Parameters: "stop DeskSkim"; Flags: runhidden waituntilterminated; RunOnceId: "StopService"
 Filename: "{sys}\sc.exe"; Parameters: "delete DeskSkim"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteService"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM deskskim.exe /IM deskskim-core.exe /IM deskskim-clipboard.exe /IM deskskim-audio-receiver.exe /IM deskskim-daemon.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopPrograms"
+Filename: "{sys}\taskkill.exe"; Parameters: "{#StopPrograms}"; Flags: runhidden waituntilterminated; RunOnceId: "StopPrograms"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""DeskSkim"""; Flags: runhidden waituntilterminated; RunOnceId: "FirewallRule"
+; On a public network Windows can ask about the phone transfer. It keeps the answer as rules named after the program.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""deskskim-phone.exe"" program=""{app}\deskskim-phone.exe"""; Flags: runhidden waituntilterminated; RunOnceId: "PhoneFirewallRules"
 
 [Code]
 var
@@ -109,7 +116,7 @@ begin
   if ServiceInstalled then
     Exec(ExpandConstant('{sys}\sc.exe'), 'stop DeskSkim', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'),
-    '/F /T /IM deskskim.exe /IM deskskim-core.exe /IM deskskim-clipboard.exe /IM deskskim-audio-receiver.exe /IM deskskim-daemon.exe',
+    '{#StopPrograms}',
     '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(500);
   Result := '';

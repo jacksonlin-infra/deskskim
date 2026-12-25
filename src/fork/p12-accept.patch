@@ -1,0 +1,159 @@
+diff --git a/src/lib/net/SecureSocket.cpp b/src/lib/net/SecureSocket.cpp
+index 62fbe36..e532115 100644
+--- a/src/lib/net/SecureSocket.cpp
++++ b/src/lib/net/SecureSocket.cpp
+@@ -68,7 +68,8 @@ SecureSocket::SecureSocket(
+ SecureSocket::SecureSocket(
+     IEventQueue *events, SocketMultiplexer *socketMultiplexer, ArchSocket socket, SecurityLevel securityLevel
+ )
+-    : TCPSocket(events, socketMultiplexer, socket),
++    // The thread of the multiplexer would read the first handshake message as plain data, while this is still a TCPSocket.
++    : TCPSocket(events, socketMultiplexer, socket, false),
+       m_securityLevel{securityLevel}
+ {
+   // do nothing
+diff --git a/src/lib/net/TCPSocket.cpp b/src/lib/net/TCPSocket.cpp
+index 3db5e36..5f71e26 100644
+--- a/src/lib/net/TCPSocket.cpp
++++ b/src/lib/net/TCPSocket.cpp
+@@ -43,7 +43,7 @@ TCPSocket::TCPSocket(IEventQueue *events, SocketMultiplexer *socketMultiplexer,
+   init();
+ }
+ 
+-TCPSocket::TCPSocket(IEventQueue *events, SocketMultiplexer *socketMultiplexer, ArchSocket socket)
++TCPSocket::TCPSocket(IEventQueue *events, SocketMultiplexer *socketMultiplexer, ArchSocket socket, bool service)
+     : IDataSocket(events),
+       m_socket(socket),
+       m_events(events),
+@@ -57,7 +57,8 @@ TCPSocket::TCPSocket(IEventQueue *events, SocketMultiplexer *socketMultiplexer,
+   // socket starts in connected state
+   init();
+   onConnected();
+-  setJob(newJob());
++  if (service)
++    setJob(newJob());
+ }
+ 
+ TCPSocket::~TCPSocket()
+diff --git a/src/lib/net/TCPSocket.h b/src/lib/net/TCPSocket.h
+index 7558d58..e1a6910 100644
+--- a/src/lib/net/TCPSocket.h
++++ b/src/lib/net/TCPSocket.h
+@@ -33,7 +33,8 @@ public:
+       IEventQueue *events, SocketMultiplexer *socketMultiplexer,
+       IArchNetwork::AddressFamily family = IArchNetwork::AddressFamily::INet
+   );
+-  TCPSocket(IEventQueue *events, SocketMultiplexer *socketMultiplexer, ArchSocket socket);
++  // Without service nothing reads from the socket yet, for a derived class that has its own first job.
++  TCPSocket(IEventQueue *events, SocketMultiplexer *socketMultiplexer, ArchSocket socket, bool service = true);
+   TCPSocket(TCPSocket const &) = delete;
+   TCPSocket(TCPSocket &&) = delete;
+   ~TCPSocket() override;
+diff --git a/src/unittests/net/CMakeLists.txt b/src/unittests/net/CMakeLists.txt
+index a880e2a..0f2bb9c 100644
+--- a/src/unittests/net/CMakeLists.txt
++++ b/src/unittests/net/CMakeLists.txt
+@@ -29,4 +29,10 @@ create_test(
+   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/net"
+ )
+ 
+-
++create_test(
++  NAME SecureSocketTests
++  DEPENDS net
++  LIBS base arch mt io ${extra_libs}
++  SOURCE SecureSocketTests.cpp
++  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/net"
++)
+diff --git a/src/unittests/net/SecureSocketTests.cpp b/src/unittests/net/SecureSocketTests.cpp
+new file mode 100644
+index 0000000..85d859b
+--- /dev/null
++++ b/src/unittests/net/SecureSocketTests.cpp
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
++#include "arch/Arch.h"
++#include "base/EventQueue.h"
++#include "base/Log.h"
++#include "common/Settings.h"
++#include "net/IDataSocket.h"
++#include "net/NetworkAddress.h"
++#include "net/SecureListenSocket.h"
++#include "net/SecureUtils.h"
++#include "net/SocketMultiplexer.h"
++
++#include <QSslSocket>
++#include <QTcpServer>
++#include <QTemporaryDir>
++#include <QTest>
++
++#if defined(Q_OS_WIN)
++#include <windows.h>
++#elif defined(Q_OS_LINUX)
++#include <sched.h>
++#endif
++
++// Part of the core, which is not linked here.
++void ipcSendToClient(const QString &, const QString &)
++{
++}
++
++class SecureSocketTests : public QObject
++{
++  Q_OBJECT
++private Q_SLOTS:
++  void everyConnectionIsAnswered()
++  {
++    // On a busy computer the thread of the multiplexer can run at any point of accept(). With one processor it does so
++    // almost every time.
++#if defined(Q_OS_WIN)
++    QVERIFY(SetProcessAffinityMask(GetCurrentProcess(), 1));
++#elif defined(Q_OS_LINUX)
++    cpu_set_t allowed, one;
++    QCOMPARE(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
++    int processor = 0;
++    while (!CPU_ISSET(processor, &allowed))
++      ++processor;
++    CPU_ZERO(&one);
++    CPU_SET(processor, &one);
++    QCOMPARE(sched_setaffinity(0, sizeof(one), &one), 0);
++#endif
++    Arch arch;
++#ifdef Q_OS_WIN
++    arch.init();
++#endif
++    Log log;
++    QTemporaryDir folder;
++    const auto certificate = folder.filePath("server.pem");
++    deskflow::generatePemSelfSignedCert(certificate);
++    Settings::setSettingsFile(folder.filePath("settings.conf"));
++    Settings::setValue(Settings::Security::Certificate, certificate);
++    QTcpServer probe;
++    QVERIFY(probe.listen(QHostAddress::LocalHost));
++    const auto port = probe.serverPort();
++    probe.close();
++
++    EventQueue events;
++    SocketMultiplexer multiplexer;
++    SecureListenSocket listener(&events, &multiplexer, IArchNetwork::AddressFamily::INet, SecurityLevel::Encrypted);
++    NetworkAddress address("127.0.0.1", port);
++    address.resolve();
++    listener.bind(address);
++    for (int i = 0; i < 100; ++i) {
++      QSslSocket client;
++      client.setPeerVerifyMode(QSslSocket::VerifyNone);
++      client.connectToHostEncrypted("127.0.0.1", port);
++      QVERIFY(client.waitForConnected(2000));
++      // The first message is there before the connection is accepted.
++      client.flush();
++      QTest::qSleep(1);
++      const auto accepted = listener.accept();
++      QVERIFY(accepted);
++      QVERIFY2(client.waitForEncrypted(3000), qPrintable(QStringLiteral("connection %1").arg(i)));
++      client.abort();
++    }
++  }
++};
++
++QTEST_GUILESS_MAIN(SecureSocketTests)
++#include "SecureSocketTests.moc"

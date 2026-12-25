@@ -22,7 +22,7 @@ cd deskskim
 - 支持 C++20 的编译器：macOS 用 Xcode 命令行工具，Linux 用 GCC，Windows 用 x64 MSVC 开发命令环境
 - Qt 6.7 或更高版本，包含 LinguistTools、SVG 和 Translations。发布包使用 Qt 6.9.3，打包脚本也要求这个版本
 - OpenSSL 3 开发库
-- Linux 还需要 [Deskflow 所需的平台依赖](../upstream/deskflow/docs/dev/build.md)
+- Linux 还需要 [Deskflow 所需的平台依赖](../upstream/deskflow/docs/dev/build.md)和 PipeWire 开发文件，Ubuntu 上是 `libpipewire-0.3-dev`
 
 ## 构建
 
@@ -68,7 +68,7 @@ bash src/fork/package_macos.sh /path/to/deskskim-build /path/to/qt dist/DeskSkim
 python src/fork/package_windows.py --build <work>/build --source <work>/src --openssl-bin <OpenSSL-bin> --msvc-redist <x64-Microsoft.VC143.CRT> --qt-sbom <Qt>/sbom --notices src/fork/licenses --version <版本号> --installer dist/DeskSkim-setup.exe
 ```
 
-需要便携版时再加 `--output <文件.zip>`。
+需要便携版时再加 `--output <文件.zip>`。安装包会添加 Windows 防火墙规则，便携版不会。
 
 ### Ubuntu 24.04
 

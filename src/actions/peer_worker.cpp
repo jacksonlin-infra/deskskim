@@ -206,7 +206,11 @@ public:
       route(str(command, "from"), str(command, "to"), command["body"].toObject());
       return;
     }
-
+    // The core lights the display of this computer itself.
+    if (op == "lightScreens" && isHost)
+      for (const auto &id : directory.keys())
+        if (id != self)
+          deliver(id, self, {{"op", "lightScreen"}});
   }
 
 private:
@@ -392,6 +396,14 @@ private:
     for (const auto &identity : known.keys())
       if (!online.contains(identity))
         offline["offline-" + identity] = known[identity];
+  }
+
+  static void lightScreen()
+  {
+    // Without a display there is nothing to light, which is also how the tests run.
+    const bool display = QGuiApplication::platformName() != QLatin1String("offscreen");
+    qInfo("display asked to light up: %s",
+          !display ? "none" : requestDisplayOn() ? "requested" : "not supported on this desktop");
   }
 
   static Message fileFeatures(const QJsonObject &policy)
@@ -595,6 +607,12 @@ private:
     }
     if (op == "openLink" || op == "linkResult") {
       handleLink(from, body);
+      return;
+    }
+    // Only from this computer's own controller, never from another computer connected to it. Older versions ignore it.
+    if (op == "lightScreen") {
+      if (!isHost && !host.isEmpty() && from == host)
+        lightScreen();
       return;
     }
     if (op == "roster" && from == str(body, "host")) {

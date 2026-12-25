@@ -5,6 +5,8 @@
 #include "helper.h"
 #include "lock_client.h"
 #include "peer_process.h"
+#include "return_helper.h"
+#include "return_state.h"
 #include "net/KeyAction.h"
 #include "waylandselection.h"
 
@@ -58,6 +60,7 @@ int main(int argc, char **argv)
 
   QByteArray token;
   AudioHelper audio;
+  ReturnHelper returnAudio;
   LockClient lock;
   std::unique_ptr<PeerProcess> peer;
   std::unique_ptr<ClipboardSession> channel;
@@ -73,6 +76,7 @@ int main(int argc, char **argv)
   bool online = clipboardAllowed;
   bool inputAlive = true;
   const bool audioRequested = !qEnvironmentVariableIsEmpty("DESKSKIM_AUDIO_OUTPUT");
+  const bool returnRequested = qEnvironmentVariableIntValue(returnAudioVariable) == 1;
   const bool lockRequested = qEnvironmentVariableIntValue("DESKSKIM_ENABLE_REMOTE_LOCK") == 1 || enabledKeyActions();
   bool ownSelection = false;
   quint64 revision = 0;
@@ -84,7 +88,7 @@ int main(int argc, char **argv)
     if (!change.own)
       externalRevision = change.revision;
     ownSelection = change.own;
-    if (!online && !ownSelection && (!inputAlive || (!peer && !audioRequested && !lockRequested))) {
+    if (!online && !ownSelection && (!inputAlive || (!peer && !audioRequested && !returnRequested && !lockRequested))) {
       app.quit();
       return;
     }
@@ -122,7 +126,7 @@ int main(int argc, char **argv)
     socket.abort();
     // The local selection still needs a Wayland owner after the TLS session ends.
     QTimer::singleShot(500, &app, [&] {
-      if (!ownSelection && (!inputAlive || (!peer && !audioRequested && !lockRequested)))
+      if (!ownSelection && (!inputAlive || (!peer && !audioRequested && !returnRequested && !lockRequested)))
         app.quit();
     });
   };
@@ -136,6 +140,7 @@ int main(int argc, char **argv)
       inputAlive = false;
       peer.reset();
       audio.stop();
+      returnAudio.stop();
       lock.stop();
       disconnect();
       if (!ownSelection)
@@ -147,6 +152,8 @@ int main(int argc, char **argv)
       peer=std::make_unique<PeerProcess>();
       peer->startClient(args[1],port,args[3],pin,token);
       audio.start(args[1], port, args[3], pin, token);
+      if (returnRequested)
+        returnAudio.start(args[1], port, args[3], pin, token, qEnvironmentVariable(returnStateVariable));
       if (lockRequested)
         lock.start(args[1], port, args[3], pin, token);
       if (clipboardAllowed) {

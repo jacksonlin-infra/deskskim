@@ -2,6 +2,7 @@
 """Operate the DeskSkim input adapter in a Hyprland user session."""
 
 import argparse
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -15,10 +16,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
 
+import product_discovery
 from check_session import display_endpoints, uinput_access
 
 SERVICE = "deskskim-omarchy.service"
@@ -29,10 +32,15 @@ HOME = CONFIG / "deskskim-omarchy"
 PREVIEW = False
 PRODUCT = False
 PRODUCT_GUI_SERVICE = "deskskim-product-omarchy-ui.service"
-PRODUCT_VERSION = "0.2.1"
+PRODUCT_VERSION = "0.3.0"
 PRODUCT_PORT = 24881
 VIRTUAL_SINK = "deskskim-product-audio"
 VIRTUAL_SOURCE = "deskskim-product-mic"
+PROGRAMS = "programs"
+# Seconds without a connection before looking for the controller at another address. The last one repeats.
+RECOVERY_WAITS = 10, 30, 60, 120, 300
+RETURN_STATES = {"connecting", "standby", "playing", "controller-too-old", "controller-cannot-play", "unsupported",
+                 "no-permission", "failed", "disconnected"}
 SINK_NAME = re.compile(r"deskskim[-a-zA-Z0-9_.]{1,80}")
 
 
@@ -83,10 +91,9 @@ def settings(host, port, name, pin):
     return {"host": host, "port": port, "name": name, "fingerprint": fingerprint(pin)}
 
 
-def pairing_candidate(host, port, name):
-    # This connection only reads the proposed identity. User approval and the
-    # pinned input adapter are both required before any input can be accepted.
-    peer = profile_settings(host, port, name, "00" * 32)
+@contextlib.contextmanager
+def pairing_connection(peer):
+    """Shows the controller the identity of this computer, and gives the fingerprint of the certificate that it shows."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
@@ -96,29 +103,102 @@ def pairing_candidate(host, port, name):
             certificate = probe.getpeercert(binary_form=True)
             if not certificate:
                 raise ValueError("未能取得主控身份。")
-            peer["fingerprint"] = hashlib.sha256(certificate).hexdigest()
-            # Give the controller time to process the client certificate and
-            # present the matching code before closing this identity-only probe.
-            probe.settimeout(2)
-            try:
-                probe.unwrap().close()
-            except OSError:
-                pass
+            yield probe, hashlib.sha256(certificate).hexdigest()
+
+
+def pairing_candidate(host, port, name):
+    # This connection only reads the proposed identity. User approval and the
+    # pinned input adapter are both required before any input can be accepted.
+    peer = profile_settings(host, port, name, "00" * 32)
+    with pairing_connection(peer) as (probe, peer["fingerprint"]):
+        # Give the controller time to process the client certificate and
+        # present the matching code before closing this identity-only probe.
+        probe.settimeout(2)
+        try:
+            probe.unwrap().close()
+        except OSError:
+            pass
     return peer
 
 
-def identity_changed(peer):
-    """Whether the controller now shows another certificate than the paired one. Only looks, and offers no identity."""
+def controller_accepts(peer):
+    """Whether the paired controller still accepts this computer. It speaks first to one that it trusts, and hangs up on others."""
+    try:
+        with pairing_connection(peer) as (probe, shown):
+            probe.settimeout(2)
+            return shown == peer["fingerprint"] and bool(probe.recv(1))
+    except OSError:
+        return False
+
+
+def shown_fingerprint(host, port):
+    """The certificate that is shown there, or nothing. Only looks, and offers no identity."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     try:
-        with socket.create_connection((peer["host"], peer["port"]), timeout=3) as raw:
+        with socket.create_connection((host, port), timeout=3) as raw:
             with context.wrap_socket(raw) as probe:
                 certificate = probe.getpeercert(binary_form=True)
     except OSError:
+        return ""
+    return hashlib.sha256(certificate).hexdigest() if certificate else ""
+
+
+def identity_changed(peer):
+    """Whether the controller now shows another certificate than the paired one."""
+    return shown_fingerprint(peer["host"], peer["port"]) not in ("", peer["fingerprint"])
+
+
+def is_address(host):
+    try:
+        return bool(ipaddress.ip_address(host))
+    except ValueError:
         return False
-    return bool(certificate) and hashlib.sha256(certificate).hexdigest() != peer["fingerprint"]
+
+
+def moved_controller(peer, chosen, refused, stopped):
+    """Another address at which the paired controller proves its identity, or None. `refused` collects the impostors."""
+    port, paired = peer["port"], peer["fingerprint"]
+    if shown_fingerprint(peer["host"], port) == paired:
+        return None  # It is there, and has another reason not to accept the connection.
+    # A name that was replaced by an address for a while may work again.
+    if chosen != peer["host"] and shown_fingerprint(chosen, port) == paired:
+        return chosen
+    address = product_discovery.find_address(product_discovery.identity_of(paired), port, peer["host"],
+                                             {peer["host"], *refused}, stopped)
+    if not address:
+        refused.clear()  # Everyone had a chance. The next search asks them all again.
+    elif shown_fingerprint(address, port) == paired:
+        return address
+    else:
+        refused.add(address)
+    return None
+
+
+def use_address(configured, address):
+    """Save where the controller is for the next start. False when the settings changed in the meantime."""
+    saved = load_settings()
+    if any(saved.get(key) != configured[key] for key in ("host", "port", "fingerprint")):
+        return False
+    if is_address(configured["host"]):
+        # Another name may be waiting for the next start.
+        write_private(HOME / "peer.json", json.dumps({**saved, "host": address}).encode())
+    elif address != configured["host"]:
+        # The name stays, and is tried first again after the next connection.
+        write_private(HOME / "found-address.json", json.dumps({"host": configured["host"], "address": address}).encode())
+    return True
+
+
+def found_address(configured):
+    """An address found for the saved name, for one start."""
+    path = HOME / "found-address.json"
+    try:
+        found = json.loads(path.read_text())
+        path.unlink()
+        return str(ipaddress.ip_address(found["address"])) if found["host"] == configured["host"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def write_private(path, data):
@@ -153,7 +233,7 @@ def receive_options(value=None):
     if not isinstance(value, dict):
         raise ValueError("设备授权格式无效。")
     result = {}
-    for name in ("clipboard", "capture", "lock", "ime", "voice", "microphone", "files"):
+    for name in ("clipboard", "capture", "lock", "ime", "voice", "microphone", "return_audio", "files"):
         enabled = value.get(name, False)
         if not isinstance(enabled, bool):
             raise ValueError("设备授权格式无效。")
@@ -205,8 +285,9 @@ def managed_audio(env):
                "media.class": "Audio/Sink", "audio.position": ["MONO"], "priority.session": 0}
     playback = {"node.name": VIRTUAL_SOURCE, "node.description": "DeskSkim Microphone",
                 "media.class": "Audio/Source", "audio.position": ["MONO"], "priority.session": 0}
+    # Before PipeWire 1.4 pw-loopback lists --channel-map in its help, but only takes -m.
     return subprocess.Popen([
-        "pw-loopback", "--name", "deskskim", "--channels", "1", "--channel-map", "[ MONO ]",
+        "pw-loopback", "--name", "deskskim", "--channels", "1", "-m", "[ MONO ]",
         "--latency", "20", "--capture-props", json.dumps(capture), "--playback-props", json.dumps(playback),
     ], env=env, stdin=subprocess.DEVNULL)
 
@@ -363,6 +444,19 @@ def received_level(now=None):
         return -1
 
 
+def return_state_path():
+    return HOME / "return-state"
+
+
+def return_state():
+    """How playing the sound of this computer on the controller goes, as the running service last heard it."""
+    try:
+        state = return_state_path().read_text().strip()
+    except (OSError, ValueError):
+        return ""
+    return state if state in RETURN_STATES else ""
+
+
 def receive_environment(options, env):
     env["DESKSKIM_PEER_SOCKET"] = str(HOME / "desktop-peer.sock")
     env["DESKSKIM_PEER_DIR"] = str(HOME / "file-sharing")
@@ -373,6 +467,7 @@ def receive_environment(options, env):
         "lock": "DESKSKIM_ENABLE_REMOTE_LOCK",
         "ime": "DESKSKIM_ENABLE_IME_TOGGLE",
         "voice": "DESKSKIM_ENABLE_OMARCHY_DOUBAO",
+        "return_audio": "DESKSKIM_RETURN_AUDIO",
     }.items():
         env[variable] = "1" if options.get(setting) else "0"
 
@@ -458,30 +553,84 @@ def serve_desktop_peer(listener, executable, environment, ready, stop):
                         child.wait()
 
 
-def run_product_adapter(command, env, peer):
-    host = peer["host"]
+class Link:
+    """What the adapter said about its connection, for the thread that looks for a controller at a new address."""
+
+    def __init__(self):
+        self.connected = self.changed = False
+        self.since = time.monotonic()
+        self.over = threading.Event()
+
+    def note(self, connected):
+        self.connected, self.since = connected, time.monotonic()
+
+
+def follow_controller(link, peer, configured, leave):
+    """Until the adapter ends: when the paired controller has a new address, save it and start again with it."""
+    searches, refused = 0, set()
+    while not link.over.wait(0.5):
+        if link.connected or link.changed:
+            searches = 0
+            refused.clear()
+            link.since = time.monotonic()
+            continue
+        since = link.since
+        if time.monotonic() - since < RECOVERY_WAITS[min(searches, len(RECOVERY_WAITS) - 1)]:
+            continue
+        searches += 1
+        address = moved_controller(peer, configured["host"], refused, link.over)
+        if link.over.is_set() or link.connected or link.changed or link.since != since:
+            continue
+        if address and use_address(configured, address):
+            leave()
+            return
+        link.since = time.monotonic()
+
+
+def run_product_adapter(command, env, peer, configured=None):
+    configured = configured or peer
+    host = configured["host"]
+    link, moved = Link(), threading.Event()
     kinds = {"DeskSkim event: " + kind: kind for kind in ("connected", "disconnected", "audio-start", "audio-stop")}
+    returning = "DeskSkim event: return-"
+    with contextlib.suppress(OSError):  # only shown, so it never keeps the connection from working
+        return_state_path().unlink(missing_ok=True)
     invocation = os.environ.get("INVOCATION_ID", "")
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
-        changed, checked = False, None
+        def leave():
+            moved.set()
+            child.terminate()
+
+        follower = threading.Thread(target=follow_controller, args=(link, peer, configured, leave), daemon=True)
+        follower.start()
+        checked = None
         for line in child.stdout:
             text = line.decode("utf-8", errors="replace").strip()
             kind = kinds.get(text)
             if kind:
                 activity(kind, host, invocation)
-                changed = changed and kind != "connected"
+                link.changed = link.changed and kind != "connected"
+                if kind in ("connected", "disconnected"):
+                    link.note(kind == "connected")
+            # The programs run in a sandbox that cannot write this file.
+            elif text.startswith(returning) and text.removeprefix(returning) in RETURN_STATES:
+                with contextlib.suppress(OSError):
+                    write_private(return_state_path(), text.removeprefix(returning).encode())
             # The adapter reports every failed handshake like this, so look before blaming the identity.
-            elif not changed and text.endswith("Pinned input TLS verification failed") and (
+            elif not link.changed and text.endswith("Pinned input TLS verification failed") and (
                     checked is None or time.monotonic() - checked > 10):
                 checked = time.monotonic()
-                changed = identity_changed(peer)
-                if changed:
+                link.changed = identity_changed(peer)
+                if link.changed:
                     activity("identity-changed", host, invocation)
             sys.stderr.buffer.write(line)
             sys.stderr.buffer.flush()
         code = child.wait()
+        link.over.set()
+        follower.join(timeout=5)
     activity("disconnected", host, invocation)
-    return code
+    # The service starts again, now with the new address.
+    return os.EX_TEMPFAIL if moved.is_set() else code
 
 
 def identity():
@@ -511,8 +660,8 @@ def clear_settings():
     """Back to a fresh installation. Received files and the transfer history stay."""
     reset_identity()
     call_user("disable", SERVICE, PRODUCT_GUI_SERVICE, check=True)
-    for name in ("permissions.json", "active-settings.json", "ui.json", "language", "audio-volume",
-                 "file-sharing-shortcut", "file-sharing/settings.json"):
+    for name in ("permissions.json", "active-settings.json", "found-address.json", "ui.json", "language", "audio-volume",
+                 "return-state", "file-sharing-shortcut", "file-sharing/settings.json"):
         (HOME / name).unlink(missing_ok=True)
 
 
@@ -554,7 +703,8 @@ def run(adapter):
     problem = issue(os.environ)
     if problem:
         raise problem
-    peer = load_settings()
+    configured = load_settings()
+    peer = dict(configured, host=found_address(configured) or configured["host"]) if configured else {}
     if not peer:
         raise ValueError("Open DeskSkim from the application menu and verify the primary device.")
     if not adapter.is_absolute() or not os.access(adapter, os.X_OK):
@@ -581,11 +731,14 @@ def run(adapter):
             options = load_options()
             write_private(HOME / "active-settings.json", json.dumps(core_settings(options, peer)).encode())
             receive_environment(options, env)
+            # Without a terminal Qt writes to the journal, and run_product_adapter() would not see what the programs report.
+            env["QT_FORCE_STDERR_LOGGING"] = "1"
+            # The runtime directory above is a private one. The sound of this computer is captured without the microphone too.
+            env.setdefault("PIPEWIRE_RUNTIME_DIR", str(graphical_runtime))
             loopback = prepare_audio(options, env, graphical_runtime)
         listener = stop_peer = desktop_thread = None
         if PRODUCT:
             import socket
-            import threading
             listener = socket.socket(socket.AF_UNIX)
             env["DESKSKIM_PEER_BRIDGE"] = str(work / "desktop-bridge.sock")
             listener.bind(env["DESKSKIM_PEER_BRIDGE"])
@@ -603,7 +756,7 @@ def run(adapter):
             "-c", peer["host"], "-p", str(peer["port"]), "-N", peer["name"], "-L", "info",
         ]
         try:
-            code = run_product_adapter(command, env, peer) if PRODUCT else subprocess.call(command, env=env)
+            code = run_product_adapter(command, env, peer, configured) if PRODUCT else subprocess.call(command, env=env)
         finally:
             if listener:
                 stop_peer.set()
@@ -611,6 +764,16 @@ def run(adapter):
                 desktop_thread.join(timeout=3)
             stop_audio(loopback)
         raise SystemExit(code)
+
+
+def companion(name):
+    """A program of the package. The window runs from its own copy, which remembers where the programs are."""
+    here = Path(__file__).resolve().parent
+    try:
+        folder = Path(os.fsdecode((here / PROGRAMS).read_bytes()))
+    except OSError:
+        folder = here / "bin"  # started from the unpacked package
+    return folder / name
 
 
 def install(adapter):
@@ -621,15 +784,18 @@ def install(adapter):
         raise ValueError("The input adapter must be an executable file.")
     companions = ["deskskim-omarchy-extension", "deskskim-clipboard"] if PREVIEW or PRODUCT else []
     if PRODUCT:
-        companions.append("deskskim-audio-receiver")
+        companions.extend(("deskskim-audio-receiver", "deskskim-audio-sender", "deskskim-phone"))
     if any(not os.access(adapter.with_name(name), os.X_OK) for name in companions):
         raise ValueError("Keep the input adapter and its companion executables in the same directory.")
     installed = DATA / HOME.name
-    kit = ["desk_client.py", "check_session.py"]
+    kit = ["desk_client.py", "check_session.py", "product_discovery.py"]
     if PRODUCT:
-        kit.extend(("product_view.py", "product_theme.py", "product_desktop.py", "product-languages.json", "app-icon.png"))
+        kit.extend(("product_view.py", "product_theme.py", "product_desktop.py", "product_phone.py",
+                    "product-languages.json", "app-icon.png"))
     for module in kit:
         write_private(installed / module, Path(__file__).with_name(module).read_bytes())
+    if PRODUCT:
+        write_private(installed / PROGRAMS, os.fsencode(adapter.parent))
     identity()
     program = installed / "desk_client.py"
     quote = json.dumps

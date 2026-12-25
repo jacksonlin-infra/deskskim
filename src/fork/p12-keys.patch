@@ -1,0 +1,102 @@
+diff --git a/src/lib/common/KeySequence.cpp b/src/lib/common/KeySequence.cpp
+index cb380bd..bef9f70 100644
+--- a/src/lib/common/KeySequence.cpp
++++ b/src/lib/common/KeySequence.cpp
+@@ -65,6 +65,8 @@ static const struct
+     {Qt::Key_Plus, "Plus"},
+     {Qt::Key_Comma, "Comma"},
+     {Qt::Key_Semicolon, "Semicolon"},
++    {Qt::Key_NumberSign, "Number"}, // starts a comment in the configuration
++    {Qt::Key_ParenRight, "ParenthesisR"}, // ends the arguments there
+ 
+     {0, nullptr}
+ };
+diff --git a/src/unittests/server/ServerConfigTests.cpp b/src/unittests/server/ServerConfigTests.cpp
+index 3c6028f..68225c5 100644
+--- a/src/unittests/server/ServerConfigTests.cpp
++++ b/src/unittests/server/ServerConfigTests.cpp
+@@ -8,10 +8,14 @@
+ #include "ServerConfigTests.h"
+ 
+ #include "common/Action.h"
++#include "common/Hotkey.h"
++#include "deskflow/KeyMap.h"
+ #include "server/Config.h"
+ #include "server/Server.h"
+ #include "../deskflow/MockEventQueue.h"
+ 
++#include <QSettings>
++#include <QTemporaryDir>
+ #include <optional>
+ #include <sstream>
+ #include "arch/Arch.h"
+@@ -220,6 +224,57 @@ void ServerConfigTests::lightScreensHotkeyRoundTripsAndFires()
+   QCOMPARE(queue.types, QList{EventTypes::ServerLightScreens});
+ }
+ 
++void ServerConfigTests::everyKeyInARuleIsReadBack()
++{
++  prepareArch();
++  QTemporaryDir folder;
++  QList<int> keys{Qt::Key_Space, Qt::Key_Eacute};
++  for (int key = Qt::Key_Exclam; key <= Qt::Key_AsciiTilde; ++key)
++    if (key <= Qt::Key_QuoteLeft || key >= Qt::Key_BraceLeft)
++      keys.append(key);
++
++  QStringList failed;
++  for (const int key : std::as_const(keys)) {
++    KeySequence trigger;
++    trigger.appendKey(Qt::Key_Control, Qt::ControlModifier);
++    QVERIFY(trigger.appendKey(key, Qt::ControlModifier));
++    KeySequence sent;
++    QVERIFY(sent.appendKey(key, Qt::NoModifier));
++    Action action;
++    action.setType(static_cast<int>(Action::Type::keystroke));
++    action.setKeySequence(sent);
++    Hotkey saved;
++    saved.setKeySequence(trigger);
++    saved.addAction(action);
++
++    // The rule as the window finds it after a restart.
++    QSettings settings(folder.filePath(QString::number(key)), QSettings::IniFormat);
++    saved.saveSettings(settings);
++    Hotkey rule;
++    rule.loadSettings(settings);
++
++    const auto line = QStringLiteral("%1 = %2").arg(rule.text(), rule.actions().constFirst().text());
++    const auto id = static_cast<KeyID>(QChar(key).toLower().unicode());
++    const auto name = deskflow::KeyMap::formatKey(id, 0);
++    const auto expected =
++        "keystroke(" + deskflow::KeyMap::formatKey(id, KeyModifierControl) + ") = keyDown(" + name + ",*); keyUp(" + name + ",*)\n";
++    MockEventQueue queue;
++    Config parsed(&queue);
++    std::istringstream input("section: options\n  " + line.toStdString() + "\nend\n");
++    std::ostringstream persisted;
++    try {
++      input >> parsed;
++      persisted << parsed;
++    } catch (const ServerConfigReadException &error) {
++      failed.append(line + QStringLiteral(": ") + QString::fromUtf8(error.what()));
++      continue;
++    }
++    if (persisted.str().find(expected) == std::string::npos)
++      failed.append(line + QStringLiteral(" is read as another key"));
++  }
++  QVERIFY2(failed.isEmpty(), qPrintable(failed.join(QStringLiteral("; "))));
++}
++
+ void ServerConfigTests::microphoneHotkeyDeliversTypedMode()
+ {
+   using Mode = InputFilter::MicrophoneAction::Mode;
+diff --git a/src/unittests/server/ServerConfigTests.h b/src/unittests/server/ServerConfigTests.h
+index 1e55d30..78b992f 100644
+--- a/src/unittests/server/ServerConfigTests.h
++++ b/src/unittests/server/ServerConfigTests.h
+@@ -14,6 +14,7 @@ private Q_SLOTS:
+   void microphoneHotkeyDeliversTypedMode();
+   void lockGroupHotkeyRoundTrips();
+   void lightScreensHotkeyRoundTripsAndFires();
++  void everyKeyInARuleIsReadBack();
+   void equalityCheck_diff_options();
+   void equalityCheck_diff_alias();
+   void equalityCheck_diff_filters();

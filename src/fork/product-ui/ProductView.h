@@ -3,6 +3,7 @@
 
 #include "common/Action.h"
 #include "common/Hotkey.h"
+#include "discovery/recovery.h"
 #include "gui/config/ComputerList.h"
 #include "workbench.h"
 
@@ -21,6 +22,8 @@
 #include <QWidget>
 
 #include <array>
+#include <functional>
+#include <optional>
 #include <utility>
 
 class MainWindow;
@@ -51,6 +54,7 @@ private:
 };
 class ComputerSetupModel;
 class ComputerSetupView;
+class FileNameLabel;
 class PeerPanel;
 class QButtonGroup;
 class QBoxLayout;
@@ -60,6 +64,7 @@ class QGridLayout;
 class QHBoxLayout;
 class QKeyEvent;
 class QLineEdit;
+class QProcess;
 class QPushButton;
 class QSlider;
 class QSpinBox;
@@ -97,6 +102,7 @@ class ProductView : public QWidget
 
 public:
   explicit ProductView(MainWindow &window, const ProductView *previous = nullptr);
+  ~ProductView() override;
   static QIcon applicationIcon();
   static void prepareApplication();
   static QString styleSheetForWindow();
@@ -111,11 +117,16 @@ public:
   void showServerSettings() { selectPage(ServerSettings); }
   void showDiagnostics();
   void editDevicePermissions() { selectPage(Permissions); }
+  // True when the core was using an address found on the network. It goes back to the address in the settings.
+  bool refuseFoundController();
+  void choseController(const QString &fingerprint);
   void recordEvent(const QString &type, const QString &device = {}, const QString &other = {});
   static QIcon trayIcon(bool symbolic);
 
 protected:
   void resizeEvent(QResizeEvent *event) override;
+  void showEvent(QShowEvent *event) override;
+  void hideEvent(QHideEvent *event) override;
   bool eventFilter(QObject *object, QEvent *event) override;
 
 private:
@@ -126,10 +137,12 @@ private:
     Scrolling, Automation, Advanced, PageCount
   };
 
-  // The first three follow kBindingTypes.
-  enum ShortcutId { LockShortcut, CaptureShortcut, ImeShortcut, FileShortcut, ClientFileShortcut, ShortcutCount };
+  // The first four follow kBindingTypes.
+  enum ShortcutId {
+    LockShortcut, LightShortcut, CaptureShortcut, ImeShortcut, FileShortcut, ClientFileShortcut, ShortcutCount
+  };
 
-  enum CapabilityId { Pointer, Clipboard, Screenshot, FileTransfer, Microphone, Lock, CapabilityCount };
+  enum CapabilityId { Pointer, Clipboard, Screenshot, FileTransfer, Microphone, Sound, Lock, CapabilityCount };
   struct Capability
   {
     QLabel *mark = nullptr;
@@ -146,10 +159,23 @@ private:
 
   QWidget *addPage(Page page, const QString &title, const QString &description);
   void buildDevices(QWidget *page);
+  void buildFoundControllers(QVBoxLayout *layout);
+  void startSearch();
+  bool searchWanted() const;
+  void updateSearch();
+  void showFoundController(const deskskim::discovery::Controller &controller);
+  void keepFoundControllers(const QStringList &identities);
+  void refreshFoundControllers(bool started);
   void buildDeviceDetails(QVBoxLayout *layout);
   void arrangeCapabilities(bool self);
   void addDevice();
   void showDeviceOptions();
+  void setPointerSpeed(const QString &device, double speed);
+  bool applyPointerSpeeds();
+  void setSoundStick(const QString &device);
+  bool applySoundStick();
+  void refreshSoundStick(const QString &name, const deskskim::WorkbenchDevice &device, bool windows);
+  void rememberCoreSettings();
   void managePairedDevices();
   QList<std::pair<Fingerprint, QString>> pairedDevices() const;
   void copyAddress(QPushButton *source);
@@ -194,6 +220,12 @@ private:
   void shareMicrophone();
   void rememberMicrophone(bool on);
   void restartCore();
+  QString pairedController() const;
+  void followRecovery();
+  void lookForController();
+  void useFoundAddress(const QString &address);
+  void reachedController(const QString &fingerprint, const QString &address);
+  void rememberController(const QString &fingerprint);
 
   void editRole();
   void updateAddress();
@@ -219,17 +251,52 @@ private:
   void installVirtualMicrophone();
   void selectAudioOutput(const QString &id);
 #endif
+  void buildReturnAudio(QVBoxLayout *layout);
+  void refreshReturnAudio();
+  bool returnedCanPlay() const;
+  std::pair<QString, bool> returnedText() const;
+  std::pair<QString, bool> returningText() const;
+  void checkReturnAudio();
+  void followReturnCheck();
+  void stopReturnCheck();
+  void restoreReturnState();
   void refreshInputSources();
   int receivedLevel() const;
   void showReceivedLevel();
 
   MainWindow &m_window;
   QVariantMap m_coreSettings;
+  QVariantMap m_corePointerSpeeds;
+  QString m_coreSoundStick;
   deskskim::WorkbenchState m_state;
   deskskim::WorkbenchState m_lastObserved;
   bool m_audioReceiving = false;
   bool m_pointerHere = false;
   QDeadlineTimer m_microphoneRequest;
+  deskskim::discovery::Recovery *m_recovery = nullptr;
+  static inline std::optional<deskskim::discovery::Finder::Setup> finderSetup; // only for tests
+  deskskim::discovery::Finder *m_finder = nullptr; // for the list, only while it is on screen
+  bool m_searchWanted = false;
+  static bool returnCaptureSupported();
+  static inline std::optional<bool> returnSupported; // only for tests
+  static inline QString returnProgram;               // only for tests
+  QPointer<QProcess> m_returnCheck;        // may wait for the user to answer the system
+  QString m_returnOver;                    // how the sound of this connection ended before the check, if it did
+  QString m_returnProblem;                 // what it found, a name from return_state.h
+  struct FoundController
+  {
+    QString identity;
+    QString address; // with the port when it is not the usual one
+    QFrame *line = nullptr;
+    FileNameLabel *name = nullptr;
+    QLabel *details = nullptr;
+    QPushButton *connect = nullptr;
+  };
+  QList<FoundController> m_found;
+  std::function<void()> m_switchAddress; // starts or restarts the core
+  QDeadlineTimer m_switching;            // while it does
+  QTimer m_answered;                     // since the controller was reached without accepting a session
+  bool m_chosenRefused = false;          // somebody unknown answers at the chosen address, the found one is next
   ComputerList m_layoutComputers;
   ComputerList m_savedComputers;
   bool m_layoutExternal = false;
@@ -280,6 +347,7 @@ private:
   QComboBox *m_screenLock = nullptr;
   QCheckBox *m_relativeMouse = nullptr;
   QCheckBox *m_invertScroll = nullptr;
+  QCheckBox *m_smoothScrolling = nullptr;
   QComboBox *m_scrollSpeed = nullptr;
   QCheckBox *m_keyboardLayout = nullptr;
   QCheckBox *m_detailedLog = nullptr;
@@ -299,6 +367,16 @@ private:
   QFrame *m_sender = nullptr;
   QFrame *m_receiver = nullptr;
   QCheckBox *m_shareMicrophone = nullptr;
+  QFrame *m_returned = nullptr;  // on the controller: the sound of the other computers
+  QLabel *m_returnedText = nullptr;
+  QPushButton *m_allowReturned = nullptr;
+  QFrame *m_returning = nullptr; // on a controlled computer: its own sound
+  QCheckBox *m_returnAudio = nullptr;
+  QFrame *m_soundStickLine = nullptr;
+  QLabel *m_soundStickMark = nullptr;
+  QLabel *m_soundStickText = nullptr;
+  QCheckBox *m_soundStick = nullptr;
+  QLabel *m_returningText = nullptr;
   QFrame *m_receiverApp = nullptr;
   QFrame *m_receiverCheck = nullptr;
   LevelMeter *m_receiverMeter = nullptr;
@@ -350,6 +428,11 @@ private:
   QLabel *m_offlineTitle = nullptr;
   QStringList m_dropped; // screens that went away while sharing kept running
   QWidget *m_connection = nullptr;
+  QFrame *m_foundPanel = nullptr;
+  QFrame *m_foundCard = nullptr;
+  QFrame *m_noneFound = nullptr;
+  QLabel *m_noneTitle = nullptr;
+  QPushButton *m_searchAgain = nullptr;
   QFrame *m_reconnect = nullptr;
   QLabel *m_reconnectText = nullptr;
   QFrame *m_encryptionNotice = nullptr;
@@ -361,11 +444,13 @@ private:
   QComboBox *m_receiveFiles = nullptr;
   QPushButton *m_receiveFolder = nullptr;
   QCheckBox *m_receiveLinks = nullptr;
+  QCheckBox *m_encryptPhone = nullptr;
   QFrame *m_clientPermissions = nullptr;
   QCheckBox *m_allowLock = nullptr;
   QCheckBox *m_allowIme = nullptr;
   QCheckBox *m_allowVoice = nullptr;
   QLineEdit *m_address = nullptr;
+  QLabel *m_addressNote = nullptr;
   QPushButton *m_changeAddress = nullptr;
   QLabel *m_permissionsTitle = nullptr;
   QString m_connectedHost; // its name once known, otherwise the address

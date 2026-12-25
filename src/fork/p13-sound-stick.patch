@@ -1,0 +1,84 @@
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -117,7 +117,8 @@
+ 
+ void ServerApp::requestWorkbenchAction(const QString &action)
+ {
+-  const bool audioChoice = action.size() <= 1024 && (action.startsWith("source:") || action.startsWith("fixed:"));
++  const bool audioChoice = action.size() <= 1024 && (action.startsWith("source:") || action.startsWith("fixed:") ||
++                                                      action.startsWith("soundStick:"));
+   if (!audioChoice && action != "returnPrimary" && action != "follow" && action != "fixed" && action != "pause" &&
+       action != "off" && action != "mouseShakeOn" && action != "mouseShakeOff" && action != "recheckTrust" &&
+       !deskskim::product::parsePointerSpeedAction(action))
+@@ -707,6 +708,9 @@
+         m_microphoneSource = *choice;
+         m_listener->setMicrophoneSource(m_microphoneSource);
+       }
++    } else if (m_listener && action.startsWith("soundStick:")) {
++      if (const auto choice = decodeMicrophoneChoice(action))
++        m_listener->setSoundStick(*choice);
+     }
+   });
+ 
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -112,6 +112,7 @@
+           socket->write(bytes.constData(), bytes.size());
+       }
+     });
++    m_soundStick = Settings::value(deskskim::product::kSoundStick).toString();
+   }
+   if (m_server->clipboardExtensionRequested()) {
+     m_clipboardRelay = std::make_unique<deskskim::ClipboardRelay>();
+@@ -537,13 +538,29 @@
+ 
+ void ClientListener::focusChanged()
+ {
+-  if (m_returnTimer)
+-    m_return->focus(m_server->activeInputGeneration(), std::chrono::steady_clock::now());
++  if (!m_returnTimer)
++    return;
++  // Every connection has a new session, so the chosen device is looked up by its name.
++  QUuid chosen;
++  if (!m_soundStick.isEmpty()) {
++    for (const auto &peer : m_server->lockTargets()) {
++      if (peer.name == m_soundStick)
++        chosen = peer.inputSession;
++    }
++  }
++  m_return->stick(chosen);
++  m_return->focus(m_server->activeInputGeneration(), std::chrono::steady_clock::now());
+ }
+ 
++void ClientListener::setSoundStick(const QString &device)
++{
++  m_soundStick = device;
++  focusChanged();
++}
++
+ void ClientListener::updateReturn()
+ {
+-  m_return->focus(m_server->activeInputGeneration(), std::chrono::steady_clock::now());
++  focusChanged();
+   for (auto next = m_extensions.begin(); next != m_extensions.end();) {
+     const auto current = next++;
+     if (current->second.returnsAudio && !readReturn(current->first))
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -80,6 +80,8 @@
+   void setMicrophoneSource(const QString &source);
+   // The mouse went to another computer: the sound changes at once and not with the next timer.
+   void focusChanged();
++  // The device that is heard here wherever the mouse is, empty for none.
++  void setSoundStick(const QString &device);
+   void cancelCapture();
+   bool capturingArea() const { return m_capture != nullptr; }
+ 
+@@ -176,6 +178,7 @@
+   std::unique_ptr<deskskim::ReturnController> m_return;
+   EventQueueTimer *m_returnTimer = nullptr; // only while a device could send
+   QString m_heard;
++  QString m_soundStick;
+   EventQueueTimer *m_lockTimer = nullptr;
+   std::unique_ptr<deskskim::LockBatch> m_lockBatch;
+   QDeadlineTimer m_localLockDue;

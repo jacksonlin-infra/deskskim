@@ -1,5 +1,7 @@
+#include "base/Log.h"
 #include "common/Settings.h"
 #include "net/ExtensionProtocol.h"
+#include "net/LockAction.h"
 #include "net/SecureSocket.h"
 #include "peer_process.h"
 #include "peer_store.h"
@@ -25,6 +27,13 @@ void ClientListener::startDesktopPeer()
 void ClientListener::stopDesktopPeer()
 {
   m_peer.reset();
+}
+void ClientListener::lightScreens()
+{
+  // Like locking, it works on this computer whether or not others can be reached.
+  LOG_INFO("display asked to light up: %s", deskskim::requestDisplayOn() ? "requested" : "not supported on this desktop");
+  if (!m_peer || !m_peer->send({{"op", "lightScreens"}}))
+    LOG_WARN("cannot light the displays of other computers without the paired connection");
 }
 
 void ClientListener::acceptDesktop(SecureSocket *socket, const QByteArray &request, bool data)

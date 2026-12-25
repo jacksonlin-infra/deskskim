@@ -24,14 +24,17 @@ const T = {
     shotStart: 'Drag a box over the picture on the MacBook.', shotAct: 'Capture for me', shotDoc: 'Trip plan', shotEmpty: 'Your capture will be pasted here.', shotDone: 'Captured on the MacBook, pasted on Windows.',
     micStart: 'Simulated. This page does not use your microphone.', micOn: 'The MacBook hears the microphone on the Windows PC.', micAct: 'Turn it on', micStop: 'Turn it off', micApp: 'Dictation', micLabel: 'Share microphone',
     micText: 'Please book the small room for Thursday, and send everyone the new agenda before lunch.',
-    lockStart: 'Press the keys to lock both computers.', locked: 'Both computers are locked.', unlock: 'Run it again', lockLabel: 'Lock all devices, Ctrl Alt L', lockApp: 'Slides', lockWord: 'Locked',
+    phoneStart: 'Scan the code with the phone to begin.', phoneAct: 'Scan it', phone: 'Phone', scanTitle: 'Scan with your phone', camera: 'Camera', phoneOn: 'Connected. Click a file to send it across.', phoneSent: 'Delivered. Try sending one back.', online: 'Connected', fromPhone: 'On this phone', photoFile: 'photo.jpg',
+    soundStart: 'Simulated, no sound plays here. Move the pointer onto the MacBook.', soundOn: 'The MacBook now plays through the Windows controller.', soundOff: 'Back on Windows, the MacBook goes quiet.', soundStick: 'Sound Stick is on. The MacBook keeps playing wherever the pointer is.', stickOn: 'Turn on Sound Stick', stickOff: 'Turn off Sound Stick', song: 'Lake weekend', hears: 'Playing MacBook', quiet: 'Speakers', goWin: 'Move the pointer to the Windows PC', goMac: 'Move the pointer to the MacBook',
+    lockStart: 'Press the keys to lock both computers.', locked: 'Both computers are locked, and the screens go dark.', wakeStart: 'You are back. Press the other keys.', lit: 'Both screens are on, and still locked.', wakeLabel: 'Turn on all screens, Ctrl Alt P', unlock: 'Run it again', lockLabel: 'Lock all devices, Ctrl Alt L', lockApp: 'Slides', lockWord: 'Locked',
     pair: 'Codes match, approve', again: 'Pair again', compare: 'Compare the code', paired: 'Connected',
     shots: {
-      'main-device': ['Drag screens to match your desk. The green lines mark the edges the pointer can cross.', 'DeskSkim Devices page with five screens on a dotted board'],
-      'main-sharing': ['Drop files on a device, and find recent transfers below.', 'DeskSkim Files page with four online devices and recent transfers'],
+      'main-device': ['Drag screens to match your desk. The purple mark shows which computer Sound Stick keeps playing.', 'DeskSkim Devices page with four screens on a dotted board and Sound Stick turned on'],
+      'main-sharing': ['Drop files on a device, and find recent transfers below.', 'DeskSkim Files page with connected devices, a phone, and recent transfers'],
+      'phone-code': ['Scan this code with a phone on the same network to swap files in its browser.', 'DeskSkim window with a QR code for connecting a phone'],
       'main-shortcut': ['Set the shortcuts for locking, capturing, and opening the file window.', 'DeskSkim Shortcuts page'],
       'main-setting': ['Permissions, microphone, switching, and automation are all in Settings.', 'DeskSkim Settings page'],
-      'slaver-device': ['A controlled Mac shows who is in control and what they may do.', 'DeskSkim Connect page on a controlled Mac'],
+      'slaver-device': ['Controllers on the same network show up by themselves. Pick one and compare the code.', 'DeskSkim Connect page on a controlled Mac'],
     },
     version: v => `Version ${v}. Free and open source. Install the matching package on each computer.`,
   },
@@ -47,14 +50,17 @@ const T = {
     shotStart: '在 MacBook 的图片上拖出一个方框。', shotAct: '替我截一张', shotDoc: '出行计划', shotEmpty: '截图会粘贴到这里。', shotDone: '在 MacBook 上截图，粘贴到了 Windows。',
     micStart: '这里是模拟效果，网页不会使用你的麦克风。', micOn: 'MacBook 正在使用 Windows 电脑的麦克风。', micAct: '打开麦克风', micStop: '关闭麦克风', micApp: '听写', micLabel: '共享麦克风',
     micText: '请帮我订周四的小会议室，午饭前把新的议程发给大家。',
-    lockStart: '按下这组快捷键，两台电脑一起锁屏。', locked: '两台电脑都已锁屏。', unlock: '再试一次', lockLabel: '锁定全部设备，Ctrl Alt L', lockApp: '幻灯片', lockWord: '已锁定',
+    phoneStart: '先用手机扫一下电脑上的二维码。', phoneAct: '扫码', phone: '手机', scanTitle: '用手机扫码传文件', camera: '相机', phoneOn: '已连接。点任意一个文件，把它传过去。', phoneSent: '已送达。试试再发回去。', online: '已连接', fromPhone: '这台手机上的文件', photoFile: '照片.jpg',
+    soundStart: '这里是模拟效果，不会发出声音。把鼠标移到 MacBook 上。', soundOn: 'MacBook 的声音正从 Windows 主控播放。', soundOff: '鼠标回到 Windows，MacBook 的声音就停了。', soundStick: 'Sound Stick 已打开。鼠标在哪，都一直播放 MacBook。', stickOn: '打开 Sound Stick', stickOff: '关闭 Sound Stick', song: '湖边的周末', hears: '正在播放 MacBook', quiet: '扬声器', goWin: '把鼠标移到 Windows 电脑', goMac: '把鼠标移到 MacBook',
+    lockStart: '按下这组快捷键，两台电脑一起锁屏。', locked: '两台电脑都已锁屏，屏幕也熄了。', wakeStart: '你回来了，按另一组快捷键。', lit: '两块屏幕都亮了，仍然是锁定状态。', wakeLabel: '点亮全部屏幕，Ctrl Alt P', unlock: '再试一次', lockLabel: '锁定全部设备，Ctrl Alt L', lockApp: '幻灯片', lockWord: '已锁定',
     pair: '配对码一致，允许连接', again: '重新配对', compare: '请核对配对码', paired: '已连接',
     shots: {
-      'main-device': ['拖动屏幕，摆成桌上的样子。绿线就是鼠标能穿过的边。', 'DeskSkim 设备页，五块屏幕排在点阵画布上'],
-      'main-sharing': ['把文件拖到设备上发送，下方是最近的传输。', 'DeskSkim 文件页，四台在线设备和最近的文件'],
+      'main-device': ['拖动屏幕，摆成桌上的样子。紫色标记的那台打开了 Sound Stick，会一直播放。', 'DeskSkim 设备页，四块屏幕排在点阵画布上，其中一台打开了 Sound Stick'],
+      'main-sharing': ['把文件拖到设备上发送，下方是最近的传输。', 'DeskSkim 文件页，在线设备、手机和最近的文件'],
+      'phone-code': ['用同一个网络里的手机扫码，就能在浏览器里收发文件。', 'DeskSkim 的手机扫码窗口'],
       'main-shortcut': ['设置锁屏、截图和打开文件窗口的快捷键。', 'DeskSkim 快捷操作页'],
       'main-setting': ['权限、麦克风、切换和自动化都在设置里。', 'DeskSkim 设置页'],
-      'slaver-device': ['被控的 Mac 会显示谁在控制，以及允许对方做什么。', 'Mac 被控端的连接页'],
+      'slaver-device': ['同一个网络里的主控会自己列出来，选一台，核对配对码。', 'Mac 被控端的连接页'],
     },
     version: v => `当前版本 ${v}，免费开源。每台电脑装对应的安装包。`,
   },
@@ -379,7 +385,16 @@ const seen = (el, run, margin = '0px') => { const io = new IntersectionObserver(
   set(); onLang.push(draw);
 }
 
-/* Clipboard, files, capture, microphone, lock ---------------------------- */
+/* Film ------------------------------------------------------------------- */
+{
+  const film = $('#filmVideo'), marks = $$('#marks button');
+  onLang.push(() => { const src = `site/film-${lang}.mp4`; film.setAttribute('aria-label', titles[lang]); if (film.getAttribute('src') === src) return; film.poster = `site/film-${lang}.jpg`; film.src = src; });
+  const ends = [12, 18, 24, 36, 40];
+  film.addEventListener('timeupdate', () => marks.forEach((b, i) => b.setAttribute('aria-current', film.currentTime >= +b.dataset.at && film.currentTime < ends[i])));
+  marks.forEach(b => { b.onclick = () => { const go = () => { film.currentTime = +b.dataset.at; }; if (film.readyState) go(); else film.addEventListener('loadedmetadata', go, { once: true }); film.play().catch(() => {}); film.scrollIntoView({ block: 'nearest', behavior: calm ? 'auto' : 'smooth' }); }; });
+}
+
+/* Clipboard, files, phone, sound, capture, microphone, lock --------------- */
 {
   const duo = $('#duo'), fx = new Fx($('.fx', duo)), say = $('#say'), act = $('#act'), tabs = $$('[role=tab]');
   const face = { win: $('[data-side=win] .face'), mac: $('[data-side=mac] .face') }, other = { win: 'mac', mac: 'win' };
@@ -477,6 +492,47 @@ const seen = (el, run, margin = '0px') => { const io = new IntersectionObserver(
       draw(); tell(t.fileStart); button();
     },
 
+    phone() {
+      let busy = false; const have = { win: ['pdf'], mac: ['img'] }, name = { pdf: t.report, img: t.photoFile };
+      const code = `<i class="qr" style="background-image:url(screenshot/phone-code${lang === 'zh' ? '' : '-en'}.png)"></i>`;
+      face.win.innerHTML = wrap(t.scanTitle, `<div class="scan">${code}<code>192.168.1.20:24882</code></div>`);
+      face.mac.innerHTML = `<button type="button" class="cam">${code}<span>${t.camera}</span></button>`;
+      const list = (side, fresh) => `<div class="icons">${have[side].map(k => `<button type="button" class="ico ${fresh === side + k ? 'wait' : ''}" data-k="${k}">${icon[k]}<span>${name[k]}</span></button>`).join('')}</div>`;
+      const draw = fresh => {
+        face.win.innerHTML = list('win', fresh); face.mac.innerHTML = `<div class="web"><b>Studio-PC<span>${t.online}</span></b>${list('mac', fresh)}</div>`;
+        for (const side of ['win', 'mac']) $$('.ico', face[side]).forEach(el => { el.onclick = () => send(el.dataset.k, side, fx.box($('svg', el))); });
+      };
+      async function send(kind, side, from) {
+        if (busy) return; busy = true; const mine = turn, to = other[side]; have[to] = have[to].filter(k => k !== kind).concat(kind); draw(to + kind);
+        const goal = $(`[data-k="${kind}"] svg`, face[to]); await fx.fly(iconDots(kind), from, fx.box(goal)); if (mine !== turn) return;
+        goal.parentNode.classList.remove('wait'); const b = fx.box(goal); fx.burst(b.x + b.w / 2, b.y + b.h / 2, 0, 24, 3.2); tell(t.phoneSent); busy = false;
+      }
+      const link = () => { const b = fx.box(face.mac); draw(); fx.burst(b.x + b.w / 2, b.y + b.h / 2, 0, 50, 3.2); tell(t.phoneOn); button(); };
+      $('.cam', face.mac).onclick = link; button(t.phoneAct, link); tell(t.phoneStart);
+    },
+
+    sound() {
+      let at = 'win', stick = false, live = true, owed = 0, lastT = 0; const bars = n => `<span class="wave" aria-hidden="true">${'<i></i>'.repeat(n)}</span>`;
+      face.win.innerHTML = `<button type="button" class="sound" aria-label="${t.goWin}"><svg viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500z"/><path d="M15.500 9a4 4 0 010 6M18 6.500a8 8 0 010 11"/></svg><b></b>${bars(22)}</button>`;
+      face.mac.innerHTML = `<button type="button" class="song" aria-label="${t.goMac}"><i></i><span>${t.song}</span>${bars(16)}<em>Sound Stick</em></button>`;
+      const box = $('.sound', face.win), song = $('.song', face.mac), a = $$('.wave i', box), b = $$('.wave i', song), arrow = $('#cursor').cloneNode(true); arrow.removeAttribute('id'); duo.append(arrow);
+      const on = () => stick || at === 'mac';
+      const level = (i, n, now) => Math.max(.08, (Math.sin(now / 130 + i * .9) * .3 + Math.sin(now / 71 + i * 1.700) * .25 + .5) * (.35 + .65 * Math.sin(Math.PI * (i + .5) / n)));
+      const aim = () => { const f = fx.box(face[at]); arrow.style.transform = `translate(${f.x + f.w * .74}px,${f.y + f.h * .3}px)`; };
+      const paint = () => { box.classList.toggle('live', on()); song.classList.toggle('live', on()); song.classList.toggle('stuck', stick); $('b', box).textContent = on() ? t.hears : t.quiet; act.textContent = stick ? t.stickOff : t.stickOn; if (!on() || calm) a.forEach((e, i) => { e.style.transform = on() ? `scaleY(${level(i, a.length, 500)})` : ''; }); aim(); };
+      const frame = now => {
+        if (!live) return; const dt = Math.min(now - lastT, 60); lastT = now;
+        b.forEach((e, i) => { e.style.transform = `scaleY(${level(i, b.length, now)})`; }); if (on()) a.forEach((e, i) => { e.style.transform = `scaleY(${level(i, a.length, now - 260)})`; });
+        owed += on() ? dt : 0; while (owed > 22) { owed -= 22; const f = fx.box(song), w = fx.box($('svg', box)), y = f.y + f.h * rnd(.4, .8), to = [w.x + w.w / 2 + rnd(-24, 24), w.y + w.h / 2 + rnd(-24, 24)]; fx.add({ x: f.x + rnd(0, 40), y, to, mx: (f.x + to[0]) / 2, my: Math.min(y, to[1]) - rnd(10, 100), life: rnd(700, 1100), size: rnd(2.500, 6), color: [INDIGO, GREEN, '#fff', CORAL][Math.floor(rnd(0, 4))], fade: true }); }
+        requestAnimationFrame(frame);
+      };
+      const go = side => { if (side === at) return; at = side; paint(); tell(stick ? t.soundStick : side === 'mac' ? t.soundOn : t.soundOff); };
+      for (const [side, el] of [['win', box], ['mac', song]]) { el.onclick = () => go(side); el.onpointerenter = e => { if (e.pointerType === 'mouse') go(side); }; }
+      button(t.stickOn, () => { stick = !stick; paint(); tell(stick ? t.soundStick : at === 'mac' ? t.soundOn : t.soundOff); });
+      paint(); tell(t.soundStart); if (!calm) requestAnimationFrame(frame);
+      const ro = new ResizeObserver(aim); ro.observe(duo); stop = () => { live = false; ro.disconnect(); arrow.remove(); };
+    },
+
     shot() {
       let busy = false;
       face.win.innerHTML = wrap(t.shotDoc, `<p>${t.shotEmpty}</p>`);
@@ -526,26 +582,35 @@ const seen = (el, run, margin = '0px') => { const io = new IntersectionObserver(
     },
 
     lock() {
-      const open = () => {
-        face.win.innerHTML = wrap(t.notes, `<p>${t.clipText}</p><p>${t.clipText2}</p>`); face.mac.innerHTML = wrap(t.lockApp, `<img src="${photoUrl}" alt="${t.picture}" style="border-radius:8px">`);
-        tell(t.lockStart); act.hidden = true; $('.keybtn', duo)?.remove();
-        const k = Object.assign(document.createElement('button'), { type: 'button', className: 'keybtn', innerHTML: '<span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>L</kbd></span>' }); k.setAttribute('aria-label', t.lockLabel); act.before(k);
+      // One set of keys below the screens. Pressing it sends a wave of particles to both.
+      const keys = (letter, label, colors, run) => {
+        $('.keybtn', duo)?.remove(); button();
+        const k = Object.assign(document.createElement('button'), { type: 'button', className: 'keybtn', innerHTML: `<span class="keys"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>${letter}</kbd></span>` }); k.setAttribute('aria-label', label); act.before(k);
         k.onclick = async () => {
           const mine = turn; k.classList.add('hit'); k.onclick = null; const f = fx.box(k);
-          for (const side of ['win', 'mac']) { const b = fx.box(face[side]); for (let i = 0; i < 70; i++) { const x = f.x + rnd(0, f.w), to = [b.x + rnd(0, b.w), b.y + 14]; fx.add({ x, y: f.y, to, mx: (x + to[0]) / 2, my: b.y + b.h * rnd(.2, .9), life: rnd(350, 620), size: rnd(3, 7), color: i % 2 ? INDIGO : GREEN, fade: true }); } }
-          await sleep(calm ? 0 : 430); if (mine !== turn) return;
+          for (const side of ['win', 'mac']) { const b = fx.box(face[side]); for (let i = 0; i < 70; i++) { const x = f.x + rnd(0, f.w), to = [b.x + rnd(0, b.w), b.y + 14]; fx.add({ x, y: f.y, to, mx: (x + to[0]) / 2, my: b.y + b.h * rnd(.2, .9), life: rnd(350, 620), size: rnd(3, 7), color: colors[i % 2], fade: true }); } }
+          await sleep(calm ? 0 : 430); if (mine === turn) run(mine);
+        };
+        return k;
+      };
+      const open = () => {
+        face.win.innerHTML = wrap(t.notes, `<p>${t.clipText}</p><p>${t.clipText2}</p>`); face.mac.innerHTML = wrap(t.lockApp, `<img src="${photoUrl}" alt="${t.picture}" style="border-radius:8px">`); tell(t.lockStart);
+        return keys('L', t.lockLabel, [INDIGO, GREEN], async mine => {
           const now = new Date(), time = `${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`;
           for (const side of ['win', 'mac']) face[side].insertAdjacentHTML('beforeend', `<div class="lockface"><b>${time}</b><span>${t.lockWord}</span></div>`);
-          k.remove(); button(t.unlock, open); act.focus({ preventScroll: true }); tell(t.locked);
-        };
+          tell(t.locked); await sleep(calm ? 400 : 1300); if (mine !== turn) return;
+          for (const side of ['win', 'mac']) face[side].insertAdjacentHTML('beforeend', '<div class="lockface off"></div>');
+          keys('P', t.wakeLabel, ['#ffd84d', MINT], () => { $$('.lockface.off', duo).forEach(e => e.remove()); $('.keybtn', duo).remove(); tell(t.lit); button(t.unlock, () => open().focus({ preventScroll: true })); act.focus({ preventScroll: true }); }).focus({ preventScroll: true });
+          tell(t.wakeStart);
+        });
       };
-      button(); open(); stop = () => $('.keybtn', duo)?.remove();
+      open(); stop = () => $('.keybtn', duo)?.remove();
     },
   };
   function show(id, focus) {
     stop(); stop = () => {}; turn++; current = id; fx.p = [];
     for (const tab of tabs) { const on = tab.dataset.demo === id; tab.setAttribute('aria-selected', on); tab.tabIndex = on ? 0 : -1; if (on && focus) tab.focus(); }
-    duo.setAttribute('aria-labelledby', 't-' + id); demos[id]();
+    duo.setAttribute('aria-labelledby', 't-' + id); duo.classList.toggle('phone', id === 'phone'); $('[data-side=mac] p', duo).textContent = id === 'phone' ? t.phone : 'MacBook'; demos[id]();
   }
   tabs.forEach((tab, i) => {
     tab.setAttribute('aria-controls', 'duo'); tab.onclick = () => { show(tab.dataset.demo); const bar = tab.parentNode; if (bar.scrollWidth > bar.clientWidth) bar.scrollTo({ left: tab.offsetLeft - 40, behavior: calm ? 'auto' : 'smooth' }); };

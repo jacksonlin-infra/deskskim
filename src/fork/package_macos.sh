@@ -20,11 +20,31 @@ plutil -replace CFBundleVersion -string "$version" "$bundle/Contents/Info.plist"
 "$qt/bin/macdeployqt" "$bundle" \
   "-executable=$bundle/Contents/MacOS/deskskim-core" \
   "-executable=$bundle/Contents/MacOS/deskskim-clipboard" \
-  "-executable=$bundle/Contents/MacOS/deskskim-audio-receiver"
+  "-executable=$bundle/Contents/MacOS/deskskim-audio-receiver" \
+  "-executable=$bundle/Contents/MacOS/deskskim-audio-sender" \
+  "-executable=$bundle/Contents/MacOS/deskskim-phone"
 # Every line icon, switch and menu arrow is an SVG. Without this plugin they are silently blank.
 for part in PlugIns/imageformats/libqsvg.dylib Frameworks/QtSvg.framework; do
   if [[ ! -e $bundle/Contents/$part ]]; then
     echo "Missing $part in the package. Install the Qt SVG module." >&2
+    exit 1
+  fi
+done
+# Without the text macOS refuses to let DeskSkim capture the sound of this Mac, and does not even ask.
+plutil -extract NSAudioCaptureUsageDescription raw -o /dev/null "$bundle/Contents/Info.plist"
+# The README promises macOS 12. Without a deployment target the programs are built for the macOS version of this computer.
+for program in "$bundle"/Contents/MacOS/*; do
+  minimum=$(vtool -show-build "$program" | awk '$1 == "minos" { print $2; exit }')
+  if [[ $minimum != 12.0 ]]; then
+    echo "$program is built for macOS $minimum. Build it with CMAKE_OSX_DEPLOYMENT_TARGET=12.0." >&2
+    exit 1
+  fi
+done
+# The functions for it came with macOS 14.2. A program that needs them does not start on an older one.
+for program in "$bundle"/Contents/MacOS/*; do
+  symbols=$(nm -m "$program")
+  if grep "undefined" <<< "$symbols" | grep "ProcessTap\|CATapDescription" | grep -v " weak "; then
+    echo "$program would not start on macOS versions before 14.2." >&2
     exit 1
   fi
 done

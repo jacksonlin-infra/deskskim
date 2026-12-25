@@ -1,0 +1,36 @@
+--- a/src/wl_input.c
++++ b/src/wl_input.c
+@@ -258,9 +258,14 @@
+ 	wlKeyRaw(ctx, key, state);
+ }
+ 
++static int wheel_remainder_x;
++static int wheel_remainder_y;
++
+ void wlKeyReleaseAll(struct wlContext *ctx)
+ {
+ 	size_t i;
++	/* Leaving the screen also drops any partial wheel step. */
++	wheel_remainder_x = wheel_remainder_y = 0;
+ 	for (i = 0; i < ctx->input.key_press_state_len; ++i) {
+ 		while (ctx->input.key_press_state[i]) {
+ 			logDbg("Release all: key %zd, pressed %d times", i, ctx->input.key_press_state[i]);
+@@ -289,5 +294,17 @@
+ }
++
++#include "wheel.h"
++
+ void wlMouseWheel(struct wlContext *ctx, signed short dx, signed short dy)
+ {
+-	ctx->input.mouse_wheel(&ctx->input, dx, dy);
++	int steps_x = wheel_steps(&wheel_remainder_x, dx);
++	int steps_y = wheel_steps(&wheel_remainder_y, dy);
++
++	while (steps_x || steps_y) {
++		const int step_x = (steps_x > 0) - (steps_x < 0);
++		const int step_y = (steps_y > 0) - (steps_y < 0);
++		ctx->input.mouse_wheel(&ctx->input, step_x * wheel_delta, step_y * wheel_delta);
++		steps_x -= step_x;
++		steps_y -= step_y;
++	}
+ }

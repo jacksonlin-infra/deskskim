@@ -22,7 +22,7 @@ cd deskskim
 - a C++20 compiler: Xcode command line tools on macOS, GCC on Linux, or the x64 MSVC developer environment on Windows
 - Qt 6.7 or later with LinguistTools, SVG, and Translations. The release packages use Qt 6.9.3, and the packaging scripts expect that version.
 - OpenSSL 3 development files
-- on Linux, the [platform packages Deskflow needs](../upstream/deskflow/docs/dev/build.md)
+- on Linux, the [platform packages Deskflow needs](../upstream/deskflow/docs/dev/build.md) and the PipeWire development files, `libpipewire-0.3-dev` on Ubuntu
 
 ## Build
 
@@ -68,7 +68,7 @@ Run this in the x64 MSVC developer environment. The installer needs [Inno Setup 
 python src/fork/package_windows.py --build <work>/build --source <work>/src --openssl-bin <OpenSSL-bin> --msvc-redist <x64-Microsoft.VC143.CRT> --qt-sbom <Qt>/sbom --notices src/fork/licenses --version <version> --installer dist/DeskSkim-setup.exe
 ```
 
-Add `--output <file.zip>` to create a portable ZIP as well.
+Add `--output <file.zip>` to create a portable ZIP as well. The installer adds Windows Firewall rules, the portable version does not.
 
 ### Ubuntu 24.04
 

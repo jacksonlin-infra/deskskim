@@ -2,6 +2,7 @@
 
 import configparser
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -87,6 +88,34 @@ class DeskClientTests(unittest.TestCase):
             self.assertFalse((tmp / "peer.json").exists())
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CLI required")
+    def test_the_controller_speaks_first_to_a_computer_that_it_accepts(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(desk_client, "HOME", Path(scratch)):
+            pem = desk_client.identity()
+            own = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.read_text()[pem.read_text().index("-----BEGIN CERT"):])).hexdigest()
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(pem)
+            greetings = [b"hello", b"", b"hello"]
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+
+                def serve():
+                    for greeting in greetings:
+                        raw, _address = listener.accept()
+                        with tls.wrap_socket(raw, server_side=True) as conn:
+                            conn.sendall(greeting)
+
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                peer = {"host": "127.0.0.1", "port": listener.getsockname()[1], "name": "receiver", "fingerprint": own}
+                self.assertTrue(desk_client.controller_accepts(peer))
+                self.assertFalse(desk_client.controller_accepts(peer))
+                # Whoever else answers there does not count.
+                self.assertFalse(desk_client.controller_accepts({**peer, "fingerprint": "00" * 32}))
+                thread.join(5)
+            self.assertFalse(desk_client.controller_accepts(peer))
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CLI required")
     def test_identity_change_is_seen_without_offering_an_identity(self):
         with tempfile.TemporaryDirectory() as scratch, patch.object(desk_client, "HOME", Path(scratch)):
             pem = desk_client.identity()
@@ -130,6 +159,125 @@ class DeskClientTests(unittest.TestCase):
                 kinds = [kind for _at, kind, _host in desk_client.activity()]
                 self.assertEqual(kinds, ["disconnected"] + ([event] if event else []))
 
+    def test_remembers_how_the_sound_goes(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(desk_client, "HOME", Path(scratch)):
+            self.assertEqual(desk_client.return_state(), "")
+            for printed, state in ((["return-standby", "return-playing"], "playing"), (["return-failed", "return-<b>"], "failed"),
+                                   (["connected"], "")):  # what the last service said does not count
+                lines = "".join(f"print('DeskSkim event: {name}');" for name in printed)
+                desk_client.run_product_adapter([sys.executable, "-c", lines], dict(os.environ),
+                                                {"host": "controller", "port": 24881, "fingerprint": "ab" * 32})
+                self.assertEqual(desk_client.return_state(), state)
+            self.assertNotIn("return-playing", [kind for _at, kind, _host in desk_client.activity()])
+            desk_client.return_state_path().write_bytes(b"\xff")
+            self.assertEqual(desk_client.return_state(), "")
+            # The state is only shown. If it cannot be kept, the connection goes on.
+            desk_client.return_state_path().unlink()
+            desk_client.return_state_path().mkdir()
+            self.assertEqual(desk_client.run_product_adapter(
+                [sys.executable, "-c", "print('DeskSkim event: return-playing');raise SystemExit(3)"], dict(os.environ),
+                {"host": "controller", "port": 24881, "fingerprint": "ab" * 32}), 3)
+
+    def test_the_service_hands_the_sound_setting_to_the_programs(self):
+        given = {}
+
+        def adapter(_command, env, *_peers):
+            given.update(env)
+            return 0
+
+        for options, value in (({}, "0"), ({"return_audio": True}, "1")):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as scratch, patch.multiple(
+                    desk_client, HOME=Path(scratch) / "home", PRODUCT=True, PRODUCT_PORT=24881, issue=lambda _env: None,
+                    serve_desktop_peer=lambda *_args: None, run_product_adapter=adapter), \
+                    patch.dict(os.environ, XDG_RUNTIME_DIR=scratch, DESKSKIM_RETURN_AUDIO="1"):
+                os.environ.pop("PIPEWIRE_RUNTIME_DIR", None)
+                peer = {"host": "192.0.2.7", "port": 24881, "name": "omarchy", "fingerprint": "ab" * 32}
+                desk_client.write_private(desk_client.HOME / "peer.json", json.dumps(peer).encode())
+                desk_client.write_private(desk_client.HOME / "permissions.json", json.dumps(options).encode())
+                desk_client.write_private(desk_client.HOME / "identity.pem", b"test identity")
+                with self.assertRaises(SystemExit) as ended:
+                    desk_client.run(Path(sys.executable))
+                self.assertEqual(ended.exception.code, 0)
+                self.assertEqual(given["DESKSKIM_RETURN_AUDIO"], value)
+                # Without this Qt programs write to the journal and the window never learns the state.
+                self.assertEqual(given["QT_FORCE_STDERR_LOGGING"], "1")
+                self.assertEqual(given["PIPEWIRE_RUNTIME_DIR"], scratch)
+                self.assertEqual(desk_client.active_settings()["return_audio"], value == "1")
+
+    def follow(self, host, lines, shown, found, **waits):
+        """Run an adapter that never connects. `shown` maps addresses to certificates, `found` is what the network says."""
+        peer = {"host": host, "port": 24881, "name": "omarchy", "fingerprint": "ab" * 32}
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        searches = []
+
+        def find(identity, port, last, tried, stopped):
+            searches.append((identity, port, last, set(tried)))
+            return next((address for address in found if address not in tried), None)
+
+        with patch.multiple(desk_client, HOME=Path(scratch.name), PRODUCT=True, PRODUCT_PORT=24881,
+                            RECOVERY_WAITS=waits.get("waits", (0.1,)),
+                            shown_fingerprint=lambda address, _port: shown.get(address, "")), \
+                patch.object(desk_client.product_discovery, "find_address", side_effect=find):
+            desk_client.write_private(desk_client.HOME / "peer.json", json.dumps(peer).encode())
+            configured = desk_client.load_settings()
+            used = dict(configured, host=waits.get("used", host))
+            code = desk_client.run_product_adapter([sys.executable, "-uc", lines], dict(os.environ), used, configured)
+            saved = desk_client.load_settings()
+            following = desk_client.found_address(saved)
+            self.assertIsNone(desk_client.found_address(saved))  # for one start only
+        return code, saved["host"], following, searches
+
+    def test_follows_the_paired_controller_to_a_new_address(self):
+        wait = "import time; time.sleep(20)"
+        paired, other = "ab" * 32, "cd" * 32
+        code, host, following, searches = self.follow("192.0.2.7", wait, {"192.0.2.9": paired}, ["192.0.2.9"])
+        self.assertEqual((code, host, following), (os.EX_TEMPFAIL, "192.0.2.9", None))
+        self.assertEqual(searches[0], (desk_client.product_discovery.identity_of(paired), 24881, "192.0.2.7", {"192.0.2.7"}))
+        # A name stays, the address is for the next start.
+        code, host, following, _ = self.follow("studio.local", wait, {"192.0.2.9": paired}, ["192.0.2.9"])
+        self.assertEqual((code, host, following), (os.EX_TEMPFAIL, "studio.local", "192.0.2.9"))
+        # Once the name works again it is used without a search.
+        code, host, following, searches = self.follow("studio.local", wait, {"studio.local": paired}, [], used="192.0.2.9")
+        self.assertEqual((code, host, following, searches), (os.EX_TEMPFAIL, "studio.local", None, []))
+        # Somebody who only claims the identity is passed over.
+        code, host, _, searches = self.follow("192.0.2.7", wait, {"192.0.2.8": other, "192.0.2.9": paired},
+                                              ["192.0.2.8", "192.0.2.9"])
+        self.assertEqual((code, host, len(searches)), (os.EX_TEMPFAIL, "192.0.2.9", 2))
+
+    def test_keeps_the_address_when_there_is_no_reason_to_look(self):
+        paired, short = "ab" * 32, "import time; time.sleep(1.5)"
+        connected = "print('DeskSkim event: connected'); " + short
+        failed = "print('1.0: [ERROR] Pinned input TLS verification failed'); " + short
+        for lines, shown, found, searched in (
+                (short, {"192.0.2.9": "cd" * 32}, ["192.0.2.9"], True),  # another identity
+                (short, {}, ["192.0.2.9"], True),  # nobody there
+                (short, {"192.0.2.7": paired, "192.0.2.9": paired}, ["192.0.2.9"], False),  # reachable where it was
+                (connected, {"192.0.2.9": paired}, ["192.0.2.9"], False),
+                (failed, {"192.0.2.7": "cd" * 32, "192.0.2.9": paired}, ["192.0.2.9"], False)):  # its identity changed
+            with self.subTest(lines=lines, shown=shown):
+                # The first line has to arrive before the first search.
+                code, host, following, searches = self.follow("192.0.2.7", lines, shown, found, waits=(0.4,))
+                self.assertEqual((code, host, following), (0, "192.0.2.7", None))
+                self.assertEqual(bool(searches), searched)
+
+    def test_does_not_overwrite_new_settings(self):
+        peer = {"host": "192.0.2.7", "port": 24881, "name": "omarchy", "fingerprint": "ab" * 32}
+        with tempfile.TemporaryDirectory() as scratch, patch.object(desk_client, "HOME", Path(scratch)):
+            for changed in ({"host": "192.0.2.8"}, {"fingerprint": "cd" * 32}, None):
+                with self.subTest(changed=changed):
+                    saved = dict(peer, **changed) if changed else {}
+                    if changed:
+                        desk_client.write_private(desk_client.HOME / "peer.json", json.dumps(saved).encode())
+                    else:
+                        (desk_client.HOME / "peer.json").unlink()
+                    self.assertFalse(desk_client.use_address(peer, "192.0.2.9"))
+                    self.assertEqual(desk_client.load_settings(), saved)
+            # A new name for this computer does not wait for the old address to work again, and is kept.
+            desk_client.write_private(desk_client.HOME / "peer.json", json.dumps(dict(peer, name="desk")).encode())
+            self.assertTrue(desk_client.use_address(peer, "192.0.2.9"))
+            self.assertEqual(desk_client.load_settings(), dict(peer, name="desk", host="192.0.2.9"))
+
     def test_product_profile_rejects_daily_port_and_has_own_paths(self):
         pin = "ab" * 32
         with patch.multiple(desk_client, SERVICE=desk_client.SERVICE, HOME=desk_client.HOME,
@@ -155,6 +303,14 @@ class DeskClientTests(unittest.TestCase):
             launch.assert_not_called()
         self.assertNotIn("DESKSKIM_AUDIO_OUTPUT", env)
 
+    def test_the_virtual_input_works_with_old_and_new_pipewire(self):
+        with patch("desk_client.subprocess.Popen") as launch:
+            desk_client.managed_audio({"PIPEWIRE_RUNTIME_DIR": "/run/user/1000"})
+        command = launch.call_args.args[0]
+        self.assertEqual(command[0], "pw-loopback")
+        self.assertEqual(command[command.index("-m") + 1], "[ MONO ]")
+        self.assertNotIn("--channel-map", command)
+
     def test_file_reception_is_opt_in(self):
         env = {}
         desk_client.receive_environment(desk_client.receive_options({}), env)
@@ -163,6 +319,11 @@ class DeskClientTests(unittest.TestCase):
         self.assertEqual(env["DESKSKIM_FILES"], "1")
         with self.assertRaises(ValueError):
             desk_client.receive_options({"files": "true"})
+
+    def test_the_sound_stays_here_by_default(self):
+        self.assertIs(desk_client.receive_options({"microphone": True})["return_audio"], False)
+        with self.assertRaises(ValueError):
+            desk_client.receive_options({"return_audio": 1})
 
     def test_audio_target_can_only_be_a_dedicated_sink(self):
         env = {}
@@ -198,6 +359,41 @@ class DeskClientTests(unittest.TestCase):
                 self.assertFalse(gui_unit.exists())
                 systemctl.assert_any_call("disable", "--now", "deskskim-product-omarchy.service",
                                           desk_client.PRODUCT_GUI_SERVICE, check=True)
+
+    def test_window_finds_the_programs_of_the_package(self):
+        here = Path(desk_client.__file__).parent
+        with tempfile.TemporaryDirectory() as temp:
+            config, data, programs = Path(temp) / "config", Path(temp) / "data", Path(temp) / "opt/DeskSkim/bin"
+            programs.mkdir(parents=True)
+            names = ["deskskim-waynergy", "deskskim-omarchy-extension", "deskskim-clipboard", "deskskim-audio-receiver"]
+            for name in names:
+                (programs / name).write_text("#!/bin/sh\n")
+                (programs / name).chmod(0o755)
+            with patch.multiple(desk_client, CONFIG=config, DATA=data, SERVICE=desk_client.SERVICE,
+                                HOME=desk_client.HOME, APP_ID=desk_client.APP_ID, PRODUCT=False), \
+                    patch("desk_client.call_user"), patch("desk_client.identity"), patch("sys.platform", "linux"), \
+                    patch("os.geteuid", return_value=1000), patch("builtins.print"):
+                desk_client.select_product_profile()
+                installed = data / desk_client.HOME.name
+                with self.assertRaises(ValueError):
+                    desk_client.install(programs / names[0])
+                for name in ("deskskim-phone", "deskskim-audio-sender"):
+                    (programs / name).write_text("#!/bin/sh\n")
+                    (programs / name).chmod(0o755)
+                    if name != "deskskim-audio-sender":
+                        with self.assertRaises(ValueError):
+                            desk_client.install(programs / names[0])
+                # Installing over an older version brings the new parts along.
+                installed.mkdir(parents=True)
+                (installed / "product_view.py").write_text("old")
+                desk_client.install(programs / names[0])
+                self.assertEqual((installed / "product_view.py").read_bytes(), (here / "product_view.py").read_bytes())
+                self.assertEqual({path.name for path in here.glob("product_*.py")}, {path.name for path in installed.glob("product_*.py")})
+                with patch.object(desk_client, "__file__", str(installed / "desk_client.py")):
+                    self.assertEqual(desk_client.companion("deskskim-phone"), programs.resolve() / "deskskim-phone")
+            with patch.object(desk_client, "__file__", str(Path(temp) / "unpacked/desk_client.py")):
+                self.assertEqual(desk_client.companion("deskskim-phone"),
+                                 Path(temp).resolve() / "unpacked/bin/deskskim-phone")
 
     def test_preview_settings_and_login_service_have_independent_names(self):
         service = desk_client.SERVICE

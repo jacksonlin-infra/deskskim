@@ -20,6 +20,8 @@ A file that carries its own SPDX identifier or license notice is covered by that
 | --- | --- |
 | `upstream/deskflow/` | Unmodified Deskflow source. GPL-2.0-only with the OpenSSL exception, plus MIT and LGPL-2.1-only files listed in its [REUSE.toml](upstream/deskflow/REUSE.toml) |
 | `src/omarchy-clipboard/` | [MIT](src/omarchy-clipboard/LICENSE). The patches apply to [Waynergy](https://github.com/r-c-f/waynergy) 0.0.17, which is [MIT](src/omarchy-clipboard/WAYNERGY-LICENSE) with the notices in [THIRD-PARTY-NOTICES.txt](src/omarchy-clipboard/THIRD-PARTY-NOTICES.txt) |
+| `src/scroll/smooth_engine.h`, `src/scroll/smooth_tuning.h` | [MIT](src/fork/licenses/LinearMouse-MIT.txt). The smooth scrolling engine for macOS is a C++ port of `SmoothedScrollingEngine.swift` from [LinearMouse](https://github.com/linearmouse/linearmouse) 0.14.0, copyright (c) 2021-2024 LinearMouse, with DeskSkim's changes listed at the top of the file |
+| `src/phone/qrcodegen.cpp`, `src/phone/qrcodegen.hpp` | [MIT](src/fork/licenses/QR-Code-generator-MIT.txt). Unmodified C++ files of the [QR Code generator library](https://github.com/nayuki/QR-Code-generator) v1.8.0, copyright (c) Project Nayuki |
 
 DeskSkim's changes to Deskflow are kept as separate patch files in `src/fork/`, and as new source files elsewhere in `src/`.
 

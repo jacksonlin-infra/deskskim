@@ -17,6 +17,8 @@ struct WorkbenchDevice
   bool microphone = false;
   bool receivingAudio = false;
   bool audioSuspended = false;
+  bool sharesSound = false;  // its own sound can be played on the controller
+  bool playingSound = false; // and is right now
   bool lock = false;
   bool ime = false;
   bool voice = false;

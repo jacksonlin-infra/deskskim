@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
 #include "common/Settings.h"
+#include "common/Constants.h"
 #include "common/VersionInfo.h"
+#include "discovery/controller_address.h"
+#include "discovery/protocol.h"
 #include "gui/ComputerSetupModel.h"
 #include "gui/MainWindow.h"
 #include "gui/dialogs/AboutDialog.h"
 #include "gui/dialogs/FingerprintDialog.h"
+#include "gui/dialogs/HelpDialog.h"
+#include "gui/ipc/CoreIpcClient.h"
 #include "gui/product/ProductSettings.h"
 #include "gui/product/ProductStartup.h"
 #include "gui/product/ProductTheme.h"
@@ -12,6 +17,8 @@
 #include "gui/product/PeerPanel.h"
 #include "gui/widgets/ComputerSetupView.h"
 #include "net/FingerprintDatabase.h"
+#include "peer_store.h"
+#include "phone_protocol.h"
 #ifdef Q_OS_MACOS
 namespace deskskim {
 bool blackHoleOutputAvailable();
@@ -27,6 +34,7 @@ bool blackHoleOutputAvailable();
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QHelpEvent>
 #include <QImage>
@@ -35,10 +43,14 @@ bool blackHoleOutputAvailable();
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLayout>
+#include <QLibraryInfo>
 #include <QLineEdit>
 #include <QLocalServer>
 #include <QMenu>
 #include <QMessageBox>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -47,21 +59,35 @@ bool blackHoleOutputAvailable();
 #include <QScrollBar>
 #include <QSlider>
 #include <QSpinBox>
+#include <QProcess>
 #include <QProcessEnvironment>
 #include <QStackedWidget>
+#include <QNetworkDatagram>
+#include <QUdpSocket>
 #include <QStandardPaths>
 #include <QStandardItemModel>
 #include <QStyleOptionViewItem>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTcpSocket>
+#include <QTextBlock>
 #include <QTextBrowser>
 #include <QTimer>
 #include <QToolTip>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
 #include <utility>
 
+#ifndef Q_OS_WIN
+#include <signal.h>
+#endif
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -69,11 +95,330 @@ bool blackHoleOutputAvailable();
 #include <windows.h>
 #endif
 
+namespace {
+// Stands in for `deskskim-phone`. The window starts this test program in its place, which passes the commands on to
+// the test and prints the events the test sends back.
+class PhoneService
+{
+public:
+  static inline const QString option = QStringLiteral("--phone-service");
+
+  static int run(int argc, char *argv[])
+  {
+    QCoreApplication app(argc, argv);
+    QLocalSocket test;
+    test.connectToServer(QString::fromLocal8Bit(argv[2]));
+    if (!test.waitForConnected(5000))
+      return 2;
+    std::thread([&] {
+      for (std::string line; std::getline(std::cin, line);)
+        QMetaObject::invokeMethod(&test, [&test, line] { test.write(QByteArray::fromStdString(line) + '\n'); });
+      QMetaObject::invokeMethod(&test, [] { std::_Exit(0); });
+    }).detach();
+    // Without "ended" before it, this is a crash.
+    QObject::connect(&test, &QLocalSocket::disconnected, &test, [] { std::_Exit(3); });
+    QObject::connect(&test, &QLocalSocket::readyRead, &test, [&test] {
+      while (test.canReadLine()) {
+        const auto line = test.readLine();
+        std::fwrite(line.constData(), 1, size_t(line.size()), stdout);
+        std::fflush(stdout);
+      }
+    });
+    return app.exec();
+  }
+
+  PhoneService()
+  {
+    const auto name = QStringLiteral("ds-ph-") + deskskim::peer::uuid().first(12);
+    listening = server.listen(name);
+    PhoneSession::program = QCoreApplication::applicationFilePath();
+    PhoneSession::arguments = {option, name};
+    QObject::connect(&server, &QLocalServer::newConnection, &server, [this] {
+      client = server.nextPendingConnection();
+      ++starts;
+      commands.clear();
+      QObject::connect(client, &QLocalSocket::readyRead, &server, [this, from = client.data()] {
+        while (from->canReadLine()) {
+          const auto command = QJsonDocument::fromJson(from->readLine()).object();
+          if (from == client)
+            commands.append(command);
+          // The real one closes its port and leaves.
+          if (command["op"] == "disconnect")
+            from->disconnectFromServer();
+        }
+      });
+    });
+  }
+
+  ~PhoneService()
+  {
+    PhoneSession::program.clear();
+    PhoneSession::arguments.clear();
+  }
+
+  void send(const QJsonObject &event)
+  {
+    client->write(QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n');
+  }
+
+  void networks(int count = 1, const QString &selected = QStringLiteral("en0"))
+  {
+    const QJsonArray all{QJsonObject{{"id", "en0"}, {"name", "Wi-Fi"}, {"address", "192.168.1.20"}},
+                         QJsonObject{{"id", "en7"}, {"name", "以太网"}, {"address", "10.0.0.8"}}};
+    QJsonArray shown;
+    for (int index = 0; index < count; ++index)
+      shown.append(all.at(index));
+    send({{"op", "networks"}, {"selected", selected}, {"networks", shown}});
+  }
+
+  void code(bool encrypted = false, const QString &address = QStringLiteral("192.168.1.20"))
+  {
+    // A real code for http://192.168.1.20:24882/#k7qm2x is version 3, so 29 modules wide.
+    QJsonArray rows;
+    for (int y = 0; y < 29; ++y) {
+      QString row;
+      for (int x = 0; x < 29; ++x) {
+        const auto finder = [&](int left, int top) {
+          const int dx = x - left, dy = y - top;
+          if (dx < 0 || dy < 0 || dx > 6 || dy > 6)
+            return -1;
+          return int(dx == 0 || dy == 0 || dx == 6 || dy == 6 || (dx > 1 && dx < 5 && dy > 1 && dy < 5));
+        };
+        const int corner = std::max({finder(0, 0), finder(22, 0), finder(0, 22)});
+        row += (corner < 0 ? (x * 7 + y * 11 + x * y) % 3 == 0 : corner == 1) ? u'1' : u'0';
+      }
+      rows.append(row);
+    }
+    send({{"op", "qr"}, {"url", QStringLiteral("%1://%2:24883/#k7qm2x").arg(encrypted ? "https" : "http", address)},
+          {"address", address}, {"port", 24883}, {"encrypted", encrypted}, {"size", 29}, {"rows", rows}});
+  }
+
+  void phone(const QString &name = QStringLiteral("iPhone"))
+  {
+    send({{"op", "phone"}, {"type", name.toLower()}, {"name", name}});
+  }
+
+  void added(const QString &id, const QString &path, qint64 size)
+  {
+    send({{"op", "added"}, {"file", QJsonObject{{"id", id}, {"name", QFileInfo(path).fileName()}, {"size", size}, {"path", path}}}});
+  }
+
+  void transfer(const QString &id, const QString &file, const QString &name, qint64 bytes, qint64 total,
+                const char *state = "running", const char *error = "", const QString &path = {})
+  {
+    send({{"op", "transfer"}, {"id", id}, {"direction", file.isEmpty() ? "in" : "out"}, {"file", file}, {"name", name},
+          {"bytes", bytes}, {"total", total}, {"state", state}, {"path", path}, {"error", error}});
+  }
+
+  void end(const char *reason)
+  {
+    send({{"op", "ended"}, {"reason", reason}});
+  }
+
+  void crash()
+  {
+    client->abort();
+  }
+
+  QJsonObject last(const char *op) const
+  {
+    for (auto command = commands.crbegin(); command != commands.crend(); ++command)
+      if ((*command)["op"] == op)
+        return *command;
+    return {};
+  }
+
+  bool listening = false;
+  int starts = 0;
+  QList<QJsonObject> commands; // to the process that started last
+  QPointer<QLocalSocket> client;
+
+private:
+  QLocalServer server;
+};
+} // namespace
+
 class ProductViewTests : public QObject
 {
   Q_OBJECT
 
+public:
+  // Stands in for `deskskim-audio-sender --check`, which would ask the user of this computer for a permission.
+  class SoundCheck
+  {
+  public:
+    static inline const QString option = QStringLiteral("--check");
+    static constexpr char variable[] = "DESKSKIM_TEST_SOUND_CHECK";
+
+    static int run()
+    {
+      const auto path = qEnvironmentVariable(deskskim::returnStateVariable);
+      const auto write = [](const QString &file, const QByteArray &content) {
+        QFile target(file);
+        return target.open(QIODevice::WriteOnly | QIODevice::Append) && target.write(content) == content.size();
+      };
+      if (path.isEmpty() || !write(path + ".checks", QByteArray::number(QCoreApplication::applicationPid()) + '\n'))
+        return 9;
+      const auto answer = qgetenv(variable);
+      if (answer == "wait")
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+      if (answer == "crash")
+        std::_Exit(99);
+      QFile::remove(path);
+      if (answer == "standby")
+        write(deskskim::returnAllowedPath(path), "this version");
+      write(path, answer);
+      return answer == "standby" ? 0 : answer == "unsupported" ? 7 : 1;
+    }
+
+    explicit SoundCheck(const QByteArray &answer)
+    {
+      qputenv(variable, answer);
+      ProductView::returnProgram = QCoreApplication::applicationFilePath();
+    }
+
+    ~SoundCheck()
+    {
+      qunsetenv(variable);
+      neverReal();
+    }
+
+    static void neverReal() { ProductView::returnProgram = QStringLiteral("/nowhere/deskskim-audio-sender"); }
+
+    // One process ID for every check so far.
+    static QList<QByteArray> started()
+    {
+      QFile file(deskskim::returnStatePath(Settings::settingsFile()) + ".checks");
+      return file.open(QIODevice::ReadOnly) ? file.readAll().trimmed().split('\n') : QList<QByteArray>{};
+    }
+  };
+
 private:
+  // The Files page in a window of its own, with nobody sharing.
+  struct FilesPage
+  {
+    FilesPage()
+    {
+      Settings::setSettingsFile(profile.filePath(QStringLiteral("profile.ini")));
+      Settings::setStateFile(profile.filePath(QStringLiteral("state.ini")));
+      Settings::setValue(Settings::Core::ComputerName, QStringLiteral("Studio-PC"));
+      window.setObjectName("product");
+      window.setStyleSheet(ProductView::styleSheetForWindow());
+      window.resize(860, 640);
+      panel = new PeerPanel(&window);
+      (new QVBoxLayout(&window))->addWidget(panel);
+      window.show();
+      session = PhoneSession::of(panel);
+    }
+
+    PhoneDialog *dialog() const
+    {
+      for (auto *widget : QApplication::topLevelWidgets())
+        if (auto *found = qobject_cast<PhoneDialog *>(widget); found && found->isVisible())
+          return found;
+      return nullptr;
+    }
+
+    QString file(const QString &name, const QByteArray &content = "content") const
+    {
+      const auto path = QDir(profile.path()).canonicalPath() + u'/' + name;
+      QFile target(path);
+      return target.open(QIODevice::WriteOnly) && target.write(content) == content.size() ? path : QString{};
+    }
+
+    QTemporaryDir profile;
+    QWidget window;
+    PeerPanel *panel;
+    PhoneSession *session;
+  };
+
+  // Controllers that answer on this computer only. A Responder would make Windows ask about the firewall.
+  struct FakeControllers
+  {
+    explicit FakeControllers(int interval)
+    {
+      using namespace deskskim::discovery;
+      ready = socket.bind(QHostAddress::LocalHost, 0);
+      ProductView::finderSetup = Finder::Setup{[] {
+        const QHostAddress local(QHostAddress::LocalHost);
+        return QList<Network>{{local, 8, 0, local}};
+      }, socket.localPort(), interval};
+      connect(&socket, &QUdpSocket::readyRead, &socket, [this] {
+        while (socket.hasPendingDatagrams()) {
+          const auto query = socket.receiveDatagram();
+          const auto token = parseQuery(query.data());
+          if (!token)
+            continue;
+          ++queries;
+          for (auto answer : std::as_const(answers)) {
+            answer.token = *token;
+            socket.writeDatagram(query.makeReply(answerPacket(answer)));
+          }
+        }
+      });
+    }
+
+    ~FakeControllers()
+    {
+      nobodyAnswers();
+    }
+
+    // No test may ask the real network.
+    static void nobodyAnswers(int interval = 1000)
+    {
+      ProductView::finderSetup = deskskim::discovery::Finder::Setup{
+          [] { return QList<deskskim::discovery::Network>{}; }, 1, interval};
+    }
+
+    bool ready = false;
+    int queries = 0;
+    QList<deskskim::discovery::Answer> answers;
+    QUdpSocket socket;
+  };
+
+  // Profiles of the sound tests: encrypted, with the extension channel as given.
+  static void prepareSound(const QTemporaryDir &profile, Settings::CoreMode mode, bool extensions = true)
+  {
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, mode);
+    Settings::setValue(Settings::Security::TlsEnabled, true);
+    Settings::setValue(Settings::Security::CheckPeers, true);
+    Settings::setValue(Settings::Security::ExtensionChannel, extensions);
+    Settings::setValue(deskskim::product::kAppearance, QStringLiteral("light"));
+  }
+
+  static bool writeFile(const QString &path, const QByteArray &content)
+  {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(content) == content.size();
+  }
+
+  static QJsonObject playingSnapshot(const QString &output, const QString &device = {})
+  {
+    return {{"version", 1}, {"focus", device.isEmpty() ? QStringLiteral("Studio-PC") : device},
+            {"microphoneMode", "off"}, {"returnOutput", output}, {"returnDevice", device},
+            {"devices", QJsonArray{QJsonObject{{"name", "Studio-PC"}, {"primary", true}, {"input", true}},
+                                   QJsonObject{{"name", "MacBook"}, {"input", true}}}}};
+  }
+
+  static bool shows(QWidget *parent, const QString &text)
+  {
+    return parent && std::ranges::any_of(parent->findChildren<QLabel *>(), [&](const QLabel *label) {
+             return label->isVisible() && label->text() == text;
+           });
+  }
+
+  // The row of a file, on the page or in the QR window.
+  static TransferRow *fileRow(QWidget *parent, const QString &name)
+  {
+    for (auto *label : parent->findChildren<QLabel *>())
+      if (label->isVisible() && label->text() == name)
+        if (auto *row = dynamic_cast<TransferRow *>(label->parentWidget()))
+          return row;
+    return nullptr;
+  }
+
   // What a user holds for the core's "Control" and "Control+Alt".
 #ifdef Q_OS_MACOS
   static constexpr auto kControl = Qt::MetaModifier;
@@ -116,8 +461,9 @@ private:
     QVERIFY(!scroll->horizontalScrollBar()->isVisible());
     const auto screenshots = qEnvironmentVariable("DESKSKIM_PRODUCT_SCREENSHOTS");
     if (!screenshots.isEmpty()) {
+      QTest::qWait(300); // the layout settles in steps
       const auto image = window.grab().toImage();
-      QCOMPARE(image.size(), QSize(1120, 800));
+      QCOMPARE(image.deviceIndependentSize().toSize(), QSize(1120, 800));
       QVERIFY(image.save(QDir(screenshots).filePath(file)));
     }
   }
@@ -275,6 +621,601 @@ private Q_SLOTS:
   void initTestCase()
   {
     QLocale::setDefault(QLocale(QLocale::Chinese, QLocale::China));
+    FakeControllers::nobodyAnswers();
+    SoundCheck::neverReal();
+  }
+
+  void listsTheControllersOnTheNetwork()
+  {
+    using deskflow::core::ConnectionState;
+    using deskflow::core::ProcessState;
+    const auto identity = [](char digit) { return QString(64, digit); };
+    const deskskim::discovery::Answer office{{}, identity('1'), "Windows", "office-pc", 24800};
+    const deskskim::discovery::Answer home{{}, identity('2'), "", "home-pc", 24900};
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Client);
+    Settings::setValue(Settings::Core::ComputerName, QStringLiteral("MacBook"));
+    Settings::setValue(Settings::Core::Port, 24800);
+    Settings::setValue(Settings::Security::TlsEnabled, true);
+    FakeControllers network(100);
+    QVERIFY(network.ready);
+    MainWindow window;
+    window.resize(1080, 740);
+    auto *view = window.m_product;
+    auto &core = window.m_coreProcess;
+    const auto stop = qScopeGuard([&] { core.setProcessState(ProcessState::Stopped); });
+    int starts = 0;
+    view->m_switchAddress = [&] {
+      ++starts;
+      core.setProcessState(ProcessState::Stopped);
+      core.setProcessState(ProcessState::Started);
+      core.setConnectionState(ConnectionState::Connecting);
+    };
+    const auto row = [&](int index) { return view->m_found.at(index); };
+    const auto whole = [](const QPushButton *item) { return item->isVisible() && item->width() >= item->sizeHint().width(); };
+
+    // Nothing is asked before the page is on screen.
+    QVERIFY(!view->m_finder->isSearching());
+    window.show();
+    QTRY_VERIFY(view->m_finder->isSearching());
+    QVERIFY(!view->m_connection->isVisible());
+    QVERIFY(shows(view, QStringLiteral("正在找主控…")));
+    QVERIFY(shows(view, QStringLiteral("请确认主控正在共享，并且两台电脑在同一个网络。")));
+    QVERIFY(shows(view, QStringLiteral("列表里没有时，填主控「添加设备」里显示的地址。")));
+    QVERIFY(!view->m_searchAgain->isVisible());
+
+    // Five questions, then the user decides.
+    QTRY_VERIFY(!view->m_finder->isSearching());
+    QCOMPARE(network.queries, 5);
+    QVERIFY(shows(view, QStringLiteral("没有找到主控")));
+    QVERIFY(shows(view, QStringLiteral("再找一次，或者直接填地址。")));
+    QVERIFY(whole(view->m_searchAgain) && view->m_searchAgain->isEnabled());
+
+    network.answers = {office, home};
+    view->m_searchAgain->click();
+    QTRY_COMPARE(view->m_found.size(), 2);
+    QVERIFY(view->m_finder->isSearching() && !view->m_searchAgain->isEnabled());
+    QVERIFY(!view->m_noneFound->isVisible());
+    QVERIFY(shows(view, QStringLiteral("选一台主控，再核对两台电脑上的配对码。")));
+    QTRY_VERIFY(shows(view, QStringLiteral("office-pc")) && shows(view, QStringLiteral("Windows，127.0.0.1")));
+    // The port is part of the address when it is not the usual one, and a system may be unknown.
+    QVERIFY(shows(view, QStringLiteral("home-pc")) && shows(view, QStringLiteral("127.0.0.1:24900")));
+    for (int index : {0, 1}) {
+      QTRY_VERIFY(whole(row(index).connect));
+      QVERIFY(row(index).connect->isEnabled() && row(index).connect->objectName().isEmpty());
+    }
+    QVERIFY(!row(0).line->property("divided").toBool() && row(1).line->property("divided").toBool());
+    QCOMPARE(view->m_searchAgain->nextInFocusChain(), row(0).connect);
+    QCOMPARE(row(0).connect->nextInFocusChain(), row(1).connect);
+
+    // Searching again keeps the rows in place, and drops the one that does not answer any more at the end.
+    QTRY_VERIFY(!view->m_finder->isSearching());
+    network.answers = {home};
+    view->m_searchAgain->click();
+    QCOMPARE(view->m_found.size(), 2);
+    QTRY_COMPARE(view->m_found.size(), 1);
+    QCOMPARE(row(0).identity, home.identity);
+    QCOMPARE(row(0).connect->objectName(), QStringLiteral("primary"));
+    QVERIFY(!row(0).line->property("divided").toBool());
+
+    // Leaving the page, hiding the window and being connected all end the search.
+    const auto quiet = [&] {
+      QTest::qWait(50); // questions already on their way
+      const auto before = network.queries;
+      QTest::qWait(250);
+      return !view->m_finder->isSearching() && network.queries == before;
+    };
+    view->m_searchAgain->click();
+    QVERIFY(view->m_finder->isSearching());
+    view->selectPage(ProductView::Files);
+    QVERIFY(quiet());
+    view->selectPage(ProductView::Devices);
+    QVERIFY(view->m_finder->isSearching() && view->m_found.isEmpty());
+    // MainWindow has a hide() of its own, which hides the app on macOS.
+    static_cast<QWidget &>(window).hide();
+    QVERIFY(quiet());
+    window.show();
+    QTRY_VERIFY(view->m_finder->isSearching());
+    if (QGuiApplication::platformName() == QStringLiteral("cocoa")) {
+      window.hide();
+      QVERIFY(quiet());
+      window.showAndActivate();
+      QTRY_VERIFY(view->m_finder->isSearching());
+    }
+    core.setProcessState(ProcessState::Started);
+    core.setConnectionState(ConnectionState::Connected);
+    view->refresh();
+    QVERIFY(quiet());
+    QVERIFY(view->m_connection->isVisible() && !view->m_foundPanel->isVisible());
+    QVERIFY(shows(view, QStringLiteral("更换地址后，需要在两台电脑上重新核对配对码。")));
+    core.setConnectionState(ConnectionState::Disconnected);
+    core.setProcessState(ProcessState::Stopped);
+    network.answers = {office, home};
+    view->refresh();
+    QVERIFY(!view->m_connection->isVisible());
+    QTRY_COMPARE(view->m_found.size(), 2);
+
+    // What the network says is only text, however long. The narrowest window still shows it.
+    auto strange = office;
+    strange.name = QStringLiteral("<b>") + QString(80, u'W');
+    network.answers = {strange, home};
+    QTRY_VERIFY(!view->m_finder->isSearching());
+    view->m_searchAgain->click();
+    QTRY_COMPARE(row(0).name->text(), strange.name);
+    window.resize(window.minimumSize());
+    QCoreApplication::processEvents();
+    const auto *scroll = qobject_cast<QScrollArea *>(view->m_pages->currentWidget());
+    QTRY_COMPARE(scroll->horizontalScrollBar()->maximum(), 0);
+    QVERIFY(whole(row(0).connect) && row(0).connect->mapTo(view, QPoint(row(0).connect->width(), 0)).x() <= view->width());
+    window.resize(1080, 740);
+
+    // The way on is the usual one: the address, then the code of an unknown controller.
+    row(1).connect->click();
+    QCOMPARE(starts, 1);
+    QCOMPARE(Settings::value(Settings::Client::RemoteHost).toString(), QStringLiteral("127.0.0.1:24900"));
+    QCOMPARE(view->m_address->text(), QStringLiteral("127.0.0.1:24900"));
+    QCOMPARE(row(1).connect->text(), QStringLiteral("正在连接"));
+    QVERIFY(!row(1).connect->isEnabled());
+    QTRY_VERIFY(whole(row(1).connect));
+    QCOMPARE(row(0).connect->text(), QStringLiteral("连接"));
+    QVERIFY(row(0).connect->isEnabled());
+    // This is the first attempt, so nothing was lost.
+    QCOMPARE(view->m_homeTitle->text(), QStringLiteral("正在连接 127.0.0.1:24900"));
+    // The user can still change to the other one.
+    row(0).connect->click();
+    QCOMPARE(starts, 2);
+    QCOMPARE(Settings::value(Settings::Client::RemoteHost).toString(), QStringLiteral("127.0.0.1"));
+    QVERIFY(row(1).connect->isEnabled() && !row(0).connect->isEnabled());
+    bool asked = false;
+    QTimer::singleShot(0, &window, [&] {
+      auto *dialog = qobject_cast<FingerprintDialog *>(QApplication::activeModalWidget());
+      asked = dialog;
+      if (dialog)
+        dialog->reject();
+    });
+    core.onCoreIpcMessageReceived(QStringLiteral("peerFingerprint"), identity('1'));
+    QVERIFY(asked);
+    FingerprintDatabase trusted;
+    trusted.read(window.trustedFingerprintDatabase());
+    QVERIFY(!trusted.isTrusted({QCryptographicHash::Sha256, QByteArray::fromHex(identity('1').toLatin1())}));
+  }
+
+  // The list and the automatic recovery look at the same time, and neither ends the other.
+  void listAndRecoverySearchSideBySide()
+  {
+    using deskflow::core::ConnectionState;
+    using deskflow::core::ProcessState;
+    const QByteArray certificate(32, 'p');
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Client);
+    Settings::setValue(Settings::Core::Port, 24800);
+    Settings::setValue(Settings::Security::TlsEnabled, true);
+    Settings::setValue(Settings::Client::RemoteHost, QStringLiteral("192.0.2.7"));
+    Settings::setValue(QStringLiteral("deskskimProduct/pairedHosts"),
+                       QVariantMap{{QString::fromLatin1(certificate.toHex()), "192.0.2.7"}});
+    FakeControllers network(100);
+    QVERIFY(network.ready);
+    MainWindow window;
+    auto *view = window.m_product;
+    auto &core = window.m_coreProcess;
+    const auto stop = qScopeGuard([&] { core.setProcessState(ProcessState::Stopped); });
+    QVERIFY(QDir().mkpath(QFileInfo(window.trustedFingerprintDatabase()).path()));
+    QVERIFY(FingerprintDatabase::updateTrusted(window.trustedFingerprintDatabase(),
+                                               {QCryptographicHash::Sha256, certificate}, true));
+    delete view->m_recovery;
+    view->m_recovery = new deskskim::discovery::Recovery(*ProductView::finderSetup, {{150}, 60'000}, view);
+    view->followRecovery();
+    int restarts = 0;
+    view->m_switchAddress = [&restarts] { ++restarts; };
+    core.setProcessState(ProcessState::Started);
+    core.setConnectionState(ConnectionState::Connecting);
+    window.show();
+    QTRY_VERIFY(view->m_finder->isSearching());
+    QTest::qWait(250);
+    QVERIFY(view->m_finder->isSearching());
+    network.answers = {{{}, deskskim::peer::desktopIdentity(certificate), "Windows", "office-pc", 24800}};
+    QTRY_COMPARE(restarts, 1);
+    QCOMPARE(deskskim::discovery::foundAddress().address, QStringLiteral("127.0.0.1"));
+    QTRY_COMPARE(view->m_found.size(), 1);
+    QVERIFY(view->m_recovery->isTrying());
+    // The end of one search leaves the attempt of the other alone.
+    QTRY_VERIFY(!view->m_finder->isSearching());
+    view->selectPage(ProductView::Files);
+    QVERIFY(view->m_recovery->isTrying());
+    QCOMPARE(restarts, 1);
+    QCOMPARE(Settings::value(Settings::Client::RemoteHost).toString(), QStringLiteral("192.0.2.7"));
+  }
+
+  void rendersTheConnectPage()
+  {
+    if (qEnvironmentVariableIsEmpty("DESKSKIM_DESIGN_SCREENSHOTS"))
+      QSKIP("Set DESKSKIM_DESIGN_SCREENSHOTS to a folder");
+    namespace prefs = deskskim::product;
+    using deskflow::core::ConnectionState;
+    using deskflow::core::ProcessState;
+    const QDir output(qEnvironmentVariable("DESKSKIM_DESIGN_SCREENSHOTS"));
+    const bool english = qEnvironmentVariable("DESKSKIM_DESIGN_LANGUAGE") == "en";
+    const auto quiet = qScopeGuard([] {
+      FakeControllers::nobodyAnswers();
+      Settings::setValue(prefs::kAppearance, QString{});
+      prefs::applyAppearance();
+    });
+    const deskskim::discovery::Controller office{"office-pc", "Windows", "1", {"192.168.1.20"}, 24800};
+    const deskskim::discovery::Controller home{"home-pc", "Windows", "2", {"192.168.1.35"}, 24800};
+    for (const auto &theme : {QStringLiteral("light"), QStringLiteral("dark")}) {
+      const auto suffix = (theme == "dark" ? QStringLiteral("--dark") : QString{}) + (english ? QStringLiteral("--en") : QString{});
+      const auto shoot = [&](MainWindow &window, const QString &name) {
+        window.m_product->refresh();
+        QTest::qWait(250);
+#ifdef Q_OS_MACOS
+        window.m_product->m_accessibilityNotice->hide();
+#endif
+        QTest::qWait(30);
+        const auto cut = [&] {
+          for (const auto *item : window.m_product->m_pages->currentWidget()->findChildren<QPushButton *>())
+            if (item->isVisible() && item->width() < item->sizeHint().width())
+              return item->text();
+          return QString{};
+        }();
+        QVERIFY2(cut.isEmpty(), qPrintable(cut));
+        QVERIFY(window.grab().save(output.filePath(name + suffix + ".png")));
+      };
+      const auto prepare = [&](const QString &name, Settings::CoreMode mode, const QString &self, QTemporaryDir &profile) {
+        Settings::setSettingsFile(profile.filePath(name + ".ini"));
+        Settings::setStateFile(profile.filePath(name + "-state.ini"));
+        Settings::setValue(Settings::Core::CoreMode, mode);
+        Settings::setValue(Settings::Core::ComputerName, self);
+        Settings::setValue(Settings::Core::Port, 24800);
+        Settings::setValue(Settings::Security::TlsEnabled, true);
+        Settings::setValue(Settings::Security::ExtensionChannel, true);
+        Settings::setValue(Settings::Security::ClipboardChannel, true);
+        Settings::setValue(prefs::kAllowCapture, true);
+        Settings::setValue(prefs::kFiles, true);
+        Settings::setValue(prefs::kAllowLock, true);
+        Settings::setValue(prefs::kAppearance, theme);
+        if (english)
+          I18N::setLanguage("en");
+      };
+      QTemporaryDir profile;
+      QVERIFY(profile.isValid());
+      {
+        prepare(QStringLiteral("client"), Settings::CoreMode::Client, QStringLiteral("MacBook"), profile);
+        FakeControllers::nobodyAnswers(100'000);
+        MainWindow window;
+        auto *view = window.m_product;
+        auto &core = window.m_coreProcess;
+        const auto stop = qScopeGuard([&] { core.setProcessState(ProcessState::Stopped); });
+        window.resize(1080, 740);
+        window.show();
+        shoot(window, QStringLiteral("desktop-connect--searching"));
+        view->showFoundController(office);
+        shoot(window, QStringLiteral("desktop-connect--one-searching"));
+        view->keepFoundControllers({});
+        view->m_finder->stop();
+        shoot(window, QStringLiteral("desktop-connect--none"));
+        view->showFoundController(office);
+        shoot(window, QStringLiteral("desktop-connect--one"));
+        view->showFoundController(home);
+        shoot(window, QStringLiteral("desktop-connect"));
+        window.resize(window.minimumSize());
+        shoot(window, QStringLiteral("desktop-connect--narrow"));
+        window.resize(1080, 740);
+        window.setProductAddress(QStringLiteral("192.168.1.20"));
+        core.setProcessState(ProcessState::Started);
+        core.setConnectionState(ConnectionState::Connecting);
+        shoot(window, QStringLiteral("desktop-connect--connecting"));
+        Settings::setValue(QStringLiteral("deskskimProduct/knownHost"),
+                           QVariantMap{{"address", "192.168.1.20"}, {"name", "office-pc"}, {"system", "Windows"}});
+        core.setConnectionState(ConnectionState::Connected);
+        shoot(window, QStringLiteral("desktop-connect--connected"));
+        core.setConnectionState(ConnectionState::Disconnected);
+        shoot(window, QStringLiteral("desktop-connect--lost"));
+      }
+      {
+        prepare(QStringLiteral("host"), Settings::CoreMode::Server, QStringLiteral("office-pc"), profile);
+        MainWindow window;
+        auto *view = window.m_product;
+        window.serverConfig().addClient(QStringLiteral("MacBook"));
+        window.serverConfig().addClient(QStringLiteral("omarchy"));
+        window.resize(1080, 740);
+        window.show();
+        view->selectPage(ProductView::Controller);
+        shoot(window, QStringLiteral("desktop-keys"));
+        view->m_shortcuts[ProductView::LightShortcut].edit->click();
+        shoot(window, QStringLiteral("desktop-keys--recording"));
+        const QKeyEvent used(QEvent::KeyPress, Qt::Key_K, kControlAlt);
+        view->recordShortcut(ProductView::LightShortcut, used);
+        view->setRecording(ProductView::LockShortcut, true);
+        view->recordShortcut(ProductView::LockShortcut, used);
+        shoot(window, QStringLiteral("desktop-keys--conflict"));
+        view->setRecording(ProductView::LockShortcut, false);
+        window.resize(window.minimumSize());
+        shoot(window, QStringLiteral("desktop-keys--narrow"));
+      }
+    }
+  }
+
+  void followsThePairedControllerToANewAddress_data()
+  {
+    QTest::addColumn<QString>("host");
+    QTest::newRow("address") << QStringLiteral("192.0.2.7");
+    QTest::newRow("name") << QStringLiteral("studio.invalid");
+    // The port in the address counts, not the one in the settings.
+    QTest::newRow("address and port") << QStringLiteral("192.0.2.7:24900");
+    QTest::newRow("name and port") << QStringLiteral("studio.invalid:24900");
+    QTest::newRow("several addresses") << QStringLiteral("192.0.2.7:24900,studio.invalid");
+  }
+
+  // A controller got another address. Everything here happens without the user.
+  void followsThePairedControllerToANewAddress()
+  {
+    using namespace deskskim::discovery;
+    using deskflow::core::ConnectionState;
+    using deskflow::core::ProcessState;
+    QFETCH(QString, host);
+    const auto chosen = host.split(u',');
+    const auto port24900 = host.contains(QStringLiteral(":24900"));
+    const auto hostName = endpoint(chosen.first()).host;
+    const auto with = [&chosen](const QString &found, bool first) {
+      return first ? QStringList(found) + chosen : chosen + QStringList(found);
+    };
+    const auto local = QStringLiteral("127.0.0.1");
+    const auto here = port24900 ? local + QStringLiteral(":24900") : local;
+    const auto pairedHosts = QStringLiteral("deskskimProduct/pairedHosts");
+    const QString paired(64, 'a'), alsoPaired(64, 'c'), stranger(64, 'b');
+    const auto sha256 = [](const QString &id) {
+      return Fingerprint{QCryptographicHash::Sha256, QByteArray::fromHex(id.toLatin1())};
+    };
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Client);
+    Settings::setValue(Settings::Core::ComputerName, QStringLiteral("MacBook"));
+    Settings::setValue(Settings::Security::TlsEnabled, true);
+    Settings::setValue(Settings::Client::RemoteHost, host);
+    Settings::setValue(pairedHosts, QVariantMap{{paired, host}, {alsoPaired, "192.0.2.8"}});
+    Settings::setValue(QStringLiteral("deskskimProduct/knownHost"), QVariantMap{{"address", host}, {"name", "Studio"}});
+
+    MainWindow window;
+    auto &core = window.m_coreProcess;
+    auto *view = window.m_product;
+    const auto stop = qScopeGuard([&] { core.setProcessState(ProcessState::Stopped); });
+    QVERIFY(QDir().mkpath(QFileInfo(window.trustedFingerprintDatabase()).path()));
+    for (const auto &id : {paired, alsoPaired})
+      QVERIFY(FingerprintDatabase::updateTrusted(window.trustedFingerprintDatabase(), sha256(id), true));
+    // A question to the user would wait for an answer.
+    bool asked = false;
+    QTimer watch;
+    connect(&watch, &QTimer::timeout, &watch, [&asked] {
+      if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+        asked = true;
+        dialog->reject();
+      }
+    });
+    watch.start(50);
+
+    QUdpSocket free;
+    QVERIFY(free.bind(QHostAddress::LocalHost, 0));
+    const auto port = free.localPort();
+    free.close();
+    const auto networks = [] {
+      const QHostAddress local(QHostAddress::LocalHost);
+      return QList<Network>{{local, 8, 0, local}};
+    };
+    delete view->m_recovery;
+    view->m_recovery = new Recovery({networks, port, 20}, {{40}, 60'000}, view);
+    view->followRecovery();
+    int restarts = 0;
+    view->m_switchAddress = [&] {
+      ++restarts;
+      core.setProcessState(ProcessState::Stopped);
+      core.setProcessState(ProcessState::Started);
+    };
+    const auto tried = [&core](const QString &address) {
+      core.onCoreIpcMessageReceived(QStringLiteral("tryingController"), address);
+    };
+    const auto reached = [&](const QString &id, const QString &address) {
+      tried(address);
+      core.onCoreIpcMessageReceived(QStringLiteral("verifiedController"), id + u' ' + address);
+    };
+    const auto refused = [&](const QString &id, const QString &address) {
+      tried(address);
+      core.onCoreIpcMessageReceived(QStringLiteral("peerFingerprint"), id);
+    };
+    const auto untouched = [&] {
+      return Settings::value(Settings::Client::RemoteHost).toString() == host && serverAddresses() == chosen &&
+             Settings::value(pairedHosts).toMap().value(paired).toString() == host;
+    };
+    // Listens on this computer only. A Responder would make Windows ask about the firewall.
+    QUdpSocket controller;
+    QVERIFY(controller.bind(QHostAddress::LocalHost, port));
+    QString answering;
+    connect(&controller, &QUdpSocket::readyRead, &controller, [&] {
+      while (controller.hasPendingDatagrams()) {
+        const auto query = controller.receiveDatagram();
+        if (const auto token = parseQuery(query.data()))
+          controller.writeDatagram(query.makeReply(answerPacket({*token, answering, "macOS", "Studio", quint16(port24900 ? 24900 : 24800)})));
+      }
+    });
+    const auto identity = [&](const QString &id) { return deskskim::peer::desktopIdentity(sha256(id).data); };
+    Settings::setValue(Settings::Core::Port, 24800);
+
+    // Another controller, paired or not, is not a replacement.
+    core.setProcessState(ProcessState::Started);
+    core.setConnectionState(ConnectionState::Connecting);
+    for (const auto &id : {stranger, alsoPaired}) {
+      answering = identity(id);
+      view->refresh();
+      QTest::qWait(300);
+      QCOMPARE(restarts, 0);
+      QVERIFY(untouched());
+    }
+
+    answering = identity(paired);
+    // Not while the user has it stopped, and not while it is connected.
+    core.setProcessState(ProcessState::Stopped);
+    view->refresh();
+    QTest::qWait(300);
+    QCOMPARE(restarts, 0);
+    core.setProcessState(ProcessState::Started);
+    core.setConnectionState(ConnectionState::Connected);
+    view->refresh();
+    QTest::qWait(300);
+    QCOMPARE(restarts, 0);
+    QVERIFY(untouched());
+
+    // It only claims to be the paired one: back to the address in the settings, without a question.
+    core.setConnectionState(ConnectionState::Connecting);
+    view->refresh();
+    QTRY_COMPARE(restarts, 1);
+    QCOMPARE(Settings::value(Settings::Client::RemoteHost).toString(), host);
+    QCOMPARE(serverAddresses(), with(here, true));
+    // The chosen address belongs to a stranger meanwhile. That says nothing about the found one.
+    refused(stranger, hostName);
+    QCOMPARE(restarts, 1);
+    QCOMPARE(serverAddresses(), with(here, true));
+    refused(stranger, local);
+    QCOMPARE(restarts, 2);
+    QVERIFY(untouched());
+    QTRY_COMPARE(restarts, 3);
+    reached(alsoPaired, local);
+    QCOMPARE(restarts, 4);
+    QVERIFY(untouched());
+
+    // It is reachable, but has a reason to refuse the session. Looking elsewhere would not help.
+    QTRY_COMPARE(restarts, 5);
+    reached(paired, hostName);
+    QVERIFY(untouched());
+    view->refresh();
+    QTest::qWait(300);
+    QCOMPARE(restarts, 5);
+    // The name or address leads to another paired controller. The chosen one is still the one to look for.
+    view->m_answered.setInterval(10);
+    reached(alsoPaired, hostName);
+    QCOMPARE(view->pairedController(), paired);
+
+    // The paired controller itself.
+    QTRY_COMPARE(restarts, 6);
+    reached(paired, local);
+    core.setConnectionState(ConnectionState::Connected);
+    view->refresh();
+    QCOMPARE(restarts, 6);
+    const bool isName = host.contains(QStringLiteral("studio"));
+    QCOMPARE(Settings::value(Settings::Client::RemoteHost).toString(), isName ? host : here);
+    QCOMPARE(serverAddresses(), isName ? with(here, false) : QStringList(here));
+    QCOMPARE(view->m_address->text(), isName ? host : here);
+    QCOMPARE(Settings::value(pairedHosts).toMap().value(paired).toString(), isName ? host : here);
+    QCOMPARE(Settings::value(pairedHosts).toMap().value(alsoPaired).toString(), QStringLiteral("192.0.2.8"));
+    QCOMPARE(view->pairedController(), paired);
+    QVERIFY(!asked);
+    if (isName) {
+      // A stranger behind the name: the found address has its turn before the user is asked.
+      core.setConnectionState(ConnectionState::Connecting);
+      refused(stranger, hostName);
+      QVERIFY(!asked);
+      QCOMPARE(serverAddresses(), with(here, false));
+      // The name leads to a controller that was once paired under it. It is used for now, and the chosen one is kept.
+      const auto hosts = Settings::value(pairedHosts).toMap();
+      Settings::setValue(pairedHosts, QVariantMap{{paired, host}, {alsoPaired, host}});
+      reached(alsoPaired, hostName);
+      QCOMPARE(view->pairedController(), paired);
+      QCOMPARE(serverAddresses(), with(here, false));
+      // Pairing at this address is what changes the choice.
+      const auto found = foundAddress();
+      view->choseController(alsoPaired);
+      QCOMPARE(view->pairedController(), alsoPaired);
+      QCOMPARE(serverAddresses(), chosen);
+      view->choseController(paired);
+      setFoundAddress(found);
+      Settings::setValue(pairedHosts, hosts);
+      // Another paired controller has the found address now.
+      reached(alsoPaired, local);
+      QCOMPARE(restarts, 7);
+      QVERIFY(untouched());
+      QCOMPARE(view->pairedController(), paired);
+    }
+    // The user stops it during an attempt, which leaves nothing behind.
+    setFoundAddress({local, paired, false});
+    core.setProcessState(ProcessState::Stopped);
+    view->refresh();
+    QCOMPARE(foundAddress().address, QString());
+
+    // An address typed by the user belongs to nobody yet, and an unpaired controller is not looked for.
+    window.setProductAddress(QStringLiteral("192.0.2.9"));
+    QCOMPARE(view->pairedController(), QString());
+    QCOMPARE(serverAddresses(), QStringList("192.0.2.9"));
+    window.setProductAddress(isName ? host : here);
+    QCOMPARE(view->pairedController(), paired);
+    QVERIFY(window.removeTrust(sha256(paired)));
+    QCOMPARE(view->pairedController(), QString());
+  }
+
+  void readsPointerSpeedsByDevice()
+  {
+    namespace prefs = deskskim::product;
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Server);
+    const auto before = prefs::coreSettings();
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("Mac")), 1.0);
+    Settings::setValue(prefs::kPointerSpeeds, QVariantMap{
+        {"Mac", 1.25}, {"Windows", 3.0}, {"Linux", 0.25}, {"invalid", "slow"}, {"boolean", false}
+    });
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("Mac")), 1.25);
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("Windows")), 2.0);
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("Linux")), 0.5);
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("invalid")), 1.0);
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("boolean")), 1.0);
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("unknown")), 1.0);
+    QCOMPARE(prefs::coreSettings(), before);
+  }
+
+  void pointerSpeedActionRoundTripsAndValidatesInput()
+  {
+    namespace prefs = deskskim::product;
+    const auto device = QStringLiteral("设备=A:B");
+    QLocale::setDefault(QLocale(QLocale::German, QLocale::Germany));
+    const auto restoreLocale = qScopeGuard([] { QLocale::setDefault(QLocale(QLocale::Chinese, QLocale::China)); });
+    const auto action = prefs::pointerSpeedAction(device, 1.25);
+    QVERIFY(action.startsWith(QStringLiteral("pointerSpeed:1.25:")));
+    QVERIFY(!action.contains(u'='));
+    const auto parsed = prefs::parsePointerSpeedAction(action);
+    QVERIFY(parsed);
+    QCOMPARE(parsed->first, device);
+    QCOMPARE(parsed->second, 1.25);
+
+    const auto nameLimit = QString(170, u'中') + QStringLiteral("ab");
+    const auto minimum = prefs::parsePointerSpeedAction(prefs::pointerSpeedAction(nameLimit, 0.5));
+    QVERIFY(minimum);
+    QCOMPARE(minimum->first, nameLimit);
+    QCOMPARE(minimum->second, 0.5);
+    const auto maximum = prefs::parsePointerSpeedAction(prefs::pointerSpeedAction(device, 2.0));
+    QVERIFY(maximum);
+    QCOMPARE(maximum->second, 2.0);
+
+    const auto withZeros = [](int zeros) {
+      return QStringLiteral("pointerSpeed:1.%1:eA").arg(QString(zeros, u'0'));
+    };
+    QCOMPARE(withZeros(1006).size(), 1024);
+    QVERIFY(prefs::parsePointerSpeedAction(withZeros(1006)));
+    QVERIFY(!prefs::parsePointerSpeedAction(withZeros(1007)));
+
+    for (const auto invalid : {"pointerSpeed:1", "pointerSpeed:1:YQ:extra", "other:1:YQ", "pointerSpeed::YQ",
+                               "pointerSpeed:slow:YQ", "pointerSpeed:1,25:YQ", "pointerSpeed:nan:YQ",
+                               "pointerSpeed:inf:YQ", "pointerSpeed:0.49:YQ", "pointerSpeed:2.01:YQ",
+                               "pointerSpeed:1:", "pointerSpeed:1:YQ==", "pointerSpeed:1:Y!", "pointerSpeed:1:Y",
+                               "pointerSpeed:1:YR", "pointerSpeed:1:YQ\n", "pointerSpeed:1:YQBi", "pointerSpeed:1:wIA"})
+      QVERIFY2(!prefs::parsePointerSpeedAction(QString::fromLatin1(invalid)), invalid);
+    QVERIFY(!prefs::parsePointerSpeedAction(prefs::pointerSpeedAction(QString(171, u'中'), 1.0)));
   }
 
   void filesPageFollowsTheDesign()
@@ -348,6 +1289,866 @@ private Q_SLOTS:
       QTRY_VERIFY((*transferHeading)->isVisible());
       QVERIFY(window.grab().save(QDir(screenshots).filePath("files-light.png")));
     }
+  }
+
+  void phoneCardOpensTheQrWindow()
+  {
+    PhoneService service;
+    QVERIFY(service.listening);
+    FilesPage page;
+    // The card needs neither sharing nor another computer.
+    QVERIFY(shows(page.panel, QStringLiteral("手机")) && shows(page.panel, QStringLiteral("未连接，扫码就能互传文件")));
+    QVERIFY(!button(*page.panel, QStringLiteral("断开手机"), true));
+    QCOMPARE(service.starts, 0);
+    button(*page.panel, QStringLiteral("显示二维码"))->click();
+    auto *dialog = page.dialog();
+    QVERIFY(dialog && dialog->isModal());
+    QVERIFY(shows(dialog, QStringLiteral("用手机扫码传文件")) && shows(dialog, QStringLiteral("正在准备二维码")));
+    QTRY_VERIFY(!service.last("start").isEmpty());
+    const auto start = service.last("start");
+    QVERIFY(start["encrypted"].isBool() && !start["encrypted"].toBool());
+    QCOMPARE(start["computer"].toString(), QStringLiteral("Studio-PC"));
+
+    service.networks();
+    service.code();
+    QTRY_VERIFY(shows(dialog, QStringLiteral("正在等手机扫码")));
+    QVERIFY(shows(dialog, QStringLiteral("192.168.1.20:24883/#k7qm2x")));
+    QVERIFY(shows(dialog, QStringLiteral("传输没有加密，只在信得过的 Wi-Fi 里使用。可以在「设置 → 权限」里打开加密。")));
+    QVERIFY(!shows(dialog, QStringLiteral("手机会先提示连接不安全，照下面的步骤继续。")));
+    QVERIFY(!dialog->findChild<QComboBox *>()->isVisible());
+    const auto advice = QStringLiteral("手机先关掉 VPN。");
+    QVERIFY(!shows(dialog, advice));
+    button(*dialog, QStringLiteral("手机打不开？"))->click();
+    QVERIFY(shows(dialog, advice));
+#ifdef Q_OS_WIN
+    constexpr bool windows = true;
+#else
+    constexpr bool windows = false;
+#endif
+    const auto labels = dialog->findChildren<QLabel *>();
+    QCOMPARE(std::ranges::any_of(labels, [](const QLabel *label) {
+      return label->isVisible() && label->text().contains(QStringLiteral("改成「专用网络」"));
+    }), windows);
+
+    // Closing the window without a phone ends the code.
+    button(*dialog, QStringLiteral("关闭"))->click();
+    QTRY_VERIFY(!service.last("window").isEmpty());
+    QVERIFY(!service.last("window")["open"].toBool(true));
+    service.end("closed");
+    QTRY_COMPARE(page.session->state(), PhoneSession::State::Idle);
+    QVERIFY(shows(page.panel, QStringLiteral("未连接，扫码就能互传文件")));
+
+    // The next window has a new process and a new code. With a phone, closing the window changes nothing.
+    button(*page.panel, QStringLiteral("显示二维码"))->click();
+    QTRY_COMPARE(service.starts, 2);
+    service.code();
+    service.phone();
+    QTRY_VERIFY(page.session->linked());
+    dialog = page.dialog();
+    QVERIFY(shows(dialog, QStringLiteral("iPhone 已连接")) && !shows(dialog, QStringLiteral("正在等手机扫码")));
+    QVERIFY(button(*dialog, QStringLiteral("断开")) && button(*dialog, QStringLiteral("选文件发给手机"), true));
+    button(*dialog, QStringLiteral("关闭"))->click();
+    QTRY_VERIFY(!service.last("window").isEmpty());
+    QVERIFY(!page.dialog() && page.session->linked());
+    QVERIFY(shows(page.panel, QStringLiteral("iPhone")) && shows(page.panel, QStringLiteral("已连接")));
+    QVERIFY(!button(*page.panel, QStringLiteral("显示二维码")));
+    button(*page.panel, QStringLiteral("断开手机"), true)->click();
+    QCOMPARE(page.session->state(), PhoneSession::State::Idle);
+    QTRY_VERIFY(!service.last("disconnect").isEmpty());
+    QTRY_VERIFY(page.session->findChildren<QProcess *>().isEmpty());
+    QVERIFY(button(*page.panel, QStringLiteral("显示二维码")));
+  }
+
+  // The help inside the app explains, in both languages, how to find a controller, what turning on the screens does
+  // not do, how to use a phone, and what encryption does not do.
+  void helpExplainsTheFeatures()
+  {
+    // Packages take these files. The build folder has a copy, which can be older.
+    const auto help = QFileInfo(QStringLiteral(__FILE__)).dir().filePath(QStringLiteral("../../../docs/HelpMain.md"));
+    QVERIFY2(QFile::exists(help), qPrintable(help));
+    HelpDialog dialog(nullptr, QUrl::fromLocalFile(help));
+    dialog.setStyleSheet(ProductView::styleSheetForWindow()); // as it looks below the main window
+    auto *browser = dialog.findChild<QTextBrowser *>();
+    QVERIFY(browser);
+    const auto screenshots = qEnvironmentVariable("DESKSKIM_PRODUCT_SCREENSHOTS");
+    const auto explains = [&](const QString &heading, const QStringList &words, const QString &screenshot) {
+      // From the heading to the next one.
+      QString section;
+      bool inside = false;
+      for (auto block = browser->document()->begin(); block.isValid(); block = block.next()) {
+        if (block.blockFormat().headingLevel() > 0) {
+          if (inside)
+            break;
+          inside = block.text().contains(heading);
+        }
+        if (inside)
+          section += block.text() + QLatin1Char('\n');
+      }
+      if (section.isEmpty()) {
+        qWarning().noquote() << "The help has no section" << heading;
+        return false;
+      }
+      for (const auto &word : words) {
+        if (!section.contains(word)) {
+          qWarning().noquote() << "The help does not mention" << word;
+          return false;
+        }
+      }
+      if (screenshots.isEmpty())
+        return true;
+      dialog.resize(860, 720);
+      dialog.show();
+      browser->moveCursor(QTextCursor::Start);
+      browser->find(heading);
+      auto *bar = browser->verticalScrollBar();
+      bar->setValue(bar->value() + browser->cursorRect().top() - 16);
+      return dialog.grab().save(QDir(screenshots).filePath(screenshot));
+    };
+    QVERIFY(explains(QStringLiteral("开始使用"),
+                     {QStringLiteral("「开始共享」"), QStringLiteral("点列表里主控旁边的「连接」"), QStringLiteral("「添加设备」"),
+                      QStringLiteral("一定要核对"), QStringLiteral("自己重新连接"), QStringLiteral("点「核对配对码…」"),
+                      QStringLiteral("「设置 → 高级 → 已配对的设备」")},
+                     QStringLiteral("help-connect.png")));
+    QVERIFY(explains(QStringLiteral("常见问题"),
+                     {QStringLiteral("列表里没有主控"), QStringLiteral("放行 UDP 24881"), QStringLiteral("「手机打不开？」")},
+                     QStringLiteral("help-questions.png")));
+    QVERIFY(explains(QStringLiteral("点亮全部屏幕"),
+                     {QStringLiteral("「快捷操作」"), QStringLiteral("锁着的不会解锁，睡眠的叫不醒"), QStringLiteral("主控和那台设备都要打开扩展功能"),
+                      QStringLiteral("0.2.1 及更早版本的设备和 Ubuntu 的屏幕点不亮")},
+                     QStringLiteral("help-screens.png")));
+    QVERIFY(explains(QStringLiteral("Getting started"),
+                     {QStringLiteral("“Start sharing”"), QStringLiteral("“Connect” next to the controller in the list"),
+                      QStringLiteral("“Add device”"), QStringLiteral("always compare"), QStringLiteral("reconnects by itself"),
+                      QStringLiteral("click “Compare pairing code…”"), QStringLiteral("Settings → Advanced → Paired devices")},
+                     QStringLiteral("help-connect-en.png")));
+    QVERIFY(explains(QStringLiteral("Common questions"),
+                     {QStringLiteral("The controller is not in the list"), QStringLiteral("must allow UDP 24881"),
+                      QStringLiteral("“Phone cannot open it?”")},
+                     QStringLiteral("help-questions-en.png")));
+    QVERIFY(explains(QStringLiteral("Turn on all screens"),
+                     {QStringLiteral("Locked computers stay locked"), QStringLiteral("asleep do not wake up"),
+                      QStringLiteral("both the controller and the device need extended features"),
+                      QStringLiteral("0.2.1 or earlier, or of a computer with Ubuntu")},
+                     QStringLiteral("help-screens-en.png")));
+    QVERIFY(explains(QStringLiteral("在主控听被控电脑的声音"),
+                     {QStringLiteral("「在主控播放这台电脑的声音」"), QStringLiteral("「允许播放」"), QStringLiteral("主控窗口底部出现「现在重连」时点它"),
+                      QStringLiteral("还没开始共享就点「开始共享」"), QStringLiteral("还没连接就点「连接」"), QStringLiteral("只点一边不够"),
+                      QStringLiteral("主控要用 Windows"),
+                      QStringLiteral("macOS 14.2 以上、Ubuntu 或 Omarchy"), QStringLiteral("口型不一定对得上"), QStringLiteral("建议戴耳机"),
+                      QStringLiteral("更新 DeskSkim 后可能要重新授权"), QStringLiteral("「系统设置 → 隐私与安全性 → 录屏与系统录音」"),
+                      QStringLiteral("认不出来"), QStringLiteral("名为 DeskSkim 的输出，这是正常的"), QStringLiteral("自己指定了输出设备的程序")},
+                     QStringLiteral("help-sound.png")));
+    QVERIFY(explains(QStringLiteral("Hear controlled computers on the controller"),
+                     {QStringLiteral("“Play this computer's sound on the controller”"), QStringLiteral("“Allow”"),
+                      QStringLiteral("If “Reconnect now” appears at the bottom of that window"),
+                      QStringLiteral("If sharing has not started yet, click “Start sharing”"), QStringLiteral("If it is not connected yet, click “Connect”"), QStringLiteral("one of them is not enough"),
+                      QStringLiteral("The controller must run Windows"), QStringLiteral("macOS 14.2 or later, Ubuntu or Omarchy"),
+                      QStringLiteral("lips may not match"), QStringLiteral("Use headphones"), QStringLiteral("may need permission again"),
+                      QStringLiteral("System Settings → Privacy & Security → Screen & System Audio Recording"),
+                      QStringLiteral("cannot tell when you withdraw the permission"),
+                      QStringLiteral("an output called DeskSkim, which is normal"), QStringLiteral("an output device of their own choice")},
+                     QStringLiteral("help-sound-en.png")));
+    // The names of the buttons, as the app and the phone's page show them.
+    QVERIFY(explains(QStringLiteral("和手机互传文件"),
+                     {QStringLiteral("「显示二维码」"), QStringLiteral("「选择照片或文件」"),
+                      QStringLiteral("默认保存到电脑的「下载 / DeskSkim」，可以在「设置 → 权限」里更改"), QStringLiteral("「选择文件」"),
+                      QStringLiteral("「断开」"), QStringLiteral("「手机不在网页上」"), QStringLiteral("默认不加密")},
+                     QStringLiteral("help-phone.png")));
+    QVERIFY(explains(QStringLiteral("Exchange files with a phone"),
+                     {QStringLiteral("“Show QR code”"), QStringLiteral("“Choose photos or files”"),
+                      QStringLiteral("by default. You can change the folder under Settings → Permissions"), QStringLiteral("“Choose files”"),
+                      QStringLiteral("“Disconnect”"), QStringLiteral("“The phone left the page”"),
+                      QStringLiteral("not encrypted by default")},
+                     QStringLiteral("help-phone-en.png")));
+    browser->setSource(QUrl(QStringLiteral("Security.md")));
+    QVERIFY(explains(QStringLiteral("自动找到主控"),
+                     {QStringLiteral("不加密"), QStringLiteral("一定要核对配对码"), QStringLiteral("只有证书和配对时一样才会使用"),
+                      QStringLiteral("This is not encrypted"), QStringLiteral("always compare the pairing code"),
+                      QStringLiteral("only if the certificate there is the one it was paired with")},
+                     QStringLiteral("help-security-finding.png")));
+    QVERIFY(explains(QStringLiteral("和手机互传文件"),
+                     {QStringLiteral("默认不加密"), QStringLiteral("「加密手机传输」"), QStringLiteral("加密防不了有人主动冒充这台电脑"),
+                      QStringLiteral("not encrypted by default"), QStringLiteral("“Encrypt phone transfers”"),
+                      QStringLiteral("does not stop someone who actively pretends to be this computer")},
+                     QStringLiteral("help-security.png")));
+  }
+
+  void aPhoneThatLeftThePageIsNotShownAsConnected()
+  {
+    PhoneService service;
+    FilesPage page;
+    const auto away = QStringLiteral("手机不在网页上"), renew = QStringLiteral("重新显示二维码");
+    const auto comeBack = QStringLiteral("在手机上切回网页就能接着传。网页已经关掉的话，重新显示二维码再扫一次。");
+    const auto presence = [&](bool present) { service.send({{"op", "presence"}, {"present", present}}); };
+    auto *card = button(*page.panel, QStringLiteral("显示二维码"))->parentWidget();
+    const auto *light = card->findChild<QLabel *>(QStringLiteral("dot"));
+    page.panel->showPhoneCode();
+    QTRY_COMPARE(service.starts, 1);
+    service.code();
+    service.phone();
+    QTRY_VERIFY(page.session->linked());
+    auto *dialog = page.dialog();
+    QVERIFY(!page.session->away() && !button(*dialog, renew));
+    QCoreApplication::processEvents();
+    const auto place = card->geometry();
+    QCOMPARE(light->property("tone").toString(), QStringLiteral("live"));
+
+    presence(false);
+    QTRY_VERIFY(shows(dialog, away));
+    QVERIFY(shows(dialog, comeBack) && !shows(dialog, QStringLiteral("iPhone 已连接")));
+    QVERIFY(shows(page.panel, away) && !shows(page.panel, QStringLiteral("已连接")));
+    QCOMPARE(light->property("tone").toString(), QString());
+    QVERIFY(button(*dialog, renew) && button(*dialog, QStringLiteral("断开")));
+    // The card keeps its buttons, so the cards stay where they are.
+    QVERIFY(button(*card, QStringLiteral("选择文件")) && button(*card, QStringLiteral("断开")) && !button(*card, QStringLiteral("显示二维码")));
+    QCoreApplication::processEvents();
+    QCOMPARE(card->geometry(), place);
+    QVERIFY(button(*dialog, renew)->objectName().isEmpty());
+    // Files can still be added. They wait for the phone to come back.
+    const auto file = page.file(QStringLiteral("later.pdf"));
+    QVERIFY(page.session->add({file}));
+    QTRY_COMPARE(service.last("add")["paths"].toArray(), QJsonArray{file});
+    service.added(QStringLiteral("1"), file, 7);
+    QTRY_VERIFY(fileRow(dialog, QStringLiteral("later.pdf")));
+
+    presence(true);
+    QTRY_VERIFY(shows(dialog, QStringLiteral("iPhone 已连接")));
+    QVERIFY(!shows(dialog, comeBack) && !button(*dialog, renew));
+    QVERIFY(shows(page.panel, QStringLiteral("已连接")) && fileRow(dialog, QStringLiteral("later.pdf")));
+    QCOMPARE(light->property("tone").toString(), QStringLiteral("live"));
+
+    // A closed page ends the connection while the phone is away.
+    presence(false);
+    QTRY_VERIFY(shows(dialog, away));
+    service.end("phone");
+    QTRY_VERIFY(shows(dialog, QStringLiteral("iPhone 已断开")) && shows(page.panel, QStringLiteral("iPhone 已断开")));
+    QVERIFY(!shows(dialog, away) && !page.session->away());
+    QCOMPARE(button(*dialog, renew)->objectName(), QStringLiteral("primary"));
+
+    // A new code ends the old connection, and its files do not reach the next phone.
+    button(*dialog, renew)->click();
+    QTRY_COMPARE(service.starts, 2);
+    service.code();
+    service.phone();
+    service.added(QStringLiteral("1"), file, 7);
+    presence(false);
+    QTRY_VERIFY(page.session->away() && page.session->items().size() == 1);
+    const QPointer<QLocalSocket> old = service.client;
+    button(*page.dialog(), renew)->click();
+    QTRY_COMPARE(service.starts, 3);
+    QTRY_VERIFY(!old || old->state() == QLocalSocket::UnconnectedState);
+    QVERIFY(!page.session->away() && !shows(page.panel, away) && !shows(page.dialog(), away));
+    service.code();
+    QTRY_COMPARE(page.session->state(), PhoneSession::State::Waiting);
+    QVERIFY(service.last("add").isEmpty() && page.session->items().isEmpty());
+  }
+
+  void filesForThePhoneWaitForTheScan()
+  {
+    PhoneService service;
+    FilesPage page;
+    const auto first = page.file(QStringLiteral("report.pdf")), second = page.file(QStringLiteral("notes.txt"));
+    auto *card = button(*page.panel, QStringLiteral("显示二维码"))->parentWidget();
+    QMimeData data;
+    data.setUrls({QUrl::fromLocalFile(first)});
+    const auto dropOn = [&](QWidget *target) {
+      QDragEnterEvent enter(target->rect().center(), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+      QApplication::sendEvent(target, &enter);
+      QVERIFY(enter.isAccepted() && target->property("dropReady").toBool());
+      QDropEvent drop(target->rect().center(), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+      QApplication::sendEvent(target, &drop);
+      QVERIFY(drop.isAccepted() && !target->property("dropReady").toBool());
+    };
+    if (kFileDrops) {
+      dropOn(card);
+    } else {
+      QVERIFY(!card->acceptDrops());
+      button(*page.panel, QStringLiteral("显示二维码"))->click();
+      QVERIFY(page.session->add({first}));
+    }
+    auto *dialog = page.dialog();
+    QVERIFY(dialog);
+    QTRY_COMPARE(service.last("add")["paths"].toArray(), QJsonArray{first});
+    service.code();
+    service.added(QStringLiteral("1"), first, 7);
+    QTRY_VERIFY(shows(dialog, QStringLiteral("扫码后就能下载 report.pdf")));
+    QVERIFY(!shows(page.panel, QStringLiteral("正在传输")));
+    QVERIFY(page.session->add({second}));
+    service.added(QStringLiteral("2"), second, 7);
+    QTRY_VERIFY(shows(dialog, QStringLiteral("扫码后就能下载 2 个文件")));
+
+    // The files are still wanted when the code ran out before anyone scanned it.
+    service.end("idle");
+    QTRY_VERIFY(shows(dialog, QStringLiteral("10 分钟没有手机连接，二维码已失效")));
+    button(*dialog, QStringLiteral("重新显示二维码"))->click();
+    QTRY_COMPARE(service.last("add")["paths"].toArray(), (QJsonArray{first, second}));
+    QCOMPARE(service.starts, 2);
+    service.code();
+    service.added(QStringLiteral("1"), first, 7);
+    service.added(QStringLiteral("2"), second, 7);
+    service.phone(QStringLiteral("Android"));
+    QTRY_VERIFY(fileRow(dialog, QStringLiteral("notes.txt")));
+    QVERIFY(shows(dialog, QStringLiteral("发到 Android，7 B，等手机下载")));
+    QVERIFY(fileRow(page.panel, QStringLiteral("report.pdf")));
+
+    // Dropping on the window of a connected phone adds more, and a folder goes as one .zip.
+    if (kFileDrops) {
+      QVERIFY(QDir(page.profile.path()).mkpath(QStringLiteral("Photos")));
+      page.file(QStringLiteral("Photos/a.jpg"));
+      data.setUrls({QUrl::fromLocalFile(page.profile.filePath(QStringLiteral("Photos")))});
+      service.commands.clear();
+      dropOn(dialog->findChild<QFrame *>(QStringLiteral("phoneDrop")));
+      QTRY_VERIFY_WITH_TIMEOUT(!service.last("add").isEmpty(), 15000);
+      QVERIFY(service.last("add")["paths"].toArray().first().toString().endsWith(QStringLiteral("/Photos.zip")));
+    }
+
+    // A phone that left takes its list along.
+    service.end("phone");
+    QTRY_VERIFY(shows(dialog, QStringLiteral("Android 已断开")));
+    button(*dialog, QStringLiteral("重新显示二维码"))->click();
+    QTRY_COMPARE(service.starts, 3);
+    service.code();
+    QTRY_COMPARE(page.session->state(), PhoneSession::State::Waiting);
+    QVERIFY(service.last("add").isEmpty());
+
+    // The same goes for a folder that is still being packed.
+    if (kFileDrops) {
+      const auto packages = [] {
+        return QDir(deskskim::product::peerDataDirectory() + "/outgoing").entryList(QDir::Dirs | QDir::NoDotAndDotDot).size();
+      };
+      const auto before = packages();
+      service.phone();
+      QTRY_VERIFY(page.session->linked());
+      dropOn(card);
+      page.session->disconnectPhone();
+      button(*page.panel, QStringLiteral("显示二维码"))->click();
+      QTRY_VERIFY_WITH_TIMEOUT(shows(page.panel, QStringLiteral("连接已经结束，文件没有发送。")), 15000);
+      QTRY_COMPARE(service.starts, 4);
+      service.code();
+      service.phone(QStringLiteral("Android"));
+      QTRY_VERIFY(page.session->linked());
+      QVERIFY(service.last("add").isEmpty());
+      QCOMPARE(packages(), before);
+
+      // A new code for the same wait still gets it.
+      page.session->disconnectPhone();
+      button(*page.panel, QStringLiteral("显示二维码"))->click();
+      QTRY_COMPARE(service.starts, 5);
+      dropOn(card);
+      page.session->begin();
+      QTRY_COMPARE(service.starts, 6);
+      QTRY_VERIFY_WITH_TIMEOUT(!service.last("add").isEmpty(), 15000);
+    }
+  }
+
+  void whatWasPickedForOnePhoneStaysFromTheNext()
+  {
+    PhoneService service;
+    FilesPage page;
+    const auto file = page.file(QStringLiteral("report.pdf"));
+    QVERIFY(QDir(page.profile.path()).mkpath(QStringLiteral("Photos")));
+    page.file(QStringLiteral("Photos/a.jpg"));
+    const auto folder = page.profile.filePath(QStringLiteral("Photos"));
+    const auto ended = QStringLiteral("连接已经结束，文件没有发送。");
+    const auto connectPhone = [&](int start) {
+      button(*page.panel, QStringLiteral("显示二维码"))->click();
+      QTRY_COMPARE(service.starts, start);
+      service.code();
+      service.phone();
+      QTRY_VERIFY(page.session->linked());
+      button(*page.dialog(), QStringLiteral("关闭"))->click();
+    };
+    int start = 0;
+    for (const auto &picked : {file, folder}) {
+      connectPhone(++start);
+      page.panel->pickFor(PeerPanel::phoneTarget, [&] { return QStringList{picked}; });
+      QTRY_VERIFY_WITH_TIMEOUT(!service.last("add").isEmpty(), 15000);
+
+      // The phone leaves while the picker is open. No new code shows up for the files.
+      service.commands.clear();
+      page.panel->pickFor(PeerPanel::phoneTarget, [&] {
+        service.end("phone");
+        [&] { QTRY_VERIFY(!page.session->active()); }();
+        return QStringList{picked};
+      });
+      QVERIFY(shows(page.panel, ended));
+      QVERIFY(!page.dialog() && !page.session->active());
+
+      // Another phone has taken its place by the time the user confirms.
+      connectPhone(++start);
+      page.panel->pickFor(PeerPanel::phoneTarget, [&] {
+        page.session->disconnectPhone();
+        connectPhone(++start);
+        return QStringList{picked};
+      });
+      QVERIFY(page.session->linked() && shows(page.panel, ended));
+      QTest::qWait(300);
+      QVERIFY(service.last("add").isEmpty());
+      page.session->disconnectPhone();
+    }
+  }
+
+  void theUserPicksTheNetworkOfThePhone()
+  {
+    PhoneService service;
+    FilesPage page;
+    button(*page.panel, QStringLiteral("显示二维码"))->click();
+    QTRY_COMPARE(service.starts, 1);
+    service.networks(2);
+    service.code();
+    auto *choice = page.dialog()->findChild<QComboBox *>();
+    QTRY_VERIFY(choice->isVisible());
+    QCOMPARE(choice->count(), 2);
+    QCOMPARE(choice->currentText(), QStringLiteral("Wi-Fi，192.168.1.20"));
+    choice->setCurrentIndex(1);
+    Q_EMIT choice->activated(1);
+    QTRY_COMPARE(service.last("network")["id"].toString(), QStringLiteral("en7"));
+    service.networks(2, QStringLiteral("en7"));
+    service.code(false, QStringLiteral("10.0.0.8"));
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("10.0.0.8:24883/#k7qm2x")));
+    QCOMPARE(choice->currentText(), QStringLiteral("以太网，10.0.0.8"));
+    // One network needs no question.
+    service.networks(1);
+    QTRY_VERIFY(!choice->isVisible());
+    // The next window starts with the network that was picked.
+    button(*page.dialog(), QStringLiteral("关闭"))->click();
+    button(*page.panel, QStringLiteral("显示二维码"))->click();
+    QTRY_COMPARE(service.starts, 2);
+    QTRY_COMPARE(service.last("start")["network"].toString(), QStringLiteral("en7"));
+  }
+
+  void severalFilesMoveAtOnceAndStopOneByOne()
+  {
+    PhoneService service;
+    FilesPage page;
+    button(*page.panel, QStringLiteral("显示二维码"))->click();
+    QTRY_COMPARE(service.starts, 1);
+    service.code();
+    service.phone();
+    const auto report = page.file(QStringLiteral("report.pdf")), movie = page.file(QStringLiteral("movie.mov"));
+    service.added(QStringLiteral("1"), report, 1000);
+    service.added(QStringLiteral("2"), movie, 4000);
+    service.transfer(QStringLiteral("in-1"), {}, QStringLiteral("IMG_1.jpg"), 250, 1000);
+    service.transfer(QStringLiteral("in-2"), {}, QStringLiteral("IMG_2.jpg"), 500, 1000);
+    service.transfer(QStringLiteral("out-1"), QStringLiteral("2"), QStringLiteral("movie.mov"), 1000, 4000);
+    QTRY_COMPARE(page.session->running(), 3);
+    auto *dialog = page.dialog();
+    for (QWidget *place : {static_cast<QWidget *>(page.panel), static_cast<QWidget *>(dialog)}) {
+      QCOMPARE(fileRow(place, QStringLiteral("IMG_1.jpg"))->progress()->value(), 250);
+      QCOMPARE(fileRow(place, QStringLiteral("IMG_2.jpg"))->progress()->value(), 500);
+      QCOMPARE(fileRow(place, QStringLiteral("movie.mov"))->progress()->value(), 250);
+      QVERIFY(!fileRow(place, QStringLiteral("report.pdf"))->progress()->isVisible());
+    }
+    QVERIFY(shows(page.panel, QStringLiteral("正在传输")));
+    QVERIFY(shows(page.panel, QStringLiteral("已连接，正在传输 3 个文件")));
+
+    // Each file has its own way to stop. Nothing else is told to.
+    button(*dialog, QStringLiteral("取消 IMG_1.jpg"), true)->click();
+    QTRY_COMPARE(service.last("cancel")["id"].toString(), QStringLiteral("in-1"));
+    service.transfer(QStringLiteral("in-1"), {}, QStringLiteral("IMG_1.jpg"), 250, 1000, "cancelled");
+    QTRY_VERIFY(!fileRow(dialog, QStringLiteral("IMG_1.jpg")));
+    button(*dialog, QStringLiteral("关闭"))->click();
+    button(*page.panel, QStringLiteral("取消 movie.mov"), true)->click();
+    QTRY_COMPARE(service.last("remove")["id"].toString(), QStringLiteral("2"));
+    QCOMPARE(std::ranges::count(service.commands, QJsonValue("cancel"), [](const auto &row) { return row["op"]; }), 1);
+    service.transfer(QStringLiteral("out-1"), QStringLiteral("2"), QStringLiteral("movie.mov"), 1000, 4000, "cancelled");
+    service.send({{"op", "removed"}, {"id", "2"}});
+    QTRY_COMPARE(page.session->running(), 1);
+    QVERIFY(!fileRow(page.panel, QStringLiteral("movie.mov")));
+    QVERIFY(fileRow(page.panel, QStringLiteral("report.pdf")) && fileRow(page.panel, QStringLiteral("IMG_2.jpg")));
+
+    // The saved file is in the list of recent files, no longer among the moving ones.
+    const auto saved = page.file(QStringLiteral("IMG_2 (2).jpg"));
+    QVERIFY(deskskim::peer::writeObject(QDir(deskskim::product::peerDataDirectory()).filePath("history/phone.json"),
+      {{"name", "IMG_2 (2).jpg"}, {"peer", "iPhone"}, {"direction", "in"}, {"total", 1000}, {"path", saved},
+       {"time", QDateTime::currentMSecsSinceEpoch()}, {"status", "已保存"}}));
+    service.transfer(QStringLiteral("in-2"), {}, QStringLiteral("IMG_2.jpg"), 1000, 1000, "done", "", saved);
+    QTRY_VERIFY(button(*page.panel, QStringLiteral("打开 IMG_2 (2).jpg"), true));
+    QVERIFY(!fileRow(page.panel, QStringLiteral("IMG_2.jpg")) && !fileRow(page.panel, QStringLiteral("IMG_2 (2).jpg")));
+    QVERIFY(shows(page.panel, QStringLiteral("已连接")));
+
+    // Two downloads of one file are two rows, and stopping one leaves the other and the offer alone.
+    const auto rows = [&] {
+      QStringList found;
+      for (const auto &item : page.session->items())
+        if (item.name == "report.pdf")
+          found.append(item.transfer);
+      return found;
+    };
+    service.commands.clear();
+    service.transfer(QStringLiteral("out-5"), QStringLiteral("1"), QStringLiteral("report.pdf"), 300, 1000);
+    service.transfer(QStringLiteral("out-6"), QStringLiteral("1"), QStringLiteral("report.pdf"), 100, 1000);
+    QTRY_COMPARE(rows(), (QStringList{"out-5", "out-6"}));
+    QTRY_VERIFY(shows(page.panel, QStringLiteral("已连接，正在传输 2 个文件")));
+    button(*page.panel, QStringLiteral("取消 report.pdf"), true)->click();
+    QTRY_COMPARE(service.last("cancel")["id"].toString(), QStringLiteral("out-5"));
+    QVERIFY(service.last("remove").isEmpty());
+    service.transfer(QStringLiteral("out-5"), QStringLiteral("1"), QStringLiteral("report.pdf"), 300, 1000, "cancelled");
+    QTRY_COMPARE(rows(), QStringList{"out-6"});
+    QCOMPARE(fileRow(page.panel, QStringLiteral("report.pdf"))->progress()->value(), 100);
+    service.transfer(QStringLiteral("out-6"), QStringLiteral("1"), QStringLiteral("report.pdf"), 1000, 1000, "done");
+    QTRY_COMPARE(page.session->running(), 0);
+
+    // A download that broke off can start again. The file waits once both have ended.
+    service.transfer(QStringLiteral("out-2"), QStringLiteral("1"), QStringLiteral("report.pdf"), 500, 1000);
+    service.transfer(QStringLiteral("out-3"), QStringLiteral("1"), QStringLiteral("report.pdf"), 100, 1000);
+    QTRY_COMPARE(page.session->running(), 2);
+    service.transfer(QStringLiteral("out-3"), QStringLiteral("1"), QStringLiteral("report.pdf"), 100, 1000, "cancelled");
+    service.transfer(QStringLiteral("out-2"), QStringLiteral("1"), QStringLiteral("report.pdf"), 500, 1000, "failed", "connection");
+    QTRY_VERIFY(shows(page.panel, QStringLiteral("发到 iPhone，1000 B，没有传完，等手机重新下载")));
+
+    // Stopping it on the phone is not a broken connection.
+    service.transfer(QStringLiteral("out-7"), QStringLiteral("1"), QStringLiteral("report.pdf"), 200, 1000);
+    service.transfer(QStringLiteral("out-7"), QStringLiteral("1"), QStringLiteral("report.pdf"), 200, 1000, "cancelled");
+    QTRY_VERIFY(shows(page.panel, QStringLiteral("发到 iPhone，1000 B，已取消，手机可以重新下载")));
+    QVERIFY(button(*page.panel, QStringLiteral("取消 report.pdf"), true));
+
+    // The offered file is not the one that was added.
+    service.transfer(QStringLiteral("out-4"), QStringLiteral("1"), QStringLiteral("report.pdf"), 0, 1000);
+    service.transfer(QStringLiteral("out-4"), QStringLiteral("1"), QStringLiteral("report.pdf"), 0, 1000, "failed", "source");
+    QTRY_VERIFY(shows(page.panel, QStringLiteral("文件改过了，请重新添加")));
+    button(*page.panel, QStringLiteral("重新添加 report.pdf"), true)->click();
+    QTRY_COMPARE(service.last("add")["paths"].toArray(), QJsonArray{report});
+    QCOMPARE(service.last("remove")["id"].toString(), QStringLiteral("1"));
+    service.send({{"op", "removed"}, {"id", "1"}});
+    service.added(QStringLiteral("3"), report, 1200);
+    QTRY_COMPARE(page.session->items().size(), 2);
+    QTRY_VERIFY(!shows(page.panel, QStringLiteral("文件改过了，请重新添加")));
+    service.transfer(QStringLiteral("in-3"), {}, QStringLiteral("IMG_3.jpg"), 10, 1000);
+    service.transfer(QStringLiteral("in-3"), {}, QStringLiteral("IMG_3.jpg"), 10, 1000, "failed", "disk");
+    QTRY_VERIFY(shows(page.panel, QStringLiteral("「IMG_3.jpg」没有保存，请检查接收文件夹和磁盘空间。")));
+  }
+
+  void computersAndThePhoneShareTheTransferList()
+  {
+    PhoneService service;
+    const QByteArray envName = "DESKSKIM_PEER_SOCKET";
+    const auto original = qgetenv(envName);
+    const auto restore = qScopeGuard([&] { original.isNull() ? qunsetenv(envName) : qputenv(envName, original); });
+    const auto socket = QStringLiteral("ds-ut-") + deskskim::peer::uuid().first(12);
+    qputenv(envName, socket.toUtf8());
+    QLocalServer server;
+    QVERIFY(server.listen(socket));
+    QStringList requests;
+    connect(&server, &QLocalServer::newConnection, &server, [&] {
+      auto *client = server.nextPendingConnection();
+      connect(client, &QLocalSocket::readyRead, client, [&, client] {
+        if (!client->canReadLine())
+          return;
+        requests.append(QJsonDocument::fromJson(client->readLine()).object()["op"].toString());
+        client->write(deskskim::peer::line(
+          {{"self", "host"}, {"devices", QJsonObject{{"mac", QJsonObject{{"name", "MacBook"}, {"caps", int(deskskim::peer::sendFiles)}}}}},
+           {"transfer", QJsonObject{{"name", "movie.mov"}, {"peer", "MacBook"}, {"direction", "out"}, {"stage", "sending"},
+                                    {"bytes", 1}, {"total", 2}}}}));
+        client->disconnectFromServer();
+      });
+    });
+    FilesPage page;
+    QTRY_VERIFY(fileRow(page.panel, QStringLiteral("movie.mov")));
+    page.panel->showPhoneCode();
+    QTRY_COMPARE(service.starts, 1);
+    service.phone();
+    service.transfer(QStringLiteral("in-1"), {}, QStringLiteral("IMG_1.jpg"), 250, 1000);
+    QTRY_VERIFY(fileRow(page.panel, QStringLiteral("IMG_1.jpg")));
+    const auto top = [&](const QString &name) { return fileRow(page.panel, name)->mapTo(page.panel, QPoint()).y(); };
+    QTRY_VERIFY(top(QStringLiteral("movie.mov")) < top(QStringLiteral("IMG_1.jpg")));
+    button(*page.panel, QStringLiteral("取消传输"), true)->click();
+    QTRY_VERIFY(requests.contains(QStringLiteral("cancel")));
+    QVERIFY(service.last("cancel").isEmpty());
+    button(*page.panel, QStringLiteral("取消 IMG_1.jpg"), true)->click();
+    QTRY_VERIFY(!service.last("cancel").isEmpty());
+    QCOMPARE(requests.count(QStringLiteral("cancel")), 1);
+  }
+
+  void encryptionForThePhoneIsAChoice()
+  {
+    PhoneService service;
+    QTemporaryDir profile;
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Client);
+    Settings::setValue(Settings::Security::TlsEnabled, false);
+    MainWindow window;
+    window.show();
+    settingsSection(window, QStringLiteral("权限"))->click();
+    const auto name = QStringLiteral("加密手机传输");
+    auto *encrypt = toggle(window, name);
+    // The phone does not depend on the connection between computers.
+    QVERIFY(encrypt && encrypt->isEnabled() && !encrypt->isChecked());
+    QVERIFY(shows(&window, QStringLiteral("手机连接时会先提示不安全，需要手动继续。")));
+    encrypt->click();
+    QVERIFY(QSettings(Settings::settingsFile(), QSettings::IniFormat).value(deskskim::product::kEncryptPhone).toBool());
+
+    auto *panel = window.m_product->m_files;
+    panel->showPhoneCode();
+    QTRY_VERIFY(service.last("start")["encrypted"].toBool());
+    service.code(true);
+    auto *dialog = qobject_cast<PhoneDialog *>(QApplication::activeModalWidget());
+    QVERIFY(dialog);
+    QTRY_VERIFY(shows(dialog, QStringLiteral("手机会先提示连接不安全，照下面的步骤继续。")));
+    QVERIFY(shows(dialog, QStringLiteral("https://192.168.1.20:24883/#k7qm2x")));
+    QVERIFY(shows(dialog, QStringLiteral("iPhone：点「显示详细信息」，再点「访问此网站」。")));
+    QVERIFY(shows(dialog, QStringLiteral("安卓：点「高级」，再点「继续前往」。")));
+    QVERIFY(shows(dialog, QStringLiteral("传输已加密。")));
+    dialog->reject();
+    // Turning it off counts from the next code.
+    toggle(window, name)->click();
+    panel->showPhoneCode();
+    QTRY_COMPARE(service.starts, 2);
+    QTRY_VERIFY(!service.last("start").isEmpty());
+    QVERIFY(!service.last("start")["encrypted"].toBool(true));
+  }
+
+  void everyEndOfThePhoneSaysWhatToDo_data()
+  {
+    QTest::addColumn<QString>("reason");
+    QTest::addColumn<bool>("linked");
+    QTest::addColumn<QString>("title"); // empty when the user asked for it
+    const auto row = [](const char *reason, bool linked, const QString &title) {
+      QTest::addRow("%s%s", reason, linked ? ", with a phone" : "") << QString::fromLatin1(reason) << linked << title;
+    };
+    row("closed", false, {});
+    row("disconnected", true, {});
+    row("phone", true, QStringLiteral("iPhone 已断开"));
+    row("idle", true, QStringLiteral("10 分钟没有传输，已自动断开"));
+    row("idle", false, QStringLiteral("10 分钟没有手机连接，二维码已失效"));
+    row("locked", true, QStringLiteral("电脑锁屏了，手机已自动断开"));
+    row("locked", false, QStringLiteral("电脑锁屏了，二维码已失效"));
+    row("sleep", true, QStringLiteral("电脑睡眠了，手机已自动断开"));
+    row("sleep", false, QStringLiteral("电脑睡眠了，二维码已失效"));
+    row("network", true, QStringLiteral("电脑的网络断了，手机已断开"));
+    row("noNetwork", false, QStringLiteral("电脑没有连上局域网"));
+    row("port", false, QStringLiteral("没能显示二维码，端口被占用"));
+    row("encryption", false, QStringLiteral("没能打开加密，二维码没有显示"));
+    row("crash", true, QStringLiteral("手机传输意外停止了"));
+    row("crash", false, QStringLiteral("手机传输意外停止了"));
+    row("failedToStart", false, QStringLiteral("没能启动手机传输"));
+  }
+
+  void everyEndOfThePhoneSaysWhatToDo()
+  {
+    QFETCH(QString, reason);
+    QFETCH(bool, linked);
+    QFETCH(QString, title);
+    PhoneService service;
+    FilesPage page;
+    const auto *card = button(*page.panel, QStringLiteral("显示二维码"))->parentWidget();
+    QCoreApplication::processEvents();
+    const int width = card->width();
+    const auto program = PhoneSession::program;
+    if (reason == "failedToStart")
+      PhoneSession::program = page.profile.filePath(QStringLiteral("missing"));
+    button(*page.panel, QStringLiteral("显示二维码"))->click();
+    QPointer<PhoneDialog> dialog = page.dialog();
+    QVERIFY(dialog);
+    if (reason != "failedToStart") {
+      QTRY_COMPARE(service.starts, 1);
+      if (linked) {
+        service.phone();
+        service.transfer(QStringLiteral("in-1"), {}, QStringLiteral("IMG_1.jpg"), 250, 1000);
+        QTRY_COMPARE(page.session->running(), 1);
+      }
+      if (reason == "crash")
+        service.crash();
+      else
+        service.end(reason.toLatin1().constData());
+    }
+    if (title.isEmpty()) {
+      QTRY_COMPARE(page.session->state(), PhoneSession::State::Idle);
+      QTRY_VERIFY(!dialog);
+      QVERIFY(shows(page.panel, QStringLiteral("未连接，扫码就能互传文件")));
+      return;
+    }
+    QTRY_COMPARE(page.session->state(), PhoneSession::State::Ended);
+    QVERIFY(shows(dialog, title) && shows(dialog, page.session->ending().advice));
+    QVERIFY(!page.session->ending().advice.isEmpty());
+    QVERIFY(shows(page.panel, title));
+    QCOMPARE(card->width(), width);
+    QVERIFY(!fileRow(page.panel, QStringLiteral("IMG_1.jpg")) && !shows(page.panel, QStringLiteral("正在传输")));
+    QVERIFY(!dialog->findChild<QComboBox *>()->isVisible() && !button(*dialog, QStringLiteral("断开")));
+    // One click shows a new code.
+    PhoneSession::program = program;
+    const int starts = service.starts;
+    button(*dialog, QStringLiteral("重新显示二维码"))->click();
+    QTRY_COMPARE(service.starts, starts + 1);
+    service.code();
+    QTRY_VERIFY(shows(dialog, QStringLiteral("正在等手机扫码")));
+    service.end("noNetwork");
+    QTRY_VERIFY(shows(dialog, QStringLiteral("电脑没有连上局域网")));
+    // Closing the window means the message was read.
+    button(*dialog, QStringLiteral("关闭"))->click();
+    QVERIFY(shows(page.panel, QStringLiteral("未连接，扫码就能互传文件")));
+  }
+
+  void filesThePhoneCannotHaveSayWhy()
+  {
+    PhoneService service;
+    FilesPage page;
+    page.panel->showPhoneCode();
+    QTRY_COMPARE(service.starts, 1);
+    service.phone();
+    const auto path = page.file(QStringLiteral("big.iso"));
+    for (const auto &[reason, message] : {
+           std::pair{"missing", QStringLiteral("找不到「big.iso」，或者没有权限读取。")},
+           {"notFile", QStringLiteral("「big.iso」不是普通文件，不能发送。")},
+           {"tooLarge", QStringLiteral("「big.iso」有 7 B，超过单个文件 1 GB 的上限。")},
+           {"tooMany", QStringLiteral("一次最多给手机 100 个文件，「big.iso」没有加进去。")}}) {
+      QVERIFY(page.session->add({path}));
+      service.send({{"op", "rejected"}, {"path", path}, {"reason", reason}});
+      QTRY_VERIFY2(shows(page.dialog(), message) && shows(page.panel, message), reason);
+    }
+    // One message speaks for many files, after the last answer.
+    QVERIFY(page.session->add({path, path + u'2', path + u'3'}));
+    service.send({{"op", "rejected"}, {"path", path}, {"reason", "missing"}});
+    service.added(QStringLiteral("1"), path + u'2', 7);
+    service.send({{"op", "rejected"}, {"path", path + u'3'}, {"reason", "missing"}});
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("找不到「big.iso」，或者没有权限读取。另外还有 1 个文件没有加进去。")));
+    // A long list is split so that a command stays within the limit of the service.
+    QStringList many;
+    for (int index = 0; index < 400; ++index)
+      many.append(QStringLiteral("/%1/%2.txt").arg(QString(200, u'x')).arg(index));
+    service.commands.clear();
+    QVERIFY(page.session->add(many));
+    const auto offered = [&] {
+      QStringList paths;
+      for (const auto &command : service.commands)
+        if (command["op"] == "add")
+          for (const auto &value : command["paths"].toArray())
+            paths.append(value.toString());
+      return paths;
+    };
+    QTRY_COMPARE(offered(), many);
+    for (const auto &command : service.commands)
+      QVERIFY(QJsonDocument(command).toJson(QJsonDocument::Compact).size() < deskskim::phone::maxLine);
+  }
+
+  void firewallHelpHasTheRealPort()
+  {
+    PhoneService service;
+    FilesPage page;
+    const auto original = std::exchange(PhoneSession::firewallSettings, page.file(QStringLiteral("ufw.conf"), "# ufw\nENABLED=yes\n"));
+    const auto restore = qScopeGuard([&] { PhoneSession::firewallSettings = original; });
+    page.panel->showPhoneCode();
+    QTRY_COMPARE(service.starts, 1);
+    service.code();
+    auto *dialog = page.dialog();
+    button(*dialog, QStringLiteral("手机打不开？"))->click();
+    const auto command = QStringLiteral("sudo ufw allow 24883/tcp");
+    QTRY_VERIFY(shows(dialog, command));
+    button(*dialog, QStringLiteral("复制命令"), true)->click();
+    QCOMPARE(QApplication::clipboard()->text(), command);
+    page.file(QStringLiteral("ufw.conf"), "ENABLED=no\n");
+    service.code();
+    QTRY_VERIFY(!shows(dialog, command));
+  }
+
+  void thePhoneOutlivesThePagesButNotTheWindow()
+  {
+    PhoneService service;
+    QTemporaryDir profile;
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Client);
+    Settings::setValue(Settings::Security::TlsEnabled, false);
+    auto window = std::make_unique<MainWindow>();
+    window->show();
+    QPointer<PeerPanel> before = window->m_product->m_files;
+    before->showPhoneCode();
+    QTRY_COMPARE(service.starts, 1);
+    service.phone();
+    auto *session = PhoneSession::of(window.get());
+    QTRY_VERIFY(session->linked());
+    qobject_cast<QDialog *>(QApplication::activeModalWidget())->reject();
+    // Another language builds the pages again.
+    Q_EMIT I18N::instance()->languageChanged({});
+    QTRY_VERIFY(!before);
+    QCOMPARE(PhoneSession::of(window.get()), session);
+    window->m_product->selectPage(ProductView::Files);
+    QTRY_VERIFY(shows(window->m_product->m_files, QStringLiteral("已连接")));
+    QCOMPARE(service.starts, 1);
+    QPointer<QLocalSocket> process = service.client;
+    QCOMPARE(process->state(), QLocalSocket::ConnectedState);
+    window.reset();
+    QTRY_VERIFY(!process || process->state() == QLocalSocket::UnconnectedState);
+  }
+
+  // The real service with a browser on this computer.
+  void aPhoneExchangesFilesWithThePage()
+  {
+    FilesPage page;
+#ifdef Q_OS_MACOS
+    // The program finds Qt here until it is packaged.
+    qputenv("DYLD_FRAMEWORK_PATH", QLibraryInfo::path(QLibraryInfo::LibrariesPath).toUtf8());
+#endif
+    PhoneSession::program = QStringLiteral(DESKSKIM_PHONE_PROGRAM);
+    PhoneSession::arguments = {QStringLiteral("--loopback")};
+    const auto restore = qScopeGuard([] {
+      PhoneSession::program.clear();
+      PhoneSession::arguments.clear();
+    });
+    const auto inbox = page.profile.filePath(QStringLiteral("inbox"));
+    QVERIFY(deskskim::peer::writeObject(deskskim::peer::policyPath(deskskim::product::peerDataDirectory()),
+                                       {{"directory", inbox}}));
+    const auto offered = page.file(QStringLiteral("报价单.pdf"), QByteArray(300000, 'p'));
+    button(*page.panel, QStringLiteral("显示二维码"))->click();
+    QVERIFY(page.session->add({offered}));
+    QTRY_VERIFY_WITH_TIMEOUT(page.session->state() != PhoneSession::State::Starting, 10000);
+    if (page.session->ending().title == QStringLiteral("电脑锁屏了，二维码已失效"))
+      QSKIP("This desktop is locked");
+    QCOMPARE(page.session->state(), PhoneSession::State::Waiting);
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("扫码后就能下载 报价单.pdf")));
+
+    const auto address = page.session->code().address;
+    const auto origin = QStringLiteral("http://") + address.section(u'/', 0, 0);
+    QNetworkAccessManager phone;
+    phone.setProxy(QNetworkProxy::NoProxy);
+    const auto ask = [&](const QByteArray &method, const QString &path, const QByteArray &body = {}) {
+      QNetworkRequest request(QUrl(origin + path));
+      request.setRawHeader("Origin", origin.toLatin1());
+      request.setRawHeader("Content-Type", "application/json");
+      request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X)"));
+      auto *reply = phone.sendCustomRequest(request, method, body);
+      [&] { QTRY_VERIFY_WITH_TIMEOUT(reply->isFinished(), 10000); }();
+      reply->deleteLater();
+      return std::pair{reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), reply->readAll()};
+    };
+    QCOMPARE(ask("POST", QStringLiteral("/api/claim?page=p&turn=1"),
+                 QJsonDocument(QJsonObject{{"code", address.section(u'#', 1)}, {"touch", true}}).toJson()).first, 204);
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("iPhone 已连接")));
+    QVERIFY(shows(page.dialog(), QStringLiteral("发到 iPhone，%1，等手机下载").arg(deskskim::peer::fileSizeLabel(300000))));
+
+    // The page went to the background and came back.
+    QCOMPARE(ask("POST", QStringLiteral("/api/presence?page=p&turn=2&state=hidden"), "{}").first, 204);
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("手机不在网页上")) && shows(page.panel, QStringLiteral("手机不在网页上")));
+    QCOMPARE(ask("GET", QStringLiteral("/api/state?page=p&turn=3")).first, 200);
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("iPhone 已连接")) && shows(page.panel, QStringLiteral("已连接")));
+
+    const QByteArray photo(200000, 'i');
+    ask("POST", QStringLiteral("/api/upload?key=k1&name=IMG_4021.jpg"), photo);
+    QTRY_VERIFY(button(*page.panel, QStringLiteral("打开 IMG_4021.jpg"), true));
+    QFile saved(inbox + QStringLiteral("/IMG_4021.jpg"));
+    QVERIFY(saved.open(QIODevice::ReadOnly) && saved.readAll() == photo);
+
+    const auto download = QStringLiteral("/api/files/") + page.session->items().first().file;
+    const auto [status, content] = ask("GET", download);
+    QCOMPARE(status, 200);
+    QCOMPARE(content.size(), 300000);
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("发到 iPhone，%1，已送达").arg(deskskim::peer::fileSizeLabel(300000))));
+
+    // The file on the computer changed, so the phone does not get it until it is added again.
+    page.file(QStringLiteral("报价单.pdf"), QByteArray(310000, 'q'));
+    ask("GET", download);
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("文件改过了，请重新添加")));
+    button(*page.dialog(), QStringLiteral("重新添加 报价单.pdf"), true)->click();
+    const auto size = deskskim::peer::fileSizeLabel(310000);
+    QTRY_VERIFY(shows(page.dialog(), QStringLiteral("发到 iPhone，%1，等手机下载").arg(size)));
+
+    button(*page.dialog(), QStringLiteral("断开"))->click();
+    QTRY_VERIFY(!page.dialog());
+    QTRY_VERIFY(page.session->findChildren<QProcess *>().isEmpty());
+    QTcpSocket probe;
+    probe.connectToHost(QHostAddress::LocalHost, quint16(QUrl(origin).port()));
+    QTRY_VERIFY_WITH_TIMEOUT(probe.state() == QAbstractSocket::UnconnectedState, 10000);
   }
 
   void fileSharingOpensFromTrayAndUsesSavedShortcut()
@@ -670,12 +2471,13 @@ private Q_SLOTS:
     grid.setProperty("running", true);
     grid.setProperty("known", QStringList{QStringLiteral("Desk"), QStringLiteral("Laptop")});
     ProductView::styleLayoutGrid(grid, &state);
-    const auto updateState = [&state](bool receiving, const QString &mode) {
+    const auto updateState = [&state](bool receiving, const QString &mode, bool shares = false, bool playing = false) {
       return state.update({{"version", 1}, {"focus", "Desk"}, {"microphoneMode", mode},
                            {"devices", QJsonArray{
                              QJsonObject{{"name", "Primary"}, {"primary", true}, {"input", true}},
-                             QJsonObject{{"name", "Desk"}, {"input", true}, {"receivingAudio", receiving}, {"address", "192.0.2.11"}},
-                             QJsonObject{{"name", "Laptop"}, {"input", false}}}}});
+                             QJsonObject{{"name", "Desk"}, {"input", true}, {"receivingAudio", receiving},
+                                         {"sharesSound", shares}, {"playingSound", playing}, {"address", "192.0.2.11"}},
+                             QJsonObject{{"name", "Laptop"}, {"input", false}, {"sharesSound", shares}, {"playingSound", playing}}}}});
     };
     const auto paint = [&](int column) {
       QImage image(160, 70, QImage::Format_RGB32);
@@ -709,6 +2511,24 @@ private Q_SLOTS:
     QVERIFY(updateState(false, QStringLiteral("follow")));
     QCOMPARE(count(paint(1), microphone, live), 0);
 
+    // A speaker for the sound of the device itself, gray until it is heard here. It moves over for the microphone.
+    const QRect besideMicrophone(110, 34, 18, 18);
+    const auto soft = prefs::themeColor(u"soft");
+    QCOMPARE(count(paint(1), microphone, soft), 0);
+    QVERIFY(updateState(false, QStringLiteral("follow"), true));
+    QVERIFY(count(paint(1), microphone, soft) > 0);
+    QCOMPARE(count(paint(1), microphone, live), 0);
+    QVERIFY(updateState(false, QStringLiteral("follow"), true, true));
+    QVERIFY(count(paint(1), microphone, live) > 0);
+    QCOMPARE(count(paint(1), microphone, soft), 0);
+    QCOMPARE(count(paint(2), microphone, live), 0); // not connected
+    QVERIFY(updateState(true, QStringLiteral("follow"), true));
+    QVERIFY(count(paint(1), microphone, live) > 0);
+    QVERIFY(count(paint(1), besideMicrophone, soft) > 0);
+    QVERIFY(updateState(true, QStringLiteral("follow"), true, true));
+    QVERIFY(count(paint(1), besideMicrophone, live) > 0);
+    QVERIFY(updateState(false, QStringLiteral("follow")));
+
     // The shared edge is green only while both sides are online.
     const QRect leftEdge(0, 20, 2, 20);
     QVERIFY(count(paint(1), leftEdge, prefs::themeColor(u"live-fill")) > 0);
@@ -725,6 +2545,16 @@ private Q_SLOTS:
       QHelpEvent help(QEvent::ToolTip, cursor, grid.viewport()->mapToGlobal(cursor));
       QVERIFY(grid.itemDelegate()->helpEvent(&help, &grid, option, index));
       QVERIFY(QToolTip::text().contains(item.second));
+      QCOMPARE(QToolTip::text().contains(QStringLiteral("声音 · 未开启")), item.first == 1);
+    }
+    for (const bool playing : {false, true}) {
+      QVERIFY(updateState(false, QStringLiteral("follow"), true, playing));
+      const auto index = model.index(0, 1);
+      QStyleOptionViewItem option;
+      option.rect = grid.visualRect(index);
+      QHelpEvent help(QEvent::ToolTip, option.rect.center(), grid.viewport()->mapToGlobal(option.rect.center()));
+      QVERIFY(grid.itemDelegate()->helpEvent(&help, &grid, option, index));
+      QVERIFY(QToolTip::text().contains(playing ? QStringLiteral("声音 · 正在主控播放") : QStringLiteral("声音 · 已开启，鼠标移过去时播放")));
     }
     QToolTip::hideText();
   }
@@ -840,12 +2670,13 @@ private Q_SLOTS:
     window.resize(1120, 800);
     window.show();
 
-    const auto share = [&](const QString &focus, bool omarchy) {
-      window.m_workbenchSnapshot = QJsonObject{{"version", 1}, {"focus", focus}, {"microphoneMode", "follow"},
+    const auto share = [&](const QString &focus, bool omarchy, const QString &output = QStringLiteral("idle")) {
+      window.m_workbenchSnapshot = QJsonObject{{"version", 1}, {"focus", focus}, {"microphoneMode", "follow"}, {"returnOutput", output},
         {"devices", QJsonArray{
           QJsonObject{{"name", "Studio-PC"}, {"primary", true}, {"input", true}},
           QJsonObject{{"name", "MacBook"}, {"input", true}, {"clipboard", true}, {"capture", true}, {"microphone", true},
-                      {"receivingAudio", focus == "MacBook"}, {"lock", true}, {"address", "192.0.2.11"}},
+                      {"receivingAudio", focus == "MacBook"}, {"sharesSound", true},
+                      {"playingSound", focus == "MacBook" && output == "playing"}, {"lock", true}, {"address", "192.0.2.11"}},
           QJsonObject{{"name", "omarchy"}, {"input", omarchy}, {"clipboard", omarchy}, {"address", "192.0.2.12"}}}}};
       view->refresh();
     };
@@ -859,13 +2690,15 @@ private Q_SLOTS:
     const auto screenshots = qEnvironmentVariable("DESKSKIM_PRODUCT_SCREENSHOTS");
     const auto capture = [&](const QString &file) {
       QCoreApplication::processEvents();
-      if (!screenshots.isEmpty())
-        QVERIFY(window.grab().save(QDir(screenshots).filePath(file)));
+      if (screenshots.isEmpty())
+        return;
+      QTest::qWait(100); // the page is still being laid out
+      QVERIFY(window.grab().save(QDir(screenshots).filePath(file)));
     };
     const auto detail = [&](ProductView::CapabilityId id) { return view->m_capabilities[id].detail->text(); };
 
     core.setProcessState(deskflow::core::ProcessState::Started);
-    share(QStringLiteral("MacBook"), true);
+    share(QStringLiteral("MacBook"), true, QStringLiteral("playing"));
     select(QStringLiteral("MacBook"));
     QCOMPARE(view->m_focusName->text(), QStringLiteral("MacBook"));
     QVERIFY(view->m_returnHome->isVisible());
@@ -874,14 +2707,22 @@ private Q_SLOTS:
     QCOMPARE(detail(ProductView::Pointer), QStringLiteral("已连接"));
     QCOMPARE(detail(ProductView::Microphone), QStringLiteral("可以接收"));
     QVERIFY(!view->m_offlineNotice->isVisible());
+    QCOMPARE(detail(ProductView::Sound), QStringLiteral("正在这里播放"));
     capture(QStringLiteral("devices-light.png"));
+    share(QStringLiteral("MacBook"), true, QStringLiteral("no-device"));
+    QCOMPARE(detail(ProductView::Sound), QStringLiteral("没有可用的输出设备。接上扬声器或耳机后会自动播放。"));
+    share(QStringLiteral("Studio-PC"), true);
+    QCOMPARE(detail(ProductView::Sound), QStringLiteral("已开启，鼠标移过去时在这里播放"));
+    capture(QStringLiteral("devices-sound-ready.png"));
 
     // A missing permission names the computer and the page where it is granted.
     select(QStringLiteral("omarchy"));
     QCOMPARE(detail(ProductView::Lock), QStringLiteral("未允许。在 omarchy 的「设置 → 权限」中开启。"));
+    QCOMPARE(detail(ProductView::Sound), QStringLiteral("未开启。在 omarchy 的「设置 → 声音」中开启或查看原因。"));
     Settings::setValue(Settings::Security::ExtensionChannel, false);
     view->refresh();
     QCOMPARE(detail(ProductView::Lock), QStringLiteral("本机未允许。在「设置 → 权限」中开启。"));
+    QCOMPARE(detail(ProductView::Sound), QStringLiteral("本机未允许播放。在「设置 → 声音」中允许。"));
     Settings::setValue(Settings::Security::ExtensionChannel, true);
 
     share(QStringLiteral("Studio-PC"), false);
@@ -1184,6 +3025,172 @@ private Q_SLOTS:
     }
   }
 
+  void rendersThePhoneInTheDesign()
+  {
+    if (qEnvironmentVariableIsEmpty("DESKSKIM_DESIGN_SCREENSHOTS"))
+      QSKIP("Set DESKSKIM_DESIGN_SCREENSHOTS to a folder");
+    const QDir output(qEnvironmentVariable("DESKSKIM_DESIGN_SCREENSHOTS"));
+    namespace prefs = deskskim::product;
+    PhoneService service;
+    QTemporaryDir profile;
+    const auto appearance = qScopeGuard([] {
+      Settings::setValue(prefs::kAppearance, QString{});
+      prefs::applyAppearance();
+    });
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Server);
+    Settings::setValue(Settings::Core::ComputerName, QStringLiteral("Studio-PC"));
+    Settings::setValue(prefs::kAppearance, QStringLiteral("light"));
+    if (qEnvironmentVariable("DESKSKIM_DESIGN_LANGUAGE") == "en")
+      I18N::setLanguage("en");
+    QApplication::clipboard()->setText(QStringLiteral("https://example.com/"));
+    const QDir history(prefs::peerDataDirectory());
+    QVERIFY(deskskim::peer::writeObject(deskskim::peer::policyPath(history.path()),
+      {{"directory", QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).filePath("DeskSkim")}}));
+    const auto received = profile.filePath(QStringLiteral("saved"));
+    QVERIFY(QFile(received).open(QIODevice::WriteOnly));
+    int index = 0;
+    const auto record = [&](const QString &file, const QString &peer, bool in, qint64 size, int age) {
+      QVERIFY(deskskim::peer::writeObject(history.filePath(QStringLiteral("history/%1.json").arg(index++)),
+        {{"name", file}, {"peer", peer}, {"direction", in ? "in" : "out"}, {"total", size}, {"status", in ? "已保存" : "已送达"},
+         {"time", QDateTime::currentDateTime().addSecs(-age).toMSecsSinceEpoch()}, {"path", in ? received : QString{}}}));
+    };
+    record(QStringLiteral("会议录音.m4a"), QStringLiteral("MacBook"), true, 39845888, 600);
+    record(QStringLiteral("报价单-12月.pdf"), QStringLiteral("omarchy"), false, 1887437, 1800);
+    record(QStringLiteral("IMG_3987.jpg"), QStringLiteral("iPhone"), true, 3250586, 90000);
+    QLocalServer server;
+    QVERIFY(server.listen(prefs::peerSocketName()));
+    const auto row = [](const char *name, const char *os, const char *mode) {
+      return QJsonObject{{"name", name}, {"os", os}, {"caps", int(deskskim::peer::sendFiles | deskskim::peer::receiveFiles)}, {"fileMode", mode}, {"links", true}};
+    };
+    const QJsonObject computers{{"self", "pc"}, {"host", "pc"}, {"devices", QJsonObject{
+      {"a", row("MacBook", "macOS", "direct")}, {"b", row("Mac mini", "macOS", "confirm")},
+      {"c", row("omarchy", "Omarchy", "autoOpen")}}}};
+    connect(&server, &QLocalServer::newConnection, &server, [&] {
+      auto *client = server.nextPendingConnection();
+      connect(client, &QLocalSocket::readyRead, client, [&, client] {
+        client->write(deskskim::peer::line(computers));
+        client->disconnectFromServer();
+      });
+    });
+
+    MainWindow window;
+    window.resize(1080, 740);
+    window.show();
+    auto *view = window.m_product;
+    view->selectPage(ProductView::Files);
+    auto *panel = view->m_files;
+    auto *session = PhoneSession::of(&window);
+    QTRY_COMPARE(panel->findChildren<QFrame *>(QStringLiteral("fileDeviceCard")).size(), 4);
+    const auto shoot = [&](const QString &name) {
+      QTest::qWait(250);
+#ifdef Q_OS_MACOS
+      view->m_accessibilityNotice->hide();
+#endif
+      QTest::qWait(30);
+      auto image = window.grab();
+      if (auto *dialog = QApplication::activeModalWidget()) {
+        QPainter painter(&image);
+        painter.fillRect(QRect(QPoint(), window.size()), QColor(15, 25, 35, 90));
+        painter.drawPixmap((window.width() - dialog->width()) / 2, (window.height() - dialog->height()) / 2, dialog->grab());
+      }
+      QVERIFY(image.save(output.filePath(name + ".png")));
+    };
+    const auto close = [&] {
+      session->disconnectPhone();
+      QTRY_VERIFY(!QApplication::activeModalWidget());
+    };
+    const auto open = [&](bool encrypted = false, int networks = 1) {
+      const int starts = service.starts;
+      panel->showPhoneCode();
+      QTRY_COMPARE(service.starts, starts + 1);
+      service.networks(networks);
+      service.code(encrypted);
+      QTRY_COMPARE(session->state(), PhoneSession::State::Waiting);
+    };
+    const auto fold = [] {
+      for (auto *part : QApplication::activeModalWidget()->findChildren<QPushButton *>())
+        if (part->isCheckable())
+          part->click();
+    };
+    const auto report = QStringLiteral("/files/报价单-12月.pdf"), sound = QStringLiteral("/files/会议录音.m4a");
+
+    shoot(QStringLiteral("desktop-files"));
+    open();
+    shoot(QStringLiteral("desktop-qr"));
+    fold();
+    shoot(QStringLiteral("desktop-qr--help"));
+    const auto original = std::exchange(PhoneSession::firewallSettings, profile.filePath(QStringLiteral("ufw.conf")));
+    const auto restore = qScopeGuard([&] { PhoneSession::firewallSettings = original; });
+    QFile firewall(PhoneSession::firewallSettings);
+    QVERIFY(firewall.open(QIODevice::WriteOnly) && firewall.write("ENABLED=yes\n") > 0);
+    firewall.close();
+    service.code();
+    shoot(QStringLiteral("extra-qr--ufw"));
+    close();
+    PhoneSession::firewallSettings.clear();
+    open(false, 2);
+    shoot(QStringLiteral("desktop-qr--nets"));
+    close();
+    open(true);
+    shoot(QStringLiteral("desktop-qr--secure"));
+    close();
+    open();
+    QVERIFY(session->add({report}));
+    service.added(QStringLiteral("1"), report, 1887437);
+    shoot(QStringLiteral("desktop-qr--drop"));
+
+    service.phone();
+    service.send({{"op", "removed"}, {"id", "1"}});
+    shoot(QStringLiteral("desktop-qr--linked"));
+    service.added(QStringLiteral("1"), report, 1887437);
+    service.added(QStringLiteral("2"), sound, 39845888);
+    service.transfer(QStringLiteral("o"), QStringLiteral("2"), QStringLiteral("会议录音.m4a"), 12582912, 39845888);
+    service.transfer(QStringLiteral("i"), {}, QStringLiteral("VID_0817.mov"), 117440512, 195035136);
+    service.send({{"op", "presence"}, {"present", false}});
+    shoot(QStringLiteral("extra-qr--away"));
+    service.send({{"op", "presence"}, {"present", true}});
+    service.transfer(QStringLiteral("d"), {}, QStringLiteral("IMG_4021.jpg"), 3565158, 3565158, "done", "", QStringLiteral("/IMG_4021.jpg"));
+    record(QStringLiteral("IMG_4021.jpg"), QStringLiteral("iPhone"), true, 3565158, 10);
+    shoot(QStringLiteral("extra-qr--linked-files"));
+    service.send({{"op", "rejected"}, {"path", "/files/备份.iso"}, {"reason", "tooMany"}});
+    service.transfer(QStringLiteral("x"), QStringLiteral("1"), {}, 0, 1887437);
+    service.transfer(QStringLiteral("x"), QStringLiteral("1"), {}, 0, 1887437, "failed", "source");
+    shoot(QStringLiteral("extra-qr--changed"));
+    session->addAgain(QStringLiteral("file-1"));
+    service.added(QStringLiteral("4"), report, 1887437);
+    QApplication::activeModalWidget()->close();
+    QTest::qWait(8200); // the notice has gone
+    shoot(QStringLiteral("desktop-files--transferring"));
+    service.transfer(QStringLiteral("o"), QStringLiteral("2"), QStringLiteral("会议录音.m4a"), 0, 39845888, "failed", "connection");
+    service.transfer(QStringLiteral("i"), {}, QStringLiteral("VID_0817.mov"), 0, 195035136, "cancelled");
+    service.send({{"op", "presence"}, {"present", false}});
+    shoot(QStringLiteral("extra-files--away"));
+    service.end("network");
+    shoot(QStringLiteral("extra-files--ended"));
+    session->closeWindow();
+    open();
+    service.end("encryption");
+    shoot(QStringLiteral("extra-qr--ended"));
+    QApplication::activeModalWidget()->close();
+
+    Settings::setValue(prefs::kAppearance, QStringLiteral("dark"));
+    view->applyTheme();
+    open();
+    shoot(QStringLiteral("desktop-qr--dark"));
+    service.phone(QStringLiteral("Android"));
+    service.added(QStringLiteral("1"), report, 1887437);
+    shoot(QStringLiteral("extra-qr--linked-dark"));
+    service.send({{"op", "presence"}, {"present", false}});
+    shoot(QStringLiteral("extra-qr--away-dark"));
+    close();
+    Settings::setValue(prefs::kAppearance, QStringLiteral("light"));
+    view->applyTheme();
+    view->selectPage(ProductView::Permissions);
+    shoot(QStringLiteral("extra-permissions"));
+  }
+
   void controllerDefaultsRespectSavedChoices()
   {
     namespace prefs = deskskim::product;
@@ -1369,6 +3376,405 @@ private Q_SLOTS:
     captureSettingsPage(window, QStringLiteral("native-microphone-host.png"));
   }
 
+#ifdef Q_OS_WIN
+  void windowsSaysThatItsSoundStaysHere()
+  {
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Client);
+    Settings::setValue(deskskim::kReturnAudio, true);
+    MainWindow window;
+    window.show();
+    auto *view = window.m_product;
+    view->selectPage(ProductView::Audio);
+    QVERIFY(view->m_returning->isVisible() && !view->m_returned->isVisible());
+    QVERIFY(shows(view->m_returning, QStringLiteral("这台电脑的声音还不能在主控播放")));
+    QVERIFY(!toggle(window, QStringLiteral("在主控播放这台电脑的声音")));
+    QCOMPARE(deskskim::product::coreSettings().value(deskskim::kReturnAudio).toString(), QStringLiteral("false"));
+  }
+#else
+  void theSoundStaysHereUntilTheUserTurnsItOn()
+  {
+    namespace prefs = deskskim::product;
+    const SoundCheck check("standby");
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Client, false);
+    MainWindow window;
+    window.resize(1120, 800);
+    window.show();
+    auto *view = window.m_product;
+    auto &core = window.m_coreProcess;
+    core.setProcessState(deskflow::core::ProcessState::Started);
+    const auto stop = qScopeGuard([&] { core.setProcessState(deskflow::core::ProcessState::Stopped); });
+    core.setConnectionState(deskflow::core::ConnectionState::Connected);
+    QVERIFY(settingsSection(window, QStringLiteral("声音")));
+    settingsSection(window, QStringLiteral("声音"))->click();
+    QVERIFY(view->m_returning->isVisible() && !view->m_returned->isVisible());
+    auto *control = toggle(window, QStringLiteral("在主控播放这台电脑的声音"));
+    QVERIFY(control && control->isEnabled() && !control->isChecked());
+    QVERIFY(view->m_returningText->text().startsWith(QStringLiteral("鼠标移到这台电脑，或主控对它开启 Sound Stick 时")));
+    const auto passed = [] {
+      QProcessEnvironment environment;
+      prefs::applyProcessEnvironment(environment, Settings::CoreMode::Client);
+      return environment.value(QLatin1String(deskskim::returnAudioVariable));
+    };
+    QCOMPARE(prefs::coreSettings().value(deskskim::kReturnAudio).toString(), QStringLiteral("false"));
+    QVERIFY(passed().isEmpty());
+    // Looking at the page asks the system for nothing.
+    QTest::qWait(1200);
+    QVERIFY(SoundCheck::started().isEmpty());
+    captureSettingsPage(window, QStringLiteral("native-sound-client.png"));
+
+    control->click();
+    QVERIFY(control->isChecked());
+    const auto saved = [] {
+      return QSettings(Settings::settingsFile(), QSettings::IniFormat).value(deskskim::kReturnAudio);
+    };
+    QVERIFY(saved().toBool());
+    QCOMPARE(passed(), QStringLiteral("1"));
+    // The core takes it over when it starts the next time.
+    QVERIFY(view->m_reconnect->isVisible());
+    // It opens the channel it needs and nothing else.
+    QVERIFY(prefs::extensionPermission(Settings::CoreMode::Client));
+    for (const auto &key : {Settings::Security::ClipboardChannel, prefs::kAllowCapture, prefs::kFiles, prefs::kAllowLock,
+                            prefs::kAllowIme, prefs::kAllowVoice})
+      QVERIFY(!Settings::value(key).toBool());
+#ifdef Q_OS_MACOS
+    QTRY_COMPARE(SoundCheck::started().size(), 1);
+    QTRY_VERIFY(!view->m_returnCheck);
+#else
+    QVERIFY(!view->m_returnCheck);
+#endif
+
+    // A window that opens later shows the choice and does not check again.
+    {
+      MainWindow later;
+      later.show();
+      later.m_product->selectPage(ProductView::Audio);
+      QVERIFY(later.m_product->m_returnAudio->isChecked());
+      QVERIFY(!later.m_product->m_returnCheck);
+    }
+
+    // The running core took it over, so turning it off waits for the next connection.
+    view->rememberCoreSettings();
+    view->refresh();
+    QVERIFY(!view->m_reconnect->isVisible());
+    control->click();
+    QVERIFY(!control->isChecked() && !saved().toBool());
+    QCOMPARE(passed(), QStringLiteral("0"));
+    QVERIFY(view->m_reconnectText->text().contains(QStringLiteral("仍然有效")));
+
+    // Opening the channel for something else does not bring it back, and without the channel nothing is sent.
+    control->click();
+    Settings::setValue(Settings::Security::ExtensionChannel, false);
+    view->refresh();
+    QVERIFY(!control->isChecked());
+    QVERIFY(view->openExtensions());
+    view->refresh();
+    QVERIFY(!control->isChecked());
+
+    Settings::setValue(Settings::Security::TlsEnabled, false);
+    view->refresh();
+    QVERIFY(!control->isEnabled() && !control->isChecked());
+    QCOMPARE(view->m_returningText->text(), QStringLiteral("需要先恢复加密。"));
+  }
+
+  void theControlledComputerSaysHowItsSoundIsDoing_data()
+  {
+    QTest::addColumn<QString>("state");
+    QTest::addColumn<QString>("text");
+    QTest::addColumn<bool>("warns");
+    QTest::newRow("connecting") << "connecting" << "鼠标移到这台电脑，或主控对它开启 Sound Stick 时" << false;
+    QTest::newRow("not reported yet") << "" << "鼠标移到这台电脑，或主控对它开启 Sound Stick 时" << false;
+    QTest::newRow("standby") << "standby" << "已就绪。" << false;
+    QTest::newRow("playing") << "playing" << "听不到时，看主控的「设置 → 声音」" << false;
+    QTest::newRow("old controller") << "controller-too-old" << "更新主控的 DeskSkim，再重新连接。" << true;
+    QTest::newRow("controller without Windows") << "controller-cannot-play" << "目前只有 Windows 主控支持。" << true;
+    QTest::newRow("disconnected") << "disconnected" << "断开主控再重新连接就能恢复。" << true;
+#ifdef Q_OS_MACOS
+    QTest::newRow("old system") << "unsupported" << "需要 macOS 14.2 或更高版本。" << true;
+    QTest::newRow("no permission") << "no-permission" << "没有权限。先在「系统设置 → 隐私与安全性 → 录屏与系统录音」" << true;
+    QTest::newRow("failed") << "failed" << "确认这台电脑有可用的输出设备" << true;
+#else
+    QTest::newRow("no PipeWire") << "unsupported" << "需要 PipeWire。" << true;
+    QTest::newRow("failed") << "failed" << "WirePlumber" << true;
+#endif
+  }
+
+  void theControlledComputerSaysHowItsSoundIsDoing()
+  {
+    QFETCH(QString, state);
+    QFETCH(QString, text);
+    QFETCH(bool, warns);
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Client);
+    Settings::setValue(deskskim::kReturnAudio, true);
+    const auto path = deskskim::returnStatePath(Settings::settingsFile());
+    QVERIFY(writeFile(deskskim::returnAllowedPath(path), "this version"));
+    MainWindow window;
+    window.resize(1120, 800);
+    window.show();
+    auto *view = window.m_product;
+    auto &core = window.m_coreProcess;
+    view->selectPage(ProductView::Audio);
+    // Without a connection the file is from an earlier one.
+    QVERIFY(writeFile(path, "playing"));
+    view->refresh();
+    QVERIFY(view->m_returningText->text().startsWith(QStringLiteral("鼠标移到这台电脑，或主控对它开启 Sound Stick 时")));
+
+    core.setProcessState(deskflow::core::ProcessState::Starting);
+    const auto stop = qScopeGuard([&] { core.setProcessState(deskflow::core::ProcessState::Stopped); });
+    QVERIFY(!QFile::exists(path));
+    core.setProcessState(deskflow::core::ProcessState::Started);
+    core.setConnectionState(deskflow::core::ConnectionState::Connected);
+    if (!state.isEmpty())
+      QVERIFY(writeFile(path, state.toLatin1()));
+    // Without a click: the page looks at it now and then.
+    QTRY_VERIFY2(view->m_returningText->text().contains(text), qPrintable(view->m_returningText->text()));
+    QCOMPARE(view->m_returningText->property("tone").toString(), warns ? QStringLiteral("warn") : QString());
+    QVERIFY(view->m_returnAudio->isChecked());
+    captureSettingsPage(window, QStringLiteral("native-sound-%1.png").arg(state.isEmpty() ? "none" : state));
+
+    // A core that was started without it says nothing about it.
+    view->m_coreSettings.insert(deskskim::kReturnAudio, QStringLiteral("false"));
+    view->refresh();
+    QVERIFY(view->m_returningText->text().startsWith(QStringLiteral("鼠标移到这台电脑，或主控对它开启 Sound Stick 时")));
+  }
+#endif
+
+#ifdef Q_OS_MACOS
+  void anOldMacCannotTurnTheSoundOn()
+  {
+    const SoundCheck check("standby");
+    const auto restore = qScopeGuard([] { ProductView::returnSupported.reset(); });
+    ProductView::returnSupported = false;
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Client);
+    MainWindow window;
+    window.show();
+    auto *view = window.m_product;
+    view->selectPage(ProductView::Audio);
+    QVERIFY(!view->m_returnAudio->isEnabled());
+    QCOMPARE(view->m_returningText->text(), QStringLiteral("需要 macOS 14.2 或更高版本。"));
+    // Chosen on a newer system: it can still be turned off.
+    Settings::setValue(deskskim::kReturnAudio, true);
+    view->refresh();
+    QVERIFY(view->m_returnAudio->isEnabled() && view->m_returnAudio->isChecked());
+    view->m_returnAudio->click();
+    QVERIFY(!Settings::value(deskskim::kReturnAudio).toBool() && !view->m_returnAudio->isEnabled());
+    QVERIFY(SoundCheck::started().isEmpty());
+  }
+
+  void turningTheSoundOnChecksThePermission_data()
+  {
+    QTest::addColumn<QByteArray>("answer");
+    QTest::addColumn<QString>("text");
+    QTest::newRow("allowed") << QByteArray("standby") << "鼠标移到这台电脑，或主控对它开启 Sound Stick 时";
+    QTest::newRow("refused") << QByteArray("no-permission") << "再回来把这个开关关掉重新打开。";
+    QTest::newRow("unsupported") << QByteArray("unsupported") << "需要 macOS 14.2 或更高版本。";
+    QTest::newRow("no output device") << QByteArray("failed") << "没能完成检查。";
+    QTest::newRow("crashed") << QByteArray("crash") << "没能完成检查。";
+    QTest::newRow("program missing") << QByteArray() << "没能完成检查。";
+  }
+
+  void turningTheSoundOnChecksThePermission()
+  {
+    QFETCH(QByteArray, answer);
+    QFETCH(QString, text);
+    const SoundCheck check(answer);
+    if (answer.isEmpty())
+      SoundCheck::neverReal();
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Client);
+    MainWindow window;
+    window.show();
+    auto *view = window.m_product;
+    view->selectPage(ProductView::Audio);
+    view->m_returnAudio->click();
+    QTRY_VERIFY(!view->m_returnCheck);
+    QVERIFY2(view->m_returningText->text().contains(text), qPrintable(view->m_returningText->text()));
+    QCOMPARE(view->m_returningText->property("tone").toString(), answer == "standby" ? QString() : QStringLiteral("warn"));
+    QVERIFY(view->m_returnAudio->isChecked());
+    QCOMPARE(SoundCheck::started().size(), answer.isEmpty() ? 0 : 1);
+
+    // As the text says: turned off and on again, it checks once more.
+    qputenv(SoundCheck::variable, "standby");
+    ProductView::returnProgram = QCoreApplication::applicationFilePath();
+    view->m_returnAudio->click();
+    view->m_returnAudio->click();
+    QTRY_VERIFY(!view->m_returnCheck);
+    QVERIFY(view->m_returningText->text().startsWith(QStringLiteral("鼠标移到这台电脑，或主控对它开启 Sound Stick 时")));
+  }
+
+  // The check only says that this Mac may capture. A controller that refused still does, until the next connection.
+  void aCheckDoesNotHideHowTheConnectionEnded_data()
+  {
+    QTest::addColumn<QByteArray>("state");
+    QTest::addColumn<QString>("text");
+    QTest::newRow("too old") << QByteArray("controller-too-old") << "更新主控的 DeskSkim";
+    QTest::newRow("not Windows") << QByteArray("controller-cannot-play") << "目前只有 Windows 主控支持";
+    QTest::newRow("refused") << QByteArray("failed") << "没能播放。主控要用 Windows";
+    QTest::newRow("lost") << QByteArray("disconnected") << "断开主控再重新连接";
+  }
+
+  void aCheckDoesNotHideHowTheConnectionEnded()
+  {
+    QFETCH(QByteArray, state);
+    QFETCH(QString, text);
+    const SoundCheck check("no-permission");
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Client);
+    Settings::setValue(deskskim::kReturnAudio, true);
+    const auto path = deskskim::returnStatePath(Settings::settingsFile());
+    MainWindow window;
+    window.show();
+    auto *view = window.m_product;
+    view->selectPage(ProductView::Audio);
+    auto &core = window.m_coreProcess;
+    core.setProcessState(deskflow::core::ProcessState::Starting);
+    core.setProcessState(deskflow::core::ProcessState::Started);
+    const auto stop = qScopeGuard([&] { core.setProcessState(deskflow::core::ProcessState::Stopped); });
+    core.setConnectionState(deskflow::core::ConnectionState::Connected);
+    QVERIFY(writeFile(path, state));
+    const auto again = [&] {
+      view->m_returnAudio->click();
+      view->m_returnAudio->click();
+      return QTest::qWaitFor([&] { return !view->m_returnCheck; });
+    };
+    // What the check finds comes first, then the connection again.
+    QVERIFY(again());
+    QVERIFY2(view->m_returningText->text().startsWith(QStringLiteral("没有权限。")), qPrintable(view->m_returningText->text()));
+    qputenv(SoundCheck::variable, "standby");
+    QVERIFY(again());
+    QVERIFY2(view->m_returningText->text().contains(text), qPrintable(view->m_returningText->text()));
+    // A check that is ended has changed nothing.
+    qputenv(SoundCheck::variable, "wait");
+    view->m_returnAudio->click();
+    view->m_returnAudio->click();
+    QVERIFY(view->m_returnCheck);
+    view->m_returnAudio->click();
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), state);
+  }
+
+  void aMissingPermissionShowsBeforeThePointerComes()
+  {
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Client);
+    Settings::setValue(deskskim::kReturnAudio, true);
+    MainWindow window;
+    window.show();
+    auto *view = window.m_product;
+    view->selectPage(ProductView::Audio);
+    QVERIFY(view->m_returningText->text().startsWith(QStringLiteral("没有权限。")));
+    auto &core = window.m_coreProcess;
+    core.setProcessState(deskflow::core::ProcessState::Started);
+    const auto stop = qScopeGuard([&] { core.setProcessState(deskflow::core::ProcessState::Stopped); });
+    core.setConnectionState(deskflow::core::ConnectionState::Connected);
+    QVERIFY(writeFile(deskskim::returnStatePath(Settings::settingsFile()), "standby"));
+    view->refresh();
+    QVERIFY(view->m_returningText->text().startsWith(QStringLiteral("没有权限。")));
+  }
+
+  // The system may be asking the user, so the check can take any time. Nothing waits for it.
+  void aCheckThatWaitsForTheUserEndsWithTheSwitch()
+  {
+    const SoundCheck check("wait");
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Client);
+    auto window = std::make_unique<MainWindow>();
+    window->show();
+    window->m_product->selectPage(ProductView::Audio);
+    const auto running = [](const QByteArray &id) { return ::kill(id.toInt(), 0) == 0; };
+    const auto start = [&](int count) {
+      QElapsedTimer clicked;
+      clicked.start();
+      window->m_product->m_returnAudio->click();
+      return clicked.elapsed() < 1000 && QTest::qWaitFor([&] { return SoundCheck::started().size() == count; }) &&
+             running(SoundCheck::started().last()) &&
+             window->m_product->m_returningText->text().startsWith(QStringLiteral("正在检查。"));
+    };
+    QVERIFY(start(1));
+    window->m_product->m_returnAudio->click();
+    QTRY_VERIFY(!running(SoundCheck::started().last()));
+    QVERIFY(window->m_product->m_returningText->text().startsWith(QStringLiteral("鼠标移到这台电脑，或主控对它开启 Sound Stick 时")));
+
+    // Another language builds the page again.
+    QVERIFY(start(2));
+    const auto *before = window->m_product;
+    Q_EMIT I18N::instance()->languageChanged(I18N::currentLanguage());
+    QTRY_VERIFY(window->m_product != before);
+    QTest::qWait(100);
+    QVERIFY(running(SoundCheck::started().last()));
+    QVERIFY(window->m_product->m_returnCheck);
+    QVERIFY(window->m_product->m_returningText->text().startsWith(QStringLiteral("正在检查。")));
+
+    // This computer becomes the controller.
+    window->setProductRole(Settings::CoreMode::Server);
+    QTRY_VERIFY(!running(SoundCheck::started().last()));
+    window->setProductRole(Settings::CoreMode::Client);
+    window->m_product->selectPage(ProductView::Audio);
+    window->m_product->m_returnAudio->click();
+
+    QVERIFY(start(3));
+    window.reset();
+    QTRY_VERIFY(!running(SoundCheck::started().last()));
+  }
+#endif
+
+  void theControllerSaysWhoseSoundItPlays()
+  {
+    QTemporaryDir profile;
+    prepareSound(profile, Settings::CoreMode::Server);
+    MainWindow window;
+    window.resize(1120, 800);
+    window.show();
+    auto *view = window.m_product;
+    auto &core = window.m_coreProcess;
+    view->selectPage(ProductView::Audio);
+    QVERIFY(view->m_returned->isVisible() && !view->m_returning->isVisible());
+#ifndef Q_OS_WIN
+    // Not a matter of the version.
+    QCOMPARE(view->m_returnedText->text(), QStringLiteral("这台主控还不能播放。目前只有 Windows 主控支持。"));
+    QVERIFY(!view->m_allowReturned->isVisible());
+#endif
+    core.setProcessState(deskflow::core::ProcessState::Started);
+    const auto stop = qScopeGuard([&] { core.setProcessState(deskflow::core::ProcessState::Stopped); });
+    const auto shown = [&](const QString &output, const QString &device = {}) {
+      window.m_workbenchSnapshot = playingSnapshot(output, device);
+      view->refresh();
+      return view->m_returnedText->text();
+    };
+    const auto warns = [&] { return view->m_returnedText->property("tone").toString() == "warn"; };
+#ifndef Q_OS_WIN
+    QVERIFY(shown("unavailable").contains(QStringLiteral("只有 Windows 主控支持")));
+#endif
+    QVERIFY(shown("idle").contains(QStringLiteral("在被控电脑的「设置 → 声音」里打开")) && !warns());
+    captureSettingsPage(window, QStringLiteral("native-sound-host.png"));
+    QCOMPARE(shown("playing", "MacBook"), QStringLiteral("正在播放 MacBook 的声音。"));
+    QVERIFY(!warns());
+    captureSettingsPage(window, QStringLiteral("native-sound-host-playing.png"));
+    QVERIFY(shown("idle").contains(QStringLiteral("在被控电脑的「设置 → 声音」里打开")));
+    QVERIFY(shown("no-device", "MacBook").contains(QStringLiteral("接上扬声器或耳机")) && warns());
+    QVERIFY(shown("no-session", "MacBook").contains(QStringLiteral("登录并解锁")) && warns());
+    QVERIFY(shown("failed", "MacBook").contains(QStringLiteral("换一个输出设备")) && warns());
+
+    // Devices reach it over the extension channel, which the controller has to allow too.
+    Settings::setValue(Settings::Security::ExtensionChannel, false);
+    view->rememberCoreSettings();
+    QVERIFY(shown("idle").startsWith(QStringLiteral("允许后，")));
+    captureSettingsPage(window, QStringLiteral("native-sound-host-allow.png"));
+    auto *allow = button(window, QStringLiteral("允许播放"));
+    QVERIFY(allow);
+    allow->click();
+    QVERIFY(deskskim::product::extensionPermission(Settings::CoreMode::Server));
+    QVERIFY(!Settings::value(Settings::Security::ClipboardChannel).toBool());
+    QVERIFY(!Settings::value(deskskim::product::kAllowCapture).toBool());
+    QVERIFY(!allow->isVisible() && view->m_reconnect->isVisible());
+    Settings::setValue(Settings::Security::TlsEnabled, false);
+    QCOMPARE(shown("idle"), QStringLiteral("需要先恢复加密。"));
+  }
+
   void filesThatCannotBeSentSayWhy()
   {
     QTemporaryDir folder;
@@ -1504,6 +3910,11 @@ private Q_SLOTS:
     QVERIFY(qAbs(top(view->m_role) + view->m_role->height() / 2 - top(change) - change->height() / 2) <= 2);
     QVERIFY(change->mapTo(view, QPoint()).x() > view->m_role->mapTo(view, QPoint()).x());
     QVERIFY(change->geometry().right() < view->m_sidebar->width());
+    // The English text is not cut, however wide the font.
+    change->setText(QStringLiteral("Change"));
+    QTRY_VERIFY2(change->width() >= change->sizeHint().width() && change->geometry().right() < view->m_sidebar->width(),
+                 qPrintable(QStringLiteral("%1 of %2").arg(change->width()).arg(change->sizeHint().width())));
+    change->setText(QStringLiteral("更换角色"));
 
     // A controller ignores the lines; it knows where the pointer is from its own layout.
     window.setProductRole(Settings::CoreMode::Server);
@@ -1644,6 +4055,7 @@ private Q_SLOTS:
       QCoreApplication::processEvents();
     };
 
+    Settings::setValue(deskskim::product::kFileSharingShortcut, QKeySequence(kControl | Qt::Key_5).toString(QKeySequence::PortableText));
     open([&](QDialog *rules) {
       QVERIFY(!list(rules, QStringLiteral("删除 锁定全部设备")));
       QVERIFY(list(rules, QStringLiteral("删除 切到下一块屏幕")));
@@ -1655,6 +4067,12 @@ private Q_SLOTS:
         choice->setCurrentIndex(choice->findText(QStringLiteral("切到左边的屏幕")));
         QTest::keyClick(recorder, Qt::Key_1, kControl);
         QVERIFY(!save(rule)->isEnabled());
+        QTest::keyClick(recorder, Qt::Key_NumberSign, kControl);
+        QVERIFY(!save(rule)->isEnabled());
+        QVERIFY(shows(rule, QStringLiteral("这里不支持符号键和小键盘，请换一个键。")));
+        QTest::keyClick(recorder, Qt::Key_5, kControl);
+        QVERIFY(!save(rule)->isEnabled());
+        QVERIFY(shows(rule, QStringLiteral("这个组合键已用于其他操作。")));
         QTest::keyClick(recorder, Qt::Key_3, kControl);
         QVERIFY(save(rule)->isEnabled());
         save(rule)->click();
@@ -2077,7 +4495,27 @@ private Q_SLOTS:
     QCOMPARE(Settings::value(Settings::Client::YScrollScale).toDouble(), 1.7);
     QCOMPARE(Settings::value(Settings::Client::XScrollScale).toDouble(), 2.0);
     QVERIFY(!view->m_invertScroll->isChecked());
+    QVERIFY(view->m_smoothScrolling->isChecked());
     captureSettingsPage(window, QStringLiteral("native-scrolling.png"));
+
+    auto &core = window.m_coreProcess;
+    core.setProcessState(deskflow::core::ProcessState::Started);
+    const auto stopped = qScopeGuard([&] { core.setProcessState(deskflow::core::ProcessState::Stopped); });
+    view->refresh();
+    QVERIFY(!view->m_reconnect->isVisible());
+#ifdef Q_OS_MACOS
+    // Like the other choices on this page, it waits for the next connection.
+    QVERIFY(view->m_smoothScrolling->isVisible());
+    view->m_smoothScrolling->click();
+    QVERIFY(!deskskim::product::smoothScrollingEnabled());
+    QVERIFY(!view->m_smoothScrolling->isChecked());
+    QVERIFY(view->m_reconnect->isVisible());
+    view->m_smoothScrolling->click();
+    QVERIFY(deskskim::product::smoothScrollingEnabled());
+    QVERIFY(!view->m_reconnect->isVisible());
+#else
+    QVERIFY(!view->m_smoothScrolling->isVisible());
+#endif
 
     view->m_invertScroll->click();
     QVERIFY(Settings::value(Settings::Client::InvertYScroll).toBool());
@@ -2086,6 +4524,337 @@ private Q_SLOTS:
     QCOMPARE(Settings::value(Settings::Client::YScrollScale).toDouble(), 1.5);
     QCOMPARE(Settings::value(Settings::Client::XScrollScale).toDouble(), 1.5);
     QCOMPARE(view->m_scrollSpeed->count(), 5);
+  }
+
+  void pointerSpeedBelongsToOneDevice()
+  {
+    namespace prefs = deskskim::product;
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Server);
+    Settings::setValue(prefs::kAppearance, QStringLiteral("light"));
+    Settings::setValue(prefs::kPointerSpeeds, QVariantMap{{"omarchy", 1.1}});
+    MainWindow window;
+    window.serverConfig().addClient(QStringLiteral("MacBook"));
+    window.serverConfig().addClient(QStringLiteral("omarchy"));
+    window.show();
+    auto *view = window.m_product;
+    view->refresh();
+    const auto select = [&](const QString &name) {
+      const auto *model = view->m_layoutGrid->model();
+      for (int row = 0; row < model->rowCount(); ++row)
+        for (int column = 0; column < model->columnCount(); ++column)
+          if (model->index(row, column).data().toString() == name)
+            view->m_layoutGrid->setCurrentIndex(model->index(row, column));
+      view->refresh();
+      return view->displayedLayoutDevice() == name;
+    };
+    int opened = 0;
+    int expected = 3;
+    const auto withChoice = [&](const std::function<void(QComboBox &)> &use) {
+      QTimer::singleShot(0, &window, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        QVERIFY(dialog);
+        const auto close = qScopeGuard([&] { dialog->reject(); });
+        auto *choice = dialog->findChild<QComboBox *>(QStringLiteral("pointerSpeed"));
+        QVERIFY(choice && choice->isVisible() && choice->isEnabled());
+        use(*choice);
+        ++opened;
+      });
+      view->m_deviceMenu->click();
+    };
+    const auto choose = [](QComboBox &choice, double speed) {
+      const auto index = choice.findData(speed);
+      QVERIFY(index >= 0);
+      choice.setCurrentIndex(index);
+      Q_EMIT choice.activated(index);
+    };
+
+    // The controller moves its own pointer, so its window has no such choice.
+    QVERIFY(select(window.serverConfig().getServerName()));
+    QVERIFY(!view->m_deviceMenu->isVisible());
+
+    QVERIFY(select(QStringLiteral("MacBook")));
+    const auto before = prefs::coreSettings();
+    withChoice([&](QComboBox &choice) {
+      QStringList labels;
+      for (int index = 0; index < choice.count(); ++index)
+        labels.append(choice.itemText(index));
+      QCOMPARE(labels, QStringList({"0.5", "0.75", "1.0", "1.25", "1.5", "2.0"}));
+      QCOMPARE(choice.currentText(), QStringLiteral("1.0"));
+      choose(choice, 0.75);
+    });
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("MacBook")), 0.75);
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("omarchy")), 1.1);
+    QCOMPARE(prefs::coreSettings(), before);
+    QCOMPARE(QSettings(Settings::settingsFile(), QSettings::IniFormat).value(prefs::kPointerSpeeds).toMap(),
+             QVariantMap({{"MacBook", 0.75}, {"omarchy", 1.1}}));
+
+    // Another valid value in the file stays selected until the user picks a different one.
+    QVERIFY(select(QStringLiteral("omarchy")));
+    withChoice([&](QComboBox &choice) {
+      QCOMPARE(choice.count(), 7);
+      QCOMPARE(choice.currentText(), QStringLiteral("1.1"));
+    });
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("omarchy")), 1.1);
+
+    auto &core = window.m_coreProcess;
+    const auto stopped = qScopeGuard([&] {
+      core.m_lastProcessMode.reset();
+      core.m_layoutTrialKey.clear();
+      core.setProcessState(deskflow::core::ProcessState::Stopped);
+    });
+    core.setMode(Settings::CoreMode::Server);
+    core.setProcessState(deskflow::core::ProcessState::Started);
+    view->refresh();
+    QVERIFY(!view->m_reconnect->isVisible());
+    // A core run by the service takes no live changes. Nothing disconnects until the user asks for it.
+    Settings::setValue(Settings::Core::ProcessMode, Settings::ProcessMode::Service);
+    core.m_lastProcessMode = Settings::ProcessMode::Service;
+    QVERIFY(!core.canControlWorkbench());
+    withChoice([&](QComboBox &choice) {
+      choose(choice, 1.25);
+      QVERIFY(view->m_reconnect->isVisible());
+      choose(choice, 1.5);
+    });
+    QVERIFY(core.isStarted());
+    QVERIFY(view->m_reconnect->isVisible());
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("omarchy")), 1.5);
+    Settings::setValue(Settings::Core::ProcessMode, Settings::ProcessMode::Desktop);
+#ifndef Q_OS_WIN
+    {
+      // Stand in for the core in a private folder, away from a DeskSkim that is really running.
+      const auto original = qgetenv("TMPDIR");
+      const auto restore = qScopeGuard([&] { original.isNull() ? qunsetenv("TMPDIR") : qputenv("TMPDIR", original); });
+      qputenv("TMPDIR", QFile::encodeName(profile.path()));
+      QLocalServer server;
+      QVERIFY(server.listen(kCoreIpcName));
+      QVERIFY(server.fullServerName().startsWith(profile.path()));
+      QByteArray received;
+      connect(&server, &QLocalServer::newConnection, &server, [&] {
+        auto *client = server.nextPendingConnection();
+        connect(client, &QLocalSocket::readyRead, client, [&received, client] {
+          const auto data = client->readAll();
+          received += data;
+          if (data.startsWith("hello="))
+            client->write(data);
+        });
+      });
+      deskflow::gui::ipc::CoreIpcClient client;
+      core.m_coreIpcClient = &client;
+      const auto detach = qScopeGuard([&] { core.m_coreIpcClient = nullptr; });
+      client.connectToServer();
+      QTRY_VERIFY(client.isConnected());
+      const auto action = [](double speed) {
+        return "workbenchAction=key=" + prefs::pointerSpeedAction(QStringLiteral("omarchy"), speed).toUtf8() + '\n';
+      };
+      core.m_lastProcessMode = Settings::ProcessMode::Desktop;
+      core.m_layoutTrialKey = QStringLiteral("key");
+      QVERIFY(core.canControlWorkbench());
+      // A speed chosen before the core listened reaches it now, and only the changed device is sent.
+      view->refresh();
+      QTRY_VERIFY(received.endsWith(action(1.5)));
+      QVERIFY(!view->m_reconnect->isVisible());
+      withChoice([&](QComboBox &choice) { choose(choice, 2.0); });
+      QTRY_VERIFY(received.endsWith(action(2.0)));
+      // Picking the same speed again changes nothing.
+      withChoice([&](QComboBox &choice) { choose(choice, 2.0); });
+      QTest::qWait(50);
+      QCOMPARE(received.count("workbenchAction="), 2);
+      QVERIFY(core.isStarted());
+      QVERIFY(!view->m_reconnect->isVisible());
+      QCOMPARE(prefs::pointerSpeed(QStringLiteral("omarchy")), 2.0);
+      expected += 2;
+    }
+#endif
+    QCOMPARE(prefs::pointerSpeed(QStringLiteral("MacBook")), 0.75);
+    QCOMPARE(opened, expected);
+  }
+
+  void soundStickKeepsOneDevicePlaying()
+  {
+    namespace prefs = deskskim::product;
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Server);
+    Settings::setValue(Settings::Core::ComputerName, QStringLiteral("Studio-PC"));
+    Settings::setValue(Settings::Security::ExtensionChannel, true);
+    Settings::setValue(prefs::kAppearance, QStringLiteral("light"));
+    const auto appearance = qScopeGuard([] {
+      Settings::setValue(prefs::kAppearance, QString{});
+      prefs::applyAppearance();
+    });
+    MainWindow window;
+    auto &core = window.m_coreProcess;
+    const auto stopped = qScopeGuard([&] {
+      core.m_lastProcessMode.reset();
+      core.m_layoutTrialKey.clear();
+      core.setProcessState(deskflow::core::ProcessState::Stopped);
+    });
+    auto *view = window.m_product;
+    view->addScreen(QStringLiteral("MacBook"));
+    view->addScreen(QStringLiteral("omarchy"));
+    window.resize(1120, 800);
+    window.show();
+    const auto share = [&](bool macOnline, bool macShares, const QString &output = QStringLiteral("playing")) {
+      window.m_workbenchSnapshot = QJsonObject{{"version", 1}, {"focus", "Studio-PC"}, {"microphoneMode", "follow"}, {"returnOutput", output},
+        {"devices", QJsonArray{
+          QJsonObject{{"name", "Studio-PC"}, {"primary", true}, {"input", true}},
+          QJsonObject{{"name", "MacBook"}, {"input", macOnline}, {"clipboard", true}, {"capture", true}, {"microphone", true}, {"lock", true},
+                      {"sharesSound", macShares}, {"playingSound", macShares && Settings::value(prefs::kSoundStick) == "MacBook"}},
+          QJsonObject{{"name", "omarchy"}, {"input", true}, {"clipboard", true}, {"sharesSound", true}}}}};
+      view->refresh();
+    };
+    const auto select = [&](const QString &name) {
+      const auto *model = view->m_layoutGrid->model();
+      for (int row = 0; row < model->rowCount(); ++row)
+        for (int column = 0; column < model->columnCount(); ++column)
+          if (model->index(row, column).data().toString() == name)
+            view->m_layoutGrid->setCurrentIndex(model->index(row, column));
+      view->refresh();
+    };
+    const auto screenshots = qEnvironmentVariable("DESKSKIM_PRODUCT_SCREENSHOTS");
+    const auto capture = [&](const QString &file) {
+      QCoreApplication::processEvents();
+      if (screenshots.isEmpty())
+        return;
+      QTest::qWait(150);
+      QVERIFY(window.grab().save(QDir(screenshots).filePath(file)));
+    };
+    const auto chosen = [] { return Settings::value(prefs::kSoundStick).toString(); };
+    // The band is the only place on the desk with this color, apart from the outline of the selected card.
+    const auto bandPixels = [&](const QColor &color) {
+      const auto image = view->m_layoutGrid->viewport()->grab().toImage().convertToFormat(QImage::Format_RGB32);
+      int pixels = 0;
+      for (int y = 0; y < image.height(); ++y)
+        for (int x = 0; x < image.width(); ++x)
+          pixels += image.pixelColor(x, y) == color;
+      return pixels / (image.devicePixelRatio() * image.devicePixelRatio());
+    };
+
+    core.setMode(Settings::CoreMode::Server);
+    core.setProcessState(deskflow::core::ProcessState::Started);
+    // Off unless the user turns it on, and the controller itself has no such switch.
+    share(true, true);
+    QVERIFY(chosen().isEmpty());
+    select(window.serverConfig().getServerName());
+    QVERIFY(!view->m_soundStickLine->isVisible());
+    select(QStringLiteral("MacBook"));
+    QVERIFY(view->m_soundStickLine->isVisible() && view->m_soundStick->isEnabled() && !view->m_soundStick->isChecked());
+    capture(QStringLiteral("sound-stick-off.png"));
+
+    // It needs a device that shares its sound.
+    share(true, false);
+    QVERIFY(!view->m_soundStick->isEnabled());
+    QVERIFY(view->m_soundStickText->text().contains(QStringLiteral("在主控播放这台电脑的声音")));
+    share(false, false);
+    QVERIFY(!view->m_soundStick->isEnabled());
+
+    share(true, true);
+    const auto accent = prefs::themeColor(u"accent");
+    select(window.serverConfig().getServerName());
+    const auto plain = bandPixels(accent);
+    select(QStringLiteral("MacBook"));
+    const auto before = prefs::coreSettings();
+    core.m_lastProcessMode = Settings::ProcessMode::Service;
+    view->m_soundStick->click();
+    QCOMPARE(chosen(), QStringLiteral("MacBook"));
+    QCOMPARE(QSettings(Settings::settingsFile(), QSettings::IniFormat).value(prefs::kSoundStick).toString(), QStringLiteral("MacBook"));
+    QCOMPARE(prefs::coreSettings(), before);
+    QVERIFY(view->m_soundStick->isChecked());
+    QCOMPARE(view->m_capabilities[ProductView::Sound].detail->text(), QStringLiteral("一直在这里播放"));
+    // A core run by the service takes no live changes.
+    QVERIFY(view->m_reconnect->isVisible());
+    share(true, true);
+    view->rememberCoreSettings();
+    view->refresh();
+    QVERIFY(!view->m_reconnect->isVisible());
+    capture(QStringLiteral("sound-stick-on.png"));
+    select(window.serverConfig().getServerName());
+    QVERIFY(bandPixels(accent) > plain + 1000);
+    select(QStringLiteral("MacBook"));
+    Settings::setValue(prefs::kAppearance, QStringLiteral("dark"));
+    prefs::applyAppearance();
+    view->applyTheme();
+    capture(QStringLiteral("sound-stick-on--dark.png"));
+    Settings::setValue(prefs::kAppearance, QStringLiteral("light"));
+    prefs::applyAppearance();
+    view->applyTheme();
+    window.resize(800, 720);
+    capture(QStringLiteral("sound-stick-on--narrow.png"));
+    window.resize(1120, 800);
+
+    // While the device is away it can still be turned off, and the band is gray.
+    share(false, false);
+    QVERIFY(view->m_soundStick->isEnabled() && view->m_soundStick->isChecked());
+    capture(QStringLiteral("sound-stick-waiting.png"));
+    select(window.serverConfig().getServerName());
+    QVERIFY(bandPixels(accent) < plain + 500);
+    share(true, true, QStringLiteral("no-device"));
+    select(QStringLiteral("MacBook"));
+    QCOMPARE(view->m_soundStickText->property("tone").toString(), QStringLiteral("warn"));
+
+    // Only one device at a time.
+    share(true, true);
+    select(QStringLiteral("omarchy"));
+    QVERIFY(!view->m_soundStick->isChecked());
+    QVERIFY(view->m_soundStickText->text().contains(QStringLiteral("MacBook")));
+    capture(QStringLiteral("sound-stick-other.png"));
+#ifndef Q_OS_WIN
+    {
+      // Stand in for the core in a private folder, away from a DeskSkim that is really running.
+      const auto original = qgetenv("TMPDIR");
+      const auto restore = qScopeGuard([&] { original.isNull() ? qunsetenv("TMPDIR") : qputenv("TMPDIR", original); });
+      qputenv("TMPDIR", QFile::encodeName(profile.path()));
+      QLocalServer server;
+      QVERIFY(server.listen(kCoreIpcName));
+      QVERIFY(server.fullServerName().startsWith(profile.path()));
+      QByteArray received;
+      connect(&server, &QLocalServer::newConnection, &server, [&] {
+        auto *client = server.nextPendingConnection();
+        connect(client, &QLocalSocket::readyRead, client, [&received, client] {
+          const auto data = client->readAll();
+          received += data;
+          if (data.startsWith("hello="))
+            client->write(data);
+        });
+      });
+      deskflow::gui::ipc::CoreIpcClient client;
+      core.m_coreIpcClient = &client;
+      const auto detach = qScopeGuard([&] { core.m_coreIpcClient = nullptr; });
+      client.connectToServer();
+      QTRY_VERIFY(client.isConnected());
+      core.m_lastProcessMode = Settings::ProcessMode::Desktop;
+      core.m_layoutTrialKey = QStringLiteral("key");
+      QVERIFY(core.canControlWorkbench());
+      view->m_soundStick->click();
+      QCOMPARE(chosen(), QStringLiteral("omarchy"));
+      QTRY_VERIFY(received.endsWith("workbenchAction=key=soundStick:b21hcmNoeQ\n"));
+      QVERIFY(!view->m_reconnect->isVisible());
+      view->m_soundStick->click();
+      QVERIFY(chosen().isEmpty());
+      QTRY_VERIFY(received.endsWith("workbenchAction=key=soundStick:\n"));
+      view->refresh();
+      QTest::qWait(50);
+      QCOMPARE(received.count("workbenchAction="), 2);
+    }
+#endif
+    // A controller that cannot play anything does not offer it.
+    share(true, false, QStringLiteral("unavailable"));
+    select(QStringLiteral("MacBook"));
+#ifndef Q_OS_WIN
+    QVERIFY(!view->m_soundStickLine->isVisible());
+#endif
+
+    // A device that leaves the layout does not keep the choice. A running core would be restarted for that.
+    core.setProcessState(deskflow::core::ProcessState::Stopped);
+    Settings::setValue(prefs::kSoundStick, QStringLiteral("omarchy"));
+    view->removeScreen(QStringLiteral("omarchy"));
+    QVERIFY(chosen().isEmpty());
   }
 
   void automationSettingsRespectRoleAndPlatform()
@@ -2294,6 +5063,137 @@ private Q_SLOTS:
     QVERIFY(!view->m_permissionNotice->isVisible() && view->m_receiveFiles->isEnabled());
   }
 
+  void oneShortcutLightsEveryScreen()
+  {
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    Settings::setSettingsFile(profile.filePath("profile.ini"));
+    Settings::setStateFile(profile.filePath("state.ini"));
+    Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Server);
+    MainWindow window;
+    window.resize(1080, 740);
+    window.show();
+    auto *view = window.m_product;
+    view->selectPage(ProductView::Controller);
+    const auto &light = view->m_shortcuts[ProductView::LightShortcut];
+    const auto &lock = view->m_shortcuts[ProductView::LockShortcut];
+    QCOMPARE(button(*view, QStringLiteral("更改点亮全部屏幕快捷键"), true), light.edit);
+    // As saved, not only as shown.
+    const auto saved = [](Action::Type type) {
+      QStringList keys;
+      const ServerConfig config;
+      for (const auto &hotkey : config.hotkeys())
+        for (const auto &action : hotkey.actions())
+          if (action.type() == static_cast<int>(type))
+            keys.append(hotkey.keySequence().toString().toLower());
+      return keys;
+    };
+    using enum Action::Type;
+    const auto press = [&](const ProductView::ShortcutDisplay &display, int key, Qt::KeyboardModifiers modifiers) {
+      if (!display.recording)
+        display.edit->click();
+      QKeyEvent event(QEvent::KeyPress, key, modifiers);
+      QApplication::sendEvent(display.recorder, &event);
+    };
+
+    // Not set until the user does it.
+    QCOMPARE(saved(lightScreens), QStringList{});
+    QVERIFY(light.bindings.isEmpty() && light.status->isVisible());
+    QCOMPARE(light.status->text(), QStringLiteral("未设置"));
+    QCOMPARE(light.edit->text(), QStringLiteral("设置"));
+    const auto locking = saved(lockGroup);
+
+    press(light, Qt::Key_J, kControlAlt);
+    QCOMPARE(saved(lightScreens), QStringList("control+alt+j"));
+    QVERIFY(!light.recording && !light.status->isVisible());
+    QCOMPARE(light.edit->text(), QStringLiteral("更改"));
+    QCOMPARE(saved(lockGroup), locking);
+    // What the core reads.
+    const auto file = profile.filePath(QStringLiteral("core.conf"));
+    QVERIFY(window.serverConfig().save(file));
+    QFile config(file);
+    QVERIFY(config.open(QIODevice::ReadOnly));
+    QCOMPARE(config.readAll().count(" = lightScreens"), 1);
+
+    press(light, Qt::Key_M, kControlAlt);
+    QCOMPARE(saved(lightScreens), QStringList("control+alt+m"));
+
+    // Taken in both directions, and nothing changes.
+    press(lock, Qt::Key_M, kControlAlt);
+    QVERIFY(lock.recording);
+    QCOMPARE(lock.note->text(), QStringLiteral("这个组合键已用于其他操作。"));
+    QTest::keyClick(lock.recorder, Qt::Key_Escape);
+    press(lock, Qt::Key_K, kControlAlt);
+    press(light, Qt::Key_K, kControlAlt);
+    QVERIFY(light.recording);
+    QCOMPARE(light.note->text(), QStringLiteral("这个组合键已用于其他操作。"));
+    QTest::keyClick(light.recorder, Qt::Key_Escape);
+    QCOMPARE(saved(lightScreens), QStringList("control+alt+m"));
+    QCOMPARE(saved(lockGroup), QStringList("control+alt+k"));
+
+    // The file window has its shortcut in another setting.
+    const auto &files = view->m_shortcuts[ProductView::FileShortcut];
+    const QKeySequence opening(kControl | Qt::Key_5);
+    Settings::setValue(deskskim::product::kFileSharingShortcut, opening.toString(QKeySequence::PortableText));
+    press(light, Qt::Key_5, kControl);
+    QVERIFY(light.recording);
+    QCOMPARE(light.note->text(), QStringLiteral("这个组合键已用于其他操作。"));
+    QTest::keyClick(light.recorder, Qt::Key_Escape);
+    press(files, Qt::Key_M, kControlAlt);
+    QVERIFY(files.recording);
+    QCOMPARE(files.note->text(), QStringLiteral("这个组合键已用于其他操作。"));
+    QTest::keyClick(files.recorder, Qt::Key_Escape);
+    // Keys that the core cannot read back, or that are another key for the file window.
+    for (const auto *each : {&light, &lock, &files})
+      for (const auto &[key, extra] : {std::pair{Qt::Key_NumberSign, Qt::ShiftModifier}, {Qt::Key_ParenRight, Qt::ShiftModifier},
+                                       {Qt::Key_Equal, Qt::NoModifier}, {Qt::Key_Plus, Qt::KeypadModifier},
+                                       {Qt::Key_7, Qt::KeypadModifier}, {Qt::Key_Enter, Qt::KeypadModifier}}) {
+        press(*each, key, kControl | extra);
+        QVERIFY(each->recording);
+        QCOMPARE(each->note->text(), QStringLiteral("这里不支持符号键和小键盘，请换一个键。"));
+        QTest::keyClick(each->recorder, Qt::Key_Escape);
+      }
+    QCOMPARE(saved(lightScreens), QStringList("control+alt+m"));
+    QCOMPARE(deskskim::product::fileSharingShortcut(), opening);
+    for (const auto key : {Qt::Key_F6, Qt::Key_Return, Qt::Key_Space, Qt::Key_Home, Qt::Key_Up}) {
+#ifdef Q_OS_MACOS
+      press(light, key, kControlAlt | (key == Qt::Key_Up ? Qt::KeypadModifier : Qt::NoModifier));
+#else
+      press(light, key, kControlAlt);
+#endif
+      QVERIFY2(!light.recording, qPrintable(light.note->text()));
+    }
+#ifdef Q_OS_WIN
+    // Saved by an earlier version. The system has one key for both.
+    Settings::setValue(deskskim::product::kFileSharingShortcut, QKeySequence(kControl | Qt::Key_Enter).toString(QKeySequence::PortableText));
+    press(light, Qt::Key_Return, kControl);
+    QVERIFY(light.recording);
+    QCOMPARE(light.note->text(), QStringLiteral("这个组合键已用于其他操作。"));
+    QTest::keyClick(light.recorder, Qt::Key_Escape);
+    Settings::setValue(deskskim::product::kFileSharingShortcut, opening.toString(QKeySequence::PortableText));
+#endif
+    press(light, Qt::Key_M, kControlAlt);
+    window.setProductRole(Settings::CoreMode::Client);
+    const auto &clientFiles = view->m_shortcuts[ProductView::ClientFileShortcut];
+    press(clientFiles, Qt::Key_M, kControlAlt);
+    QVERIFY(clientFiles.recording);
+    QCOMPARE(clientFiles.note->text(), QStringLiteral("这个组合键已用于其他操作。"));
+    QTest::keyClick(clientFiles.recorder, Qt::Key_Escape);
+    window.setProductRole(Settings::CoreMode::Server);
+    view->selectPage(ProductView::Controller);
+    QCOMPARE(deskskim::product::fileSharingShortcut(), opening);
+    QCOMPARE(saved(lightScreens), QStringList("control+alt+m"));
+
+    press(light, Qt::Key_Backspace, Qt::NoModifier);
+    QCOMPARE(saved(lightScreens), QStringList{});
+    QCOMPARE(saved(lockGroup), QStringList("control+alt+k"));
+    QVERIFY(light.status->isVisible());
+
+    // Only the controller has it.
+    window.setProductRole(Settings::CoreMode::Client);
+    QVERIFY(view->m_navigation[ProductView::Controller]->isHidden());
+  }
+
   void savesLockBindingAndReceivesLocalAuthorization()
   {
     QStandardPaths::setTestModeEnabled(true);
@@ -2462,7 +5362,7 @@ private Q_SLOTS:
     auto child = QProcessEnvironment{};
     deskskim::product::applyProcessEnvironment(child, Settings::CoreMode::Client);
     QCOMPARE(child.value(QStringLiteral("DESKSKIM_ENABLE_REMOTE_LOCK")), QStringLiteral("1"));
-    auto *audio = button(*view, QStringLiteral("麦克风"));
+    auto *audio = button(*view, QStringLiteral("声音"));
     QVERIFY(audio);
     audio->click();
     QVERIFY(audio->isChecked());
@@ -2545,7 +5445,7 @@ private Q_SLOTS:
     QTRY_VERIFY(button(window, QStringLiteral("General")) && button(window, QStringLiteral("General"))->isChecked());
     QCOMPARE(window.coreMode(), Settings::CoreMode::Client);
     QVERIFY(!button(window, QStringLiteral("Shortcuts")));
-    QVERIFY(button(window, QStringLiteral("Microphone")));
+    QVERIFY(button(window, QStringLiteral("Sound")));
     // No page may fall back to Chinese or grow wider than the window.
     static const QRegularExpression chinese(QStringLiteral("[\\x{4e00}-\\x{9fff}]"));
     const auto directory = qEnvironmentVariable("DESKSKIM_PRODUCT_SCREENSHOTS");
@@ -2568,7 +5468,7 @@ private Q_SLOTS:
               untranslated.append(QStringLiteral("%1: %2").arg(page).arg(text));
         }
         if (const auto *scroll = qobject_cast<QScrollArea *>(window.m_product->m_pages->currentWidget()))
-          QCOMPARE(scroll->horizontalScrollBar()->maximum(), 0);
+          QVERIFY2(scroll->horizontalScrollBar()->maximum() == 0, qPrintable(QStringLiteral("page %1 is too wide").arg(page)));
         if (!directory.isEmpty())
           QVERIFY(window.grab().save(QDir(directory).filePath(
               QStringLiteral("english-%1-%2.png").arg(role == Settings::CoreMode::Server ? "host" : "client").arg(page))));
@@ -2637,5 +5537,16 @@ private Q_SLOTS:
   }
 };
 
-QTEST_MAIN(ProductViewTests)
+int main(int argc, char *argv[])
+{
+  if (argc > 2 && argv[1] == PhoneService::option)
+    return PhoneService::run(argc, argv);
+  if (argc == 2 && argv[1] == ProductViewTests::SoundCheck::option)
+    return ProductViewTests::SoundCheck::run();
+  QApplication app(argc, argv);
+  app.setAttribute(Qt::AA_Use96Dpi);
+  QTEST_SET_MAIN_SOURCE_PATH
+  ProductViewTests tests;
+  return QTest::qExec(&tests, argc, argv);
+}
 #include "ProductView_test.moc"

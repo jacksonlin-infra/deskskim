@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 BINARIES = (
     "deskskim-waynergy", "deskskim-omarchy-extension", "deskskim-clipboard", "deskskim-audio-receiver",
+    "deskskim-audio-sender", "deskskim-phone",
 )
 
 
@@ -23,14 +24,17 @@ def package(binaries, destination):
         "README.md": (HERE / "PRODUCT-PREVIEW.md", 0o644),
         "desk_client.py": (HERE / "desk_client.py", 0o644),
         "check_session.py": (HERE / "check_session.py", 0o644),
+        "product_discovery.py": (HERE / "product_discovery.py", 0o644),
         "product-languages.json": (HERE / "product-languages.json", 0o644),
         "product_view.py": (HERE / "product_view.py", 0o644),
         "product_theme.py": (HERE / "product_theme.py", 0o644),
+        "product_phone.py": (HERE / "product_phone.py", 0o644),
         "product_desktop.py": (HERE / "product_desktop.py", 0o644),
         "app-icon.png": (ROOT / "src/fork/product-ui/app-icon.png", 0o644),
         "licenses/DeskSkim.txt": (license_dir / "LICENSE", 0o644),
         "licenses/Waynergy-MIT.txt": (license_dir / "WAYNERGY-LICENSE", 0o644),
         "licenses/Waynergy-NOTICES.txt": (license_dir / "THIRD-PARTY-NOTICES.txt", 0o644),
+        "licenses/QR-Code-generator-MIT.txt": (ROOT / "src/fork/licenses/QR-Code-generator-MIT.txt", 0o644),
     }
     for license_path in (ROOT / "upstream/deskflow/LICENSES").glob("*.txt"):
         entries[f"licenses/Deskflow/{license_path.name}"] = (license_path, 0o644)

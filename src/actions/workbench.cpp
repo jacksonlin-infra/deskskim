@@ -19,7 +19,8 @@ WorkbenchDevice readDevice(const QJsonObject &row)
 {
   return {row.value("name").toString(), row.value("primary").toBool(), row.value("input").toBool(),
           row.value("clipboard").toBool(), row.value("capture").toBool(), row.value("microphone").toBool(),
-          row.value("receivingAudio").toBool(), row.value("audioSuspended").toBool(), row.value("lock").toBool(),
+          row.value("receivingAudio").toBool(), row.value("audioSuspended").toBool(),
+          row.value("sharesSound").toBool(), row.value("playingSound").toBool(), row.value("lock").toBool(),
           row.value("ime").toBool(), row.value("voice").toBool(),
           knownValue(row.value("lockState"), {"locked", "requested", "offline", "failed", "unconfirmed", "unavailable"},
                      "unknown"), row.value("address").toString()};
@@ -31,6 +32,7 @@ QJsonObject WorkbenchDevice::toJson() const
 {
   return {{"name", name}, {"primary", primary}, {"input", input}, {"clipboard", clipboard}, {"capture", capture},
           {"microphone", microphone}, {"receivingAudio", receivingAudio}, {"audioSuspended", audioSuspended},
+          {"sharesSound", sharesSound}, {"playingSound", playingSound},
           {"lock", lock}, {"ime", ime}, {"voice", voice}, {"lockState", lockState}, {"address", address}};
 }
 

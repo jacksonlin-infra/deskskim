@@ -1,0 +1,29 @@
+--- a/src/uSynergy.c
++++ b/src/uSynergy.c
+@@ -136,4 +136,5 @@
+ 	context->m_hasReceivedHello = false;
+ 	context->m_isCaptured		= false;
++	context->m_accepted			= false;
+ 	context->m_receiveOfs = 0;
+ 	context->m_replyCur			= context->m_replyBuffer + 4;
+@@ -571,4 +572,6 @@
+ 		// Set options
+ 		//		kMsgDSetOptions		= "DSOP%4I"
++		// The first message that only a server which has our screen sends. CIAK comes before it looks up our name.
++		context->m_accepted = true;
+ 	}
+ 	else if (!strcmp(pkt_id, "CALV"))
+@@ -677,2 +680,3 @@
+-	else if (!strcmp(pkt_id, "CBYE")) {
+-		logInfo("Server disconnected");
++	else if (!strcmp(pkt_id, "CBYE") || !strcmp(pkt_id, "EUNK")) {
++		// EUNK: the server does not have our screen, or not yet, right after an approval. It waits for us to leave. Never fatal.
++		logInfo("%s", *pkt_id == 'E' ? "Server does not know our screen name" : "Server disconnected");
+--- a/include/uSynergy.h
++++ b/include/uSynergy.h
+@@ -357,4 +357,5 @@
+ 	bool					m_hasReceivedHello;								/* Have we received a 'Hello' from the server? */
+ 	bool 					m_infoCurrent; /* whether we've gotten an acknowledge from our information message */
++	bool					m_accepted; /* whether the server has our screen */
+ 	bool 					m_resChanged; /* whether we've had a screen resolution change or not */
+ 	bool					m_isCaptured;									/* Is Synergy active (i.e. this client is receiving input messages?) */

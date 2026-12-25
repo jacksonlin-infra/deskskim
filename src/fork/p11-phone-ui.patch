@@ -1,0 +1,14 @@
+diff --git a/src/lib/gui/CMakeLists.txt b/src/lib/gui/CMakeLists.txt
+--- a/src/lib/gui/CMakeLists.txt
++++ b/src/lib/gui/CMakeLists.txt
+@@ -27,6 +27,10 @@
+   MainWindow.ui
+   product/FileSharingShortcut.cpp
+   product/FileSharingShortcut.h
++  product/PhoneDialog.cpp
++  product/PhoneDialog.h
++  product/PhoneSession.cpp
++  product/PhoneSession.h
+   product/ProductView.cpp
+   product/ProductView.h
+   product/ProductSettings.h

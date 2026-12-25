@@ -76,5 +76,8 @@ private:
 
 bool requestDesktopLock();
 std::optional<bool> desktopLocked();
+// Lights the display once, as if somebody had touched the computer. A locked screen stays locked. False when this desktop
+// has no way to do it.
+bool requestDisplayOn();
 
 }

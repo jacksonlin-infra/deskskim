@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
 #include "route.h"
+#include "output.h"
 #include "pcm.h"
+#include "pipewire_tools.h"
 #include "wire.h"
 #include "net/AudioReceiverAvailability.h"
 
 #include <QtTest>
+#include <QTemporaryDir>
 
 using namespace deskskim;
 using namespace std::chrono_literals;
@@ -19,6 +22,40 @@ AudioSelection follow(const QUuid &peer)
 {
   return {true, AudioMode::FollowFocus, {peer, true, true}, {}};
 }
+
+#ifdef Q_OS_UNIX
+// Stand-ins for the tools of PipeWire. The old ones refuse the options that are not known there.
+class PipeWireTools
+{
+public:
+  explicit PipeWireTools(bool old, const char *beforeAnswer = "")
+  {
+    const auto refuse = old ? QByteArray("for a; do case $a in --raw|--channel-map) exit 1;; esac; done\n") : QByteArray();
+    write("pw-cat", "[ \"$2\" = --version ] && { " + QByteArray(beforeAnswer) + " :; }\n" + refuse +
+                    "[ \"$2\" = --version ] && exit 0\nprintf '%s\\n' \"$@\" > \"$here/arguments\"\nexec cat > \"$here/sound\"\n");
+    write("pw-loopback", refuse + "printf '%s\\n' \"$@\" > \"$here/loopback\"\nexec sleep 20\n");
+  }
+
+  QString program() const { return folder.filePath("pw-cat"); }
+
+  QByteArray read(const char *name) const
+  {
+    QFile file(folder.filePath(name));
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+  }
+
+  QTemporaryDir folder;
+
+private:
+  void write(const char *name, const QByteArray &script)
+  {
+    QFile file(folder.filePath(name));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("#!/bin/sh\nhere=${0%/*}\n" + script);
+    file.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+  }
+};
+#endif
 }
 
 class AudioRouteTests : public QObject
@@ -26,6 +63,82 @@ class AudioRouteTests : public QObject
   Q_OBJECT
 
 private Q_SLOTS:
+  void pipeWireToolsGetOptionsThatTheyKnow()
+  {
+    const auto current = pipeWirePlaybackArguments("deskskim-output", true);
+    const auto old = pipeWirePlaybackArguments("deskskim-output", false);
+    QCOMPARE(current.count("--raw"), 1);
+    QCOMPARE(old, QStringList(current).filter(QRegularExpression("^(?!--raw$)")));
+    for (const auto &arguments : {current, old}) {
+      QCOMPARE(arguments.value(arguments.indexOf("--target") + 1), QString("deskskim-output"));
+      QCOMPARE(arguments.last(), QString("-"));
+    }
+    const auto loopback = pipeWireLoopbackArguments("in", "out");
+    QCOMPARE(loopback.value(loopback.indexOf("-m") + 1), QString("[ MONO ]"));
+    QVERIFY(!loopback.contains("--channel-map"));
+  }
+
+#ifdef Q_OS_UNIX
+  void pipeWireRawOptionIsAskedFromTheProgram()
+  {
+    const auto needed = [](const QString &program, int wait = 5000) {
+      PipeWireRawOption option;
+      option.check(program);
+      option.wait(wait);
+      return option.needed();
+    };
+    QVERIFY(needed(PipeWireTools(false).program()));
+    QVERIFY(!needed(PipeWireTools(true).program()));
+    // Without an answer nothing changes: too slow, crashed, not there.
+    QVERIFY(needed(PipeWireTools(true, "exec sleep 20;").program(), 50));
+    QVERIFY(needed(PipeWireTools(true, "kill -9 $$;").program()));
+    QVERIFY(needed(QStringLiteral("/nonexistent/pw-cat")));
+  }
+#endif
+
+#ifdef Q_OS_LINUX
+  void pipeWireOutputPlaysWithOldAndNewTools_data()
+  {
+    QTest::addColumn<bool>("old");
+    QTest::addColumn<QByteArray>("beforeAnswer");
+    QTest::newRow("current") << false << QByteArray();
+    QTest::newRow("old") << true << QByteArray();
+    QTest::newRow("current, never answers") << false << QByteArray("exec sleep 20;");
+    QTest::newRow("old, answers late") << true << QByteArray("sleep 0.4;");
+  }
+
+  void pipeWireOutputPlaysWithOldAndNewTools()
+  {
+    QFETCH(bool, old);
+    QFETCH(QByteArray, beforeAnswer);
+    int argc = 1;
+    char name[] = "test", *argv[] = {name, nullptr};
+    const QCoreApplication app(argc, argv);
+    const PipeWireTools tools(old, beforeAnswer.constData());
+    const auto path = qgetenv("PATH");
+    const auto restore = qScopeGuard([&] { qputenv("PATH", path); });
+    qputenv("PATH", tools.folder.path().toLocal8Bit() + ':' + path);
+
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const auto output = makeAudioOutput("deskskim-native-microphone");
+    QVERIFY(output);
+    std::optional<bool> ready;
+    output->start([&](bool result) { ready = result; });
+    QTRY_VERIFY(ready);
+    QVERIFY(*ready);
+    QVERIFY2(elapsed.elapsed() < 800, qPrintable(QString::number(elapsed.elapsed())));
+
+    AudioFrame frame{};
+    frame.samples = QByteArray(2 * pcmMinSamples, 'x');
+    QTRY_VERIFY_WITH_TIMEOUT((output->extend(std::chrono::steady_clock::now() + 500ms),
+                              output->write(frame, std::chrono::steady_clock::now()),
+                              tools.read("sound").startsWith(frame.samples)), 5000);
+    QCOMPARE(tools.read("arguments").contains("--raw\n"), !old);
+    QTRY_VERIFY(tools.read("loopback").contains("-m\n[ MONO ]\n"));
+  }
+#endif
+
   void receivingVolumeScalesAndBendsLoudPeaks()
   {
     const auto pcm = [](std::initializer_list<qint16> values) {

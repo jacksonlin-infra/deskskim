@@ -154,7 +154,7 @@ diff --git a/src/net.c b/src/net.c
 -	int nfd = syn_ctx->m_connected ? POLLFD_COUNT : 1;
 +	int nfd = syn_ctx->m_connected ? POLLFD_WL + 1 : 1;
 @@ -224,0 +139,5 @@
-+			if (syn_ctx->m_infoCurrent && snet_ctx->tls_ctx && !snet_ctx->extension_started) {
++			if (syn_ctx->m_accepted && snet_ctx->tls_ctx && !snet_ctx->extension_started) {
 +				snet_ctx->extension_started = true;
 +				if (!deskskim_extension_open(snet_ctx))
 +					logErr("Could not launch the authenticated clipboard worker");

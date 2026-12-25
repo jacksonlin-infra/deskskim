@@ -1,0 +1,14 @@
+diff --git a/src/apps/res/deskflow.plist.in b/src/apps/res/deskflow.plist.in
+--- a/src/apps/res/deskflow.plist.in
++++ b/src/apps/res/deskflow.plist.in
+@@ -45,6 +45,10 @@
+ 	<key>com.apple.security.networking.local</key>
+ 	<true/>
+ 
++	<!-- Shown by macOS when it asks whether DeskSkim may capture the sound of this Mac -->
++	<key>NSAudioCaptureUsageDescription</key>
++	<string>DeskSkim plays the sound of this Mac on the computer whose mouse and keyboard you are using.</string>
++
+ 	<!-- Accessibility Entitlements -->
+ 	<key>com.apple.security.accessibility</key>
+ 	<array>

@@ -35,6 +35,8 @@ with tempfile.TemporaryDirectory(dir=output) as work:
     if args.authenticated_fork:
         subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", HERE/"waynergy-input-release.patch"],
                        cwd=work, check=True)
+    subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", HERE/"waynergy-wheel.patch"], cwd=work, check=True)
+    subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", HERE/"waynergy-accepted.patch"], cwd=work, check=True)
     for xml in sorted((work / "protocol").glob("*.xml")):
         for action, suffix in (("client-header","-client-protocol.h"), ("private-code","-protocol.c")):
             subprocess.run(["wayland-scanner", action, xml, work/(xml.stem + suffix)], check=True)
@@ -71,7 +73,7 @@ with tempfile.TemporaryDirectory(dir=output) as work:
         subprocess.run(["c++", "-std=c++20", "-O2", "-fPIC", "-I", work, "-I", clipboard, "-I", audio, "-I", actions, "-I", fork/"src/lib",
                         HERE/"extension.cpp", clipboard/"image.cpp", clipboard/"clipboardsession.cpp",
                         clipboard/"codecworker.cpp", clipboard/"waylandselection.cpp", clipboard/"areacapture.cpp", area_capture_moc,
-                        audio/"helper.cpp", *(actions/file for file in ("lock.cpp", "lock_client.cpp", "lock_platform.cpp", "key_actions.cpp", "key_platform.cpp")),
+                        audio/"helper.cpp", audio/"return_helper.cpp", *(actions/file for file in ("lock.cpp", "lock_client.cpp", "lock_platform.cpp", "key_actions.cpp", "key_platform.cpp")),
                         work/"ext-data-control-v1.o", *qt, "-o", work/exe], check=True)
         receiver = "deskskim-audio-receiver"
         audio_qt = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", "Qt6Network", "Qt6DBus"], text=True))
@@ -79,13 +81,32 @@ with tempfile.TemporaryDirectory(dir=output) as work:
                         *(audio/file for file in ("receive.cpp", "desktop_state.cpp", "route.cpp", "pcm.cpp",
                                                    "wire.cpp", "output_pipewire.cpp")),
                         *audio_qt, "-o", work/receiver], check=True)
+        sender = "deskskim-audio-sender"
+        sender_qt = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", "Qt6Network"], text=True))
+        # The library itself is loaded when it is needed.
+        pipewire = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "libpipewire-0.3"], text=True))
+        subprocess.run(["c++", "-std=c++20", "-O2", "-fPIC", *pipewire, "-I", audio, "-I", fork/"src/lib",
+                        *(audio/file for file in ("return_send.cpp", "return_protocol.cpp", "return_platform.cpp",
+                                                   "return_synthetic.cpp", "return_buffer.cpp", "return_recorder.cpp",
+                                                   "return_tap_pipewire.cpp")),
+                        *sender_qt, "-pthread", "-o", work/sender], check=True)
         worker = "deskskim-clipboard"
         subprocess.run(["c++", "-std=c++20", "-O2", "-fPIC", "-I", clipboard, "-I", actions, "-I", fork/"src/lib", "-DDESKSKIM_DESKTOP_PEER",
                         *(actions/file for file in ("peer_worker.cpp", "peer_files.cpp", "lock_platform.cpp")),
                         *(clipboard/file for file in ("main.cpp", "image.cpp", "clipboardsession.cpp", "pngtransfer.cpp",
                                                       "codecworker.cpp", "clipboard.cpp", "areacapture.cpp")),
                         area_capture_moc, *qt, "-o", work/worker], check=True)
+        phone_worker = "deskskim-phone"
+        phone = fork / "src/apps/deskskim-phone"
+        phone_qt = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", "Qt6Network", "libcrypto"], text=True))
+        subprocess.run([qt_libexec / "rcc", "--name", "phone_web", phone / "phone_web.qrc", "-o", work/"phone_web.cpp"], check=True)
+        subprocess.run(["c++", "-std=c++20", "-O2", "-fPIC", "-I", phone, "-I", fork/"src/lib",
+                        *(phone/file for file in ("main.cpp", "http.cpp", "network.cpp", "desktop.cpp", "identity.cpp",
+                                                  "service.cpp", "qrcodegen.cpp")),
+                        actions/"lock_platform.cpp", work/"phone_web.cpp", *phone_qt, "-o", work/phone_worker], check=True)
         (work/exe).replace(output/exe)
         (work/receiver).replace(output/receiver)
+        (work/sender).replace(output/sender)
         (work/worker).replace(output/worker)
+        (work/phone_worker).replace(output/phone_worker)
     (work/"deskskim-waynergy").replace(output/"deskskim-waynergy")

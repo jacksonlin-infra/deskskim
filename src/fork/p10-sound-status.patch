@@ -1,0 +1,13 @@
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -733,7 +733,10 @@
+           device.ime = channel.keyCapabilities & keyActionIme;
+           device.voice = gestures && (channel.keyCapabilities & keyActionVoice);
+         }
++        device.sharesSound |= channel.returnsAudio;
+       }
++      device.playingSound = device.sharesSound && peer.name == m_heard && m_return &&
++                            m_return->output() == ReturnOutput::State::Playing;
+       auto *control = audioSocket(generation, AudioStream::Control);
+       device.microphone = m_audioSender && control && audioSocket(generation, AudioStream::Media);
+       device.audioSuspended = device.microphone && m_extensions.at(control).audioAvailability.suspended();

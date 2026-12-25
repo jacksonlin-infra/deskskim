@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="format-detection" content="telephone=no">
+<meta name="color-scheme" content="light dark">
+<title>DeskSkim</title>
+<link rel="icon" href="/logo.png">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<!-- Every text comes from the table in app.js: data-text names its row. -->
+<div class="sheet">
+  <header class="top" id="top">
+    <img src="/logo.png" alt="">
+    <strong id="computer">DeskSkim</strong>
+    <span class="pill" id="link"></span>
+  </header>
+
+  <main class="say" id="message">
+    <h1 id="title"></h1>
+    <p id="advice"></p>
+    <p class="soft" id="detail" hidden></p>
+    <button class="go" id="again" type="button" data-text="again" hidden></button>
+  </main>
+
+  <main id="transfer" hidden>
+    <section class="block">
+      <h2 data-text="toComputer"></h2>
+      <button class="go" id="choose" type="button" data-text="choose"></button>
+      <input id="pick" type="file" multiple hidden>
+      <p class="soft"><span id="folder"></span><span id="calm" data-text="keepOpen"></span></p>
+      <div class="card" id="uploads" hidden></div>
+    </section>
+    <section class="block">
+      <h2 data-text="fromComputer"></h2>
+      <div class="card">
+        <p class="blank" id="empty" data-text="empty"></p>
+        <div id="files"></div>
+      </div>
+    </section>
+    <button class="do wide" id="leave" type="button" data-text="leave"></button>
+  </main>
+
+  <main id="picture" hidden>
+    <header class="top">
+      <button class="do" id="back" type="button" data-text="back"></button>
+      <strong id="caption"></strong>
+    </header>
+    <section class="block look">
+      <img id="image" alt="">
+      <p id="hint"></p>
+      <p class="num" id="progress" hidden></p>
+      <button class="do wide" id="save" type="button"></button>
+    </section>
+  </main>
+
+  <main id="browser" hidden>
+    <svg class="corner" viewBox="0 0 72 88" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 82C34 74 54 48 58 8M44 20 58 6l10 17"/></svg>
+    <div class="say">
+      <h1 data-text="browserTitle"></h1>
+      <p class="soft" id="reason"></p>
+      <ol class="steps">
+        <li data-text="browserMenu"></li>
+        <li data-text="browserOpen"></li>
+      </ol>
+    </div>
+  </main>
+
+  <p class="keep" id="keep" data-text="keepOpen" hidden></p>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

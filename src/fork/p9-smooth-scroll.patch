@@ -1,0 +1,152 @@
+--- a/src/lib/deskflow/ISecondaryComputer.h
++++ b/src/lib/deskflow/ISecondaryComputer.h
+@@ -13,6 +13,8 @@
+ #include "deskflow/MouseTypes.h"
+ #include "scroll/remainder.h"
+ 
++#include <utility>
++
+ //! Secondary comptuer interface
+ /*!
+ This interface defines the methods common to all platform dependent
+@@ -66,9 +68,15 @@
+    */
+   ScrollDelta applyScrollModifier(ScrollDelta delta, double unit = 1.0) const
+   {
+-    const double xScale = m_invertXScroll ? -m_xScrollScale : m_xScrollScale;
+-    const double yScale = m_invertYScroll ? -m_yScrollScale : m_yScrollScale;
++    const auto [xScale, yScale] = scrollScales();
+     return {m_xScrollRemainder.add(delta.x * xScale * unit), m_yScrollRemainder.add(delta.y * yScale * unit)};
++  }
++
++  //! Scroll speed of the x and y axis, negative when the axis is inverted. For
++  //! platforms that scale the raw delta themselves and keep their own fractions.
++  std::pair<double, double> scrollScales() const
++  {
++    return {m_invertXScroll ? -m_xScrollScale : m_xScrollScale, m_invertYScroll ? -m_yScrollScale : m_yScrollScale};
+   }
+ 
+   void resetScrollRemainder() const
+--- a/src/lib/platform/CMakeLists.txt
++++ b/src/lib/platform/CMakeLists.txt
+@@ -102,6 +102,8 @@
+     OSXScreenSaverControl.h
+     OSXScreenSaverUtil.h
+     OSXScreenSaverUtil.m
++    OSXSmoothScroll.cpp
++    OSXSmoothScroll.h
+   )
+ elseif(UNIX)
+   set(PLATFORM_SOURCES
+--- a/src/lib/platform/OSXComputer.h
++++ b/src/lib/platform/OSXComputer.h
+@@ -38,6 +38,7 @@
+ class Thread;
+ class OSXKeyState;
+ class OSXScreenSaver;
++class OSXSmoothScroll;
+ class IEventQueue;
+ class Mutex;
+ 
+@@ -78,6 +79,9 @@
+   void fakeMouseRelativeMove(int32_t dx, int32_t dy) const override;
+   void fakeMouseWheel(ScrollDelta delta) const override;
+ 
++  // IKeyState overrides
++  void fakeKeyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang) override;
++
+   // IPlatformComputer overrides
+   void enable() override;
+   void disable() override;
+@@ -254,6 +258,9 @@
+ 
+   // keyboard stuff
+   OSXKeyState *m_keyState;
++
++  // set on a controlled computer with smooth scrolling turned on
++  std::unique_ptr<OSXSmoothScroll> m_smoothScroll;
+ 
+   // clipboards
+   OSXClipboard m_pasteboard;
+--- a/src/lib/platform/OSXComputer.mm
++++ b/src/lib/platform/OSXComputer.mm
+@@ -32,6 +32,7 @@
+ #include "platform/OSXMediaKeySupport.h"
+ #include "platform/OSXPasteboardPeeker.h"
+ #include "platform/OSXScreenSaver.h"
++#include "platform/OSXSmoothScroll.h"
+ 
+ #include <AppKit/NSEvent.h>
+ #include <AvailabilityMacros.h>
+@@ -182,6 +183,9 @@
+ 
+   // install the platform event queue
+   m_events->adoptBuffer(new OSXEventQueueBuffer(m_events));
++
++  if (!m_isPrimary)
++    m_smoothScroll = OSXSmoothScroll::createIfEnabled();
+ }
+ 
+ OSXComputer::~OSXComputer()
+@@ -517,6 +521,9 @@
+   pos.x = m_xCursor;
+   pos.y = m_yCursor;
+ 
++  if (press && m_smoothScroll)
++    m_smoothScroll->stop();
++
+   // variable used to detect mouse coordinate differences between
+   // old & new mouse clicks. Used in double click detection.
+   int32_t xDiff = m_xCursor - m_lastSingleClickXCursor;
+@@ -622,8 +629,21 @@
+   m_cursorPosValid = false;
+ }
+ 
++void OSXComputer::fakeKeyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang)
++{
++  PlatformComputer::fakeKeyDown(id, mask, button, lang);
++  if (m_smoothScroll)
++    m_smoothScroll->modifiersChanged(m_keyState->getModifierStateAsOSXFlags());
++}
++
+ void OSXComputer::fakeMouseWheel(ScrollDelta delta) const
+ {
++  if (m_smoothScroll) {
++    const auto [xScale, yScale] = scrollScales();
++    if (m_smoothScroll->wheel(delta.x, delta.y, xScale, yScale, m_keyState->getModifierStateAsOSXFlags()))
++      return;
++  }
++
+   // One wheel step is three macOS scroll lines.
+   delta = applyScrollModifier(delta, 3.0 / s_scrollDelta);
+   if (delta.x != 0 || delta.y != 0) {
+@@ -747,6 +767,9 @@
+ 
+ void OSXComputer::disable()
+ {
++  if (m_smoothScroll)
++    m_smoothScroll->stop();
++
+   showCursor();
+ 
+   // FIXME -- stop watching jump zones, stop capturing input
+@@ -788,6 +811,9 @@
+ 
+ void OSXComputer::enter()
+ {
++  if (m_smoothScroll)
++    m_smoothScroll->stop();
++
+   m_isOnComputer = true;
+   showCursor();
+ 
+@@ -817,6 +843,9 @@
+ 
+ void OSXComputer::leave()
+ {
++  if (m_smoothScroll)
++    m_smoothScroll->stop();
++
+   hideCursor();
+ 
+   if (m_isPrimary) {

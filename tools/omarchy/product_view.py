@@ -16,8 +16,10 @@ import shutil
 import socket
 import subprocess
 import threading
+import unicodedata
 from urllib.parse import urlsplit
 
+import cairo
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -27,6 +29,8 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango, PangoCairo
 
+import product_discovery
+import product_phone
 from product_desktop import DEFAULT_SHORTCUT, StatusTray, WindowShortcut
 from product_theme import Glyph, theme
 
@@ -36,10 +40,17 @@ CHINESE_BY_ENGLISH = {english: chinese for chinese, english in MESSAGES.items()}
 LANGUAGE = "zh"
 PROJECT = "https://github.com/jacksonlin-infra/deskskim"
 MICROPHONE = "DeskSkim Microphone"
-SECTIONS = (("general", "通用"), ("permissions", "权限"), ("audio", "麦克风"),
+SECTIONS = (("general", "通用"), ("permissions", "权限"), ("audio", "声音"),
             ("diagnostics", "诊断"), ("advanced", "高级"))
 NARROW = 860
 CARD_WIDTH = (230, 320)
+PHONE = "phone"  # stands for the phone where a computer has its identity
+QR_SIZE = 222
+QR_MARGIN = 4  # modules
+PHONE_LIST_HEIGHT = 171
+# The names dropped at once. The phone service turns down files one by one, so a long list has to reach it.
+DROP_LIMIT = 64 * 1024
+PHONE_DROP_LIMIT = 16 * 1024 * 1024
 EVENT_HEIGHT = 37
 VISIBLE_EVENTS = 9
 
@@ -49,10 +60,9 @@ def translate(message):
 
 
 def fill(message, *values):
-    text = translate(message)
-    for index, value in enumerate(values, 1):
-        text = text.replace(f"%{index}", str(value))
-    return text
+    # In one pass, because a file name can contain %2 itself.
+    return re.sub(r"%([1-9])", lambda mark: str(values[int(mark[1]) - 1]) if int(mark[1]) <= len(values) else mark[0],
+                  translate(message))
 
 
 def label(text, *styles, wrap=True, **kwargs):
@@ -101,6 +111,18 @@ def button(text, *styles):
     return widget
 
 
+def set_primary(widget, primary):
+    (widget.add_css_class if primary else widget.remove_css_class)("primary")
+
+
+def ordinary_key(key):
+    """Letters, digits, space and keys without a character. The same ones as ordinaryKey() in ProductView.cpp."""
+    if Gdk.keyval_name(key).startswith(("KP_", "dead_")):
+        return False
+    character = chr(Gdk.keyval_to_unicode(key))
+    return character in " 0123456789" or character.isalpha() or unicodedata.category(character) == "Cc"
+
+
 def dot():
     widget = Gtk.Box(valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
     widget.add_css_class("dot")
@@ -145,6 +167,79 @@ def describe(row, text):
     row.detail.set_visible(bool(text))
 
 
+def bullet(text):
+    return add(hbox(8), label("•", wrap=False, valign=Gtk.Align.START), label(text, hexpand=True))
+
+
+class TransferRow(Gtk.Box):
+    """One file on its way: name, what is happening, how far it got, and what can be done about it."""
+
+    def __init__(self, width):
+        super().__init__(spacing=16)
+        self.add_css_class("transfer")
+        # One line for a name of any length. The middle gives way, so the extension stays readable.
+        self.title = label("", "item-title", wrap=False, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.detail = label("", "soft")
+        words = add(vertical(1), self.title, self.detail)
+        words.set_hexpand(True)
+        words.set_valign(Gtk.Align.CENTER)
+        self.progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER)
+        self.progress.set_size_request(width, -1)
+        name_widget(self.progress, translate("文件传输进度"))
+        self.actions = hbox(8)
+        add(self, words, self.progress, self.actions)
+
+    def set_file(self, name, detail):
+        self.title.set_text(name)
+        self.title.set_tooltip_text(name)
+        self.detail.set_text(detail)
+
+    def set_progress(self, visible, sent=0, total=0):
+        self.progress.set_visible(visible)
+        self.progress.set_fraction(max(0, min(1, sent / total)) if total else 0)
+
+
+class PhoneRows:
+    """The files of the phone, one row each, below whatever the box holds already."""
+
+    def __init__(self, session, box, finished):
+        self.session, self.box, self.finished = session, box, finished
+        self.above = box.get_last_child()
+        self.rows = {}
+
+    def refresh(self):
+        # Until a phone is connected, the QR window says what will be waiting.
+        items = [item for item in (self.session.items() if self.session.linked else [])
+                 if self.finished or item.stage not in (product_phone.FINISHED, product_phone.FAILED)]
+        for key in self.rows.keys() - {item.key for item in items}:
+            self.box.remove(self.rows.pop(key))
+        previous = self.above
+        for item in items:
+            row = self.rows.get(item.key)
+            if not row:
+                row = self.rows[item.key] = self.make(item.key)
+                self.box.append(row)
+            name_widget(row.again, fill("重新添加 %1", item.name))
+            name_widget(row.cancel, fill("取消 %1", item.name))
+            row.set_file(item.name, self.session.describe(item))
+            row.set_progress(item.stage == product_phone.RUNNING, item.bytes, item.total)
+            row.again.set_visible(item.stage == product_phone.CHANGED)
+            row.cancel.set_visible(item.stage not in (product_phone.FINISHED, product_phone.FAILED))
+            if row.get_prev_sibling() is not previous:
+                self.box.reorder_child_after(row, previous)
+            # Said outright, because :first-child does not notice when rows change places.
+            (row.add_css_class if previous and previous.get_visible() else row.remove_css_class)("below")
+            previous = row
+
+    def make(self, key):
+        row = TransferRow(84 if self.finished else 190)
+        row.again, row.cancel = button(translate("重新添加")), button(translate("取消"))
+        row.again.connect("clicked", lambda *_: self.session.add_again(key))
+        row.cancel.connect("clicked", lambda *_: self.session.cancel(key))
+        add(row.actions, row.again, row.cancel)
+        return row
+
+
 class Choice(Gtk.Box):
     """Two or three choices that stay visible side by side."""
 
@@ -171,11 +266,13 @@ class Sheet:
         self.window = Gtk.Window(transient_for=parent, modal=True, title=title, resizable=False,
                                  destroy_with_parent=True)
         self.window.add_css_class("deskskim-product")
+        self.heading = label(heading or title, "page-title")
+        self.titles = add(vertical(4), self.heading)  # a line below the heading goes here
         self.body = vertical(14)
         self.answers = hbox(8)
         self.answers.set_halign(Gtk.Align.END)
         self.answers.set_margin_top(6)
-        outer = add(vertical(14, "sheet"), label(heading or title, "page-title"), self.body, self.answers)
+        outer = add(vertical(14, "sheet"), self.titles, self.body, self.answers)
         outer.set_size_request(width, -1)
         self.window.set_child(outer)
         keys = Gtk.EventControllerKey()
@@ -200,6 +297,254 @@ class Sheet:
     def present(self):
         self.window.present()
         return self
+
+
+class QrCode(Gtk.DrawingArea):
+    """Dark on white in every theme, with the margin that cameras need."""
+
+    def __init__(self):
+        super().__init__(content_width=QR_SIZE, content_height=QR_SIZE, valign=Gtk.Align.START)
+        name_widget(self, translate("二维码"))
+        self.rows = ()
+        self.set_draw_func(self.draw)
+
+    def show(self, rows):
+        if rows != self.rows:
+            self.rows = rows
+            self.queue_draw()
+
+    def draw(self, _area, cr, width, height):
+        cr.arc(width - 9.5, 9.5, 9, -math.pi / 2, 0)
+        cr.arc(width - 9.5, height - 9.5, 9, 0, math.pi / 2)
+        cr.arc(9.5, height - 9.5, 9, math.pi / 2, math.pi)
+        cr.arc(9.5, 9.5, 9, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+        cr.set_source_rgb(1, 1, 1)
+        cr.fill_preserve()
+        cr.set_source_rgb(*theme.rgb("line-strong"))
+        cr.set_line_width(1)
+        cr.stroke()
+        if not self.rows:
+            return
+        # Whole device pixels keep the edges sharp.
+        surface = self.get_native().get_surface()
+        scale = surface.get_scale() if hasattr(surface, "get_scale") else self.get_scale_factor()
+        count, size = len(self.rows), int(min(width, height) * scale)
+        module = max(1, size // (count + 2 * QR_MARGIN))
+        start = (size - module * count) // 2
+        cr.scale(1 / scale, 1 / scale)
+        cr.set_antialias(cairo.ANTIALIAS_NONE)
+        cr.set_source_rgb(0, 0, 0)
+        for y, row in enumerate(self.rows):
+            for x, value in enumerate(row):
+                if value == "1":
+                    cr.rectangle(start + x * module, start + y * module, module, module)
+        cr.fill()
+
+
+class PhoneDialog(Sheet):
+    """Shows the QR code, then the files of the connected phone, then why it is over."""
+
+    def __init__(self, view):
+        super().__init__(view.window, translate("用手机扫码传文件"))
+        self.view, self.session = view, view.phone
+        self.closed = False
+        self.note_timer = 0
+        self.window.connect("close-request", lambda *_: self.close() or True)
+        self.wanted = label("", wrap=False, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.saved = label("", "soft")
+        add(self.titles, self.wanted, self.saved)
+        self.advice = label("")
+        self.note = label("", "warn")
+        self.note.set_visible(False)
+        self.code_page, self.linked_page = self.build_code(), self.build_linked()
+        add(self.body, self.code_page, self.linked_page, self.advice, self.note)
+
+        self.safety = label("", "soft", hexpand=True, valign=Gtk.Align.CENTER)
+        self.leave = button(translate("断开"))
+        self.leave.connect("clicked", lambda *_: self.session.disconnect())
+        self.shut = button(translate("关闭"))
+        self.shut.connect("clicked", lambda *_: self.close())
+        self.again = button(translate("重新显示二维码"), "primary")
+        self.again.connect("clicked", lambda *_: self.session.begin())
+        add(self.answers, self.safety, self.leave, self.shut, self.again)
+        # A wrapped text asks for all of its length, which would make the window wider than the others.
+        self.narrow(self.window.get_child())
+        self.refresh()
+        self.window.set_focus(self.shut)
+
+    def narrow(self, widget):
+        if isinstance(widget, Gtk.Label) and widget.get_wrap():
+            widget.set_max_width_chars(1)
+        child = widget.get_first_child()
+        while child:
+            if not isinstance(child, (Gtk.DropDown, Gtk.MenuButton)):
+                self.narrow(child)
+            child = child.get_next_sibling()
+
+    def build_code(self):
+        page = vertical(14)
+        self.code = QrCode()
+        self.warning = label(translate("手机会先提示连接不安全，照下面的步骤继续。"))
+        self.waiting = label("", hexpand=True)
+        status = add(hbox(7), dot(), self.waiting)
+        status.set_vexpand(True)
+        status.set_valign(Gtk.Align.END)
+        hints = add(vertical(8), label(translate("手机和电脑连同一个 Wi-Fi，用相机扫一扫"), "section-title"),
+                    add(vertical(1), label(translate("只给第一台扫码的手机用。"), "soft"),
+                        label(translate("关掉窗口，二维码就失效。"), "soft")), self.warning, status)
+        hints.set_hexpand(True)
+        self.address = label("", "address", selectable=True)
+        # The words on the buttons of the phone's warning page. Keep them here only, browsers change them.
+        self.steps = add(vertical(6, "info-box"), bullet(translate("iPhone：点「显示详细信息」，再点「访问此网站」。")),
+                         bullet(translate("安卓：点「高级」，再点「继续前往」。")))
+        typed = add(vertical(6), add(vertical(2, "info-box"), label(translate("也可以在手机浏览器里输入"), "soft"), self.address),
+                    self.steps)
+
+        question = translate("手机连的是哪个网络")
+        self.network_names = Gtk.StringList()
+        self.network = name_widget(Gtk.DropDown(model=self.network_names, valign=Gtk.Align.CENTER), question)
+        self.network.set_size_request(220, -1)
+        self.network.connect("notify::selected", lambda *_: self.pick_network())
+        self.network_row = add(hbox(12), label(question, hexpand=True), self.network)
+
+        arrow = Glyph("fold", 14)
+        fold = Gtk.ToggleButton(child=add(hbox(8), label(translate("手机打不开？"), wrap=False), arrow), halign=Gtk.Align.START)
+        for style in ("text-link", "inline"):
+            fold.add_css_class(style)
+        self.firewall_command = label("", "item-title", selectable=True, hexpand=True)
+        copy = name_widget(button(translate("复制")), translate("复制命令"))
+        copy.connect("clicked", lambda *_: self.view.clipboard.set(self.firewall_command.get_text()))
+        self.firewall = add(vertical(6), bullet(translate("这台电脑开着 ufw 防火墙。在终端运行下面这行，手机才连得上：")),
+                            add(hbox(8), self.firewall_command, copy))
+        help_box = add(vertical(6, "info-box"), bullet(translate("换到同一个 Wi-Fi，不要用访客网络。")),
+                       bullet(translate("手机先关掉 VPN。")), bullet(translate("用系统相机扫，不要用微信。")), self.firewall)
+        help_box.set_visible(False)
+
+        def toggled(_button):
+            help_box.set_visible(fold.get_active())
+            arrow.show("unfold" if fold.get_active() else "fold")
+
+        fold.connect("toggled", toggled)
+        self.fold = fold
+        return add(page, add(hbox(20), self.code, hints), typed, self.network_row, add(vertical(6), fold, help_box))
+
+    def build_linked(self):
+        choose = self.view.file_chooser(PHONE)
+        choose.add_css_class("primary")
+        choose.set_halign(Gtk.Align.CENTER)
+        invitation = label(translate("把文件拖到这里，发给手机"))
+        invitation.set_xalign(0.5)
+        invitation.set_justify(Gtk.Justification.CENTER)
+        inside = add(vertical(12), invitation, choose)
+        inside.set_valign(Gtk.Align.CENTER)
+        inside.set_vexpand(True)
+        self.drop = add(vertical(0, "drop-zone"), inside)
+        self.drop.set_size_request(-1, 148)
+        self.view.accept_drops(self.drop, PHONE)
+
+        content = vertical()
+        self.rows = PhoneRows(self.session, content, finished=True)
+        self.files = Gtk.ScrolledWindow(child=content, propagate_natural_height=True, max_content_height=PHONE_LIST_HEIGHT)
+        self.files.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.files.set_overflow(Gtk.Overflow.HIDDEN)
+        self.files.add_css_class("card")
+        return add(vertical(14), self.drop, self.files,
+                   label(fill("关掉这个窗口不会断开。关掉手机上的网页、电脑锁屏，或 %1 分钟没有传输，会自动断开。", product_phone.IDLE_MINUTES), "soft"))
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.view.phone_dialog = None
+        if self.note_timer:
+            GLib.source_remove(self.note_timer)
+        super().close()
+        self.session.close_window()
+
+    def pick_network(self):
+        index = self.network.get_selected()
+        if self.view.syncing or index >= len(self.session.networks):
+            return
+        network = self.session.networks[index][0]
+        if network != self.session.network:
+            self.view.save_ui(phoneNetwork=network)
+            self.session.select_network(network)
+
+    def refresh(self):
+        session = self.session
+        if session.state == product_phone.IDLE:
+            self.close()
+            return
+        linked, ended = session.linked, session.state == product_phone.ENDED
+        ending = session.ending() if ended else None
+        self.heading.set_text(ending.title if ended else translate("手机不在网页上") if session.away else
+                              fill("%1 已连接", session.phone) if linked else self.window.get_title())
+        self.code_page.set_visible(not linked and not ended)
+        self.linked_page.set_visible(linked)
+        self.advice.set_visible(ended)
+        self.advice.set_text(ending.advice if ended else "")
+        self.saved.set_visible(linked)
+        self.leave.set_visible(linked)
+        self.again.set_visible(ended or session.away)
+        # Going back to the page is the easier way, so a new code is only the alternative while the phone is away.
+        set_primary(self.again, not session.away)
+        self.wanted.set_visible(False)
+        if linked:
+            self.saved.set_text(translate("在手机上切回网页就能接着传。网页已经关掉的话，重新显示二维码再扫一次。") if session.away else
+                                fill("手机发来的文件会保存到「%1」。", self.view.folder_label(self.view.file_receive_folder())))
+            self.rows.refresh()
+            self.files.set_visible(bool(self.rows.rows))
+        elif not ended:
+            self.refresh_code()
+        told = not linked and not ended and bool(session.code.rows)
+        self.safety.set_visible(told)
+        self.answers.set_halign(Gtk.Align.FILL if told else Gtk.Align.END)
+
+    def refresh_code(self):
+        code = self.session.code
+        self.code.show(code.rows)
+        self.waiting.set_text(translate("正在等手机扫码" if code.rows else "正在准备二维码"))
+        self.address.set_text(code.address)
+        self.warning.set_visible(code.encrypted)
+        self.steps.set_visible(code.encrypted)
+        self.safety.set_text(translate("传输已加密。" if code.encrypted else
+                                       "传输没有加密，只在信得过的 Wi-Fi 里使用。可以在「设置 → 权限」里打开加密。"))
+        command = self.session.firewall_command()
+        self.firewall.set_visible(bool(command))
+        self.firewall_command.set_text(command)
+
+        files = self.session.items()
+        self.wanted.set_visible(bool(files))
+        self.wanted.set_text(fill("扫码后就能下载 %1", files[0].name) if len(files) == 1 else
+                             fill("扫码后就能下载 %1 个文件", len(files)))
+
+        networks = self.session.networks
+        self.network_row.set_visible(len(networks) > 1)
+        titles = [fill("%1，%2", name, address) for _id, name, address in networks]
+        chosen = next((index for index, row in enumerate(networks) if row[0] == self.session.network), Gtk.INVALID_LIST_POSITION)
+        self.view.syncing = True
+        try:
+            if titles != [self.network_names.get_string(index) for index in range(self.network_names.get_n_items())]:
+                self.network_names.splice(0, self.network_names.get_n_items(), titles)
+            self.network.set_selected(chosen)
+        finally:
+            self.view.syncing = False
+
+    def show_note(self, text, seconds=8):
+        if self.note_timer:
+            GLib.source_remove(self.note_timer)
+            self.note_timer = 0
+        self.note.set_text(text)
+        self.note.set_visible(bool(text))
+
+        def hide():
+            self.note_timer = 0
+            self.note.set_visible(False)
+            return False
+
+        if text and seconds:
+            self.note_timer = GLib.timeout_add_seconds(seconds, hide)
 
 
 class SoundBadge(Gtk.DrawingArea):
@@ -252,22 +597,20 @@ class SoundBadge(Gtk.DrawingArea):
 
 
 class ConnectionView(Gtk.DrawingArea):
-    """The controller and this computer side by side, joined by a line while they are connected."""
+    """The controller and this computer side by side, joined by a line. Only shown while they are connected."""
 
     def __init__(self):
         super().__init__(content_height=208, hexpand=True)
         self.screens = (("", "", ""), ("", "", ""))
-        self.connected = False
         self.set_draw_func(self.draw)
 
-    def show(self, host, system, name, connected):
-        state = translate("已连接" if connected else "未连接")
+    def show(self, host, system, name):
+        state = translate("已连接")
         role = fill("%1，%2", system, translate("主控")) if system else translate("主控")
-        screens = ((host or translate("主控"), role if host else "", state),
-                   (name, fill("%1，%2", "Omarchy", translate("本机")), state))
-        if (screens, connected) != (self.screens, self.connected):
-            self.screens, self.connected = screens, connected
-            name_widget(self, fill("已连接到 %1", screens[0][0]) if connected else translate("未连接主控"))
+        screens = ((host, role, state), (name, fill("%1，%2", "Omarchy", translate("本机")), state))
+        if screens != self.screens:
+            self.screens = screens
+            name_widget(self, fill("已连接到 %1", host))
             self.queue_draw()
 
     def rounded(self, cr, x, y, width, height, radius):
@@ -301,9 +644,8 @@ class ConnectionView(Gtk.DrawingArea):
         screen = (width - 2 * side - gap) / 2
         top, tall = 35, height - 70
         middle = top + tall / 2
-        cr.set_source_rgb(*theme.rgb("live-fill" if self.connected else "line-strong"))
-        cr.set_line_width(4 if self.connected else 3)
-        cr.set_dash([] if self.connected else [9, 6])
+        cr.set_source_rgb(*theme.rgb("live-fill"))
+        cr.set_line_width(4)
         cr.move_to(side + screen, middle)
         cr.line_to(side + screen + gap, middle)
         cr.stroke()
@@ -312,21 +654,17 @@ class ConnectionView(Gtk.DrawingArea):
 
     def draw_screen(self, cr, x, y, width, height, name, system, state):
         glass = height - 9
-        cr.set_dash([])
         self.rounded(cr, x + width * 0.32, y + height - 6, width * 0.36, 4, 2)
         cr.set_source_rgb(*theme.rgb("line-strong"))
         cr.fill()
         self.rounded(cr, x + 1, y + 1, width - 2, glass - 2, 6)
-        if self.connected:
-            cr.set_source_rgb(*theme.rgb("panel"))
-            cr.fill_preserve()
+        cr.set_source_rgb(*theme.rgb("panel"))
+        cr.fill_preserve()
         cr.set_source_rgb(*theme.rgb("line-strong"))
         cr.set_line_width(2)
-        cr.set_dash([] if self.connected else [6, 4.4])
         cr.stroke()
-        cr.set_dash([])
         inner = width - 26
-        self.text(cr, x + 13, y + 10, inner, name, 14, "ink" if self.connected else "soft", bold=True)
+        self.text(cr, x + 13, y + 10, inner, name, 14, "ink", bold=True)
         if system:
             self.text(cr, x + 13, y + 31, inner, system, 12, "soft")
         self.text(cr, x + 13, y + glass - 12, inner, state, 12, "ink", bottom=True)
@@ -347,9 +685,13 @@ def file_size_label(total):
 
 
 class ProductWindow:
-    def __init__(self, app, client):
+    def __init__(self, app, client, phone=None):
         global LANGUAGE
         self.client = client
+        self.phone = phone or product_phone.PhoneSession(
+            [str(client.companion("deskskim-phone"))], client.HOME / "file-sharing", fill, file_size_label)
+        self.phone.owner = self
+        self.phone_dialog = None
         language_file = client.HOME / "language"
         self.choice = language_file.read_text().strip() if language_file.is_file() else "system"
         LANGUAGE = (locale.getlocale()[0] or "en").split("_")[0] if self.choice == "system" else self.choice
@@ -364,6 +706,7 @@ class ProductWindow:
         self.recording = False
         self.busy = False
         self.syncing = False
+        self.checked = False  # whether the service has said what it is doing
         self.running = False
         self.connected = False
         self.lost = False
@@ -371,6 +714,11 @@ class ProductWindow:
         self.narrow = None
         self.width = 0
         self.last_section = "general"
+        self.finder = product_discovery.Finder(self.show_found_controller, self.show_found_controller, self.search_finished,
+                                               deliver=GLib.idle_add)
+        self.found = {}  # a line for each controller, by identity
+        self.search_wanted = False
+        self.trying = ""  # the address being asked for its pairing code
         self.peer = client.load_settings()
         self.local = client.local_fingerprint(client.identity())
         self.options = client.load_options()
@@ -425,6 +773,11 @@ class ProductWindow:
         self.clipboard = self.window.get_clipboard()
         self.clip_watcher = self.clipboard.connect("changed", lambda *_: self.refresh_file_clipboard())
         self.window.connect("notify::is-active", lambda *_: self.refresh_file_clipboard())
+        self.window.connect("map", self.follow_window)
+        self.window.connect("unmap", self.follow_window)
+        if self.window.find_property("suspended"):
+            # Covered, or on another workspace.
+            self.window.connect("notify::suspended", self.follow_window)
         self.select_page("devices")
         self.refresh_connection()
         self.update_connection()
@@ -432,6 +785,7 @@ class ProductWindow:
                        GLib.timeout_add(100, self.show_received_level)]
         theme.listeners.append(self.repaint)
         self.window.connect("close-request", self.close_request)
+        self.phone_changed()
 
     # Settings that only concern this window.
     def load_ui(self):
@@ -451,6 +805,8 @@ class ProductWindow:
     def close_request(self, window):
         tray = getattr(window.get_application(), "deskskim_tray", None)
         if tray and tray.available and self.ui.get("closeToTray", True):
+            if self.phone_dialog:
+                self.phone_dialog.close()
             window.set_visible(False)
             return True
         self.close()
@@ -461,6 +817,12 @@ class ProductWindow:
         if self.closed:
             return
         self.closed = True
+        self.finder.stop()
+        if self.phone_dialog:
+            self.phone_dialog.close()
+        # The window that takes over has the phone by now.
+        if self.phone.owner is self:
+            self.phone.quit()
         theme.listeners.remove(self.repaint)
         self.clipboard.disconnect(self.clip_watcher)
         for timer in self.timers:
@@ -470,7 +832,7 @@ class ProductWindow:
     def rebuild(self):
         """Open the window again, after a change that reaches every text."""
         page = self.pages.get_visible_child_name()
-        new = ProductWindow(self.window.get_application(), self.client)
+        new = ProductWindow(self.window.get_application(), self.client, self.phone)
         new.select_page(page)
         new.window.present()
         self.close()
@@ -608,6 +970,7 @@ class ProductWindow:
         self.navigation["settings" if section else key].set_active(True)
         self.settings_navigation.set_visible(section)
         self.pages.set_visible_child_name(key)
+        self.follow_window()
         if key == "diagnostics":
             self.render_events()
         elif key == "audio":
@@ -654,6 +1017,8 @@ class ProductWindow:
         self.polling = False
         if self.closed:
             return False
+        self.follow_controller()
+        self.checked = True
         self.running = status in {"active", "activating", "reloading"}
         self.connected = bool(connected)
         self.identity_changed = self.running and bool(links) and links[0][1] == "identity-changed"
@@ -667,6 +1032,22 @@ class ProductWindow:
         if self.pages.get_visible_child_name() == "diagnostics":
             self.render_events()
         return False
+
+    def follow_controller(self):
+        """Show the new address when the service found the paired controller there and saved it."""
+        try:
+            saved = self.client.load_settings()
+        except (OSError, ValueError, KeyError):
+            return
+        old = self.peer.get("host")
+        if self.busy or not saved or saved["host"] == old or {**self.peer, "host": saved["host"]} != saved:
+            return
+        self.peer = saved
+        if self.address.get_text().strip().lower() == old:
+            self.address.set_text(saved["host"])
+        known = self.ui.get("knownHost")
+        if isinstance(known, dict) and known.get("address") == old:
+            self.save_ui(knownHost={**known, "address": saved["host"]})
 
     def host_name(self):
         address = self.peer.get("host", "")
@@ -684,6 +1065,7 @@ class ProductWindow:
             self.refresh_connection()
 
     def refresh_connection(self):
+        self.update_search()
         host, system = self.host_name()
         if self.connected:
             state, title = fill("已连接到 %1", host), fill("正在使用 %1 的键鼠", host)
@@ -696,31 +1078,36 @@ class ProductWindow:
             title = fill("与 %1 的连接断开了" if self.lost else "正在连接 %1", host)
             detail = "正在自动重试。请确认主控已开机，并且正在共享。"
         else:
-            state, title, detail = translate("未连接"), translate("还没有连接主控"), "输入主控「添加设备」里显示的地址。"
+            state, title = translate("未连接"), translate("还没有连接主控")
+            detail = "选一台主控，再核对两台电脑上的配对码。" if self.found else \
+                "等它出现在列表里，或者直接填地址。" if self.searching() else "再找一次，或者直接填地址。"
         self.indicator.set_text(state)
         set_tone(self.state_dot, "live" if self.connected else "warn" if self.running else "")
         self.home_title.set_text(title)
         self.home_detail.set_text(translate(detail))
         self.changed_notice.set_visible(self.identity_changed)
-        self.connection_view.show(host, system, self.screen_name(), self.connected)
+        self.connection_view.set_visible(self.connected)
+        if self.connected:
+            self.connection_view.show(host, system, self.screen_name())
+        self.refresh_found_controllers()
         self.toggle_connection.set_label(translate("断开连接" if self.running else "连接"))
-        if self.running:
-            self.toggle_connection.remove_css_class("primary")
-        else:
-            self.toggle_connection.add_css_class("primary")
+        set_primary(self.toggle_connection, not self.running)
         self.refresh_address()
         self.refresh_allowed(host)
+        self.refresh_returning()
         self.refresh_apply_bar()
 
     def refresh_address(self):
         filled = bool(self.address.get_text().strip())
+        describe(self.address_row, translate("更换地址后，需要在两台电脑上重新核对配对码。" if self.connected else
+                                             "列表里没有时，填主控「添加设备」里显示的地址。"))
         self.change_address.set_label(translate("更换" if self.connected or self.identity_changed else "连接"))
         self.pair_again.set_sensitive(not self.busy)
         self.change_address.set_sensitive(filled and not self.busy)
         self.toggle_connection.set_sensitive(not self.busy and (self.running or filled))
 
     def refresh_allowed(self, host):
-        self.allowed_title.set_text(fill("%1 可以在这台电脑上做什么", host or translate("主控")))
+        self.allowed_title.set_text(fill("%1 可以在这台电脑上做什么", host) if host else translate("主控可以在这台电脑上做什么"))
         clipboard = self.options["clipboard"]
         both = clipboard and not self.options["capture"]
         for (mark, text), (name, allowed) in zip(self.allowed, (
@@ -804,12 +1191,13 @@ class ProductWindow:
             "如果你在主控上重装或重置过 DeskSkim，重新配对就好。如果没有，先别配对，查清原因。"), hexpand=True), self.pair_again)
         self.changed_notice.set_visible(False)
         add(page, add(vertical(), self.home_title, self.home_detail), self.changed_notice, self.connection_view)
+        self.build_found_controllers(page)
 
         self.address = Gtk.Entry(text=self.peer.get("host", ""), width_chars=16, max_width_chars=20,
                                  placeholder_text=translate("主机名或 IP 地址"))
         self.change_address = button(translate("连接"))
-        row = line(card(page), translate("主控地址"), translate("更换地址后，需要在两台电脑上重新核对配对码。"), self.address)
-        row.append(self.change_address)
+        self.address_row = line(card(page), translate("主控地址"), "", self.address)
+        self.address_row.append(self.change_address)
         self.address.connect("changed", lambda *_: self.refresh_address())
         self.address.connect("activate", lambda *_: self.connect_to_address())
         self.change_address.connect("clicked", lambda *_: self.connect_to_address())
@@ -828,10 +1216,100 @@ class ProductWindow:
             self.allowed.append((mark, text))
         add(page, add(hbox(), self.allowed_title, edit), grid)
 
+    # Controllers that are sharing on this network, shown until this computer is connected to one.
+    # Finding the paired one again after its address changed is the work of the service.
+
+    def build_found_controllers(self, page):
+        self.search_again = button(translate("再找一次"), "text-link")
+        self.search_again.connect("clicked", lambda *_: self.start_search())
+        heading = add(hbox(), label(translate("找到的主控"), "section-title", hexpand=True), self.search_again)
+        self.found_panel = add(vertical(16), heading)
+        self.found_card = card(self.found_panel)
+        self.none_found = line(self.found_card, "", translate("请确认主控正在共享，并且两台电脑在同一个网络。"))
+        page.append(self.found_panel)
+
+    def searching(self):
+        return self.finder.searching or not self.checked
+
+    def start_search(self):
+        self.finder.start(self.peer.get("host", ""))
+        self.refresh_connection()
+
+    def follow_window(self, *_args):
+        """Search only while the user can see the list."""
+        if not self.closed and self.list_visible() != self.search_wanted:
+            self.refresh_connection()
+
+    def list_visible(self):
+        suspended = self.window.find_property("suspended") and self.window.get_property("suspended")
+        return (self.checked and not self.connected and self.pages.get_visible_child_name() == "devices" and
+                self.window.get_mapped() and not suspended)
+
+    def update_search(self):
+        wanted = self.list_visible()
+        if wanted == self.search_wanted:
+            return
+        self.search_wanted = wanted
+        if wanted:
+            self.keep_found_controllers(())
+            self.finder.start(self.peer.get("host", ""))
+        else:
+            self.finder.stop()
+
+    def search_finished(self):
+        self.keep_found_controllers([controller.identity for controller in self.finder.controllers])
+        self.refresh_connection()
+
+    def show_found_controller(self, controller):
+        """The name and the system are what the network said, so they are only shown as plain text."""
+        row = self.found.get(controller.identity)
+        if not row:
+            row = self.found[controller.identity] = line(self.found_card, "")
+            row.title.set_wrap(False)
+            row.title.set_ellipsize(Pango.EllipsizeMode.END)
+            row.connect_button = button(translate("连接"))
+            row.connect_button.connect("clicked", lambda *_: self.connect_to_found(row))
+            row.append(row.connect_button)
+        row.address, row.port = controller.addresses[0], controller.port
+        shown = row.address if row.port == self.client.PRODUCT_PORT else f"{row.address}:{row.port}"
+        row.title.set_text(controller.name)
+        row.title.set_tooltip_text(controller.name)
+        describe(row, fill("%1，%2", controller.system, shown) if controller.system else shown)
+        name_widget(row.connect_button, fill("连接 %1", controller.name))
+        self.refresh_connection()
+
+    def keep_found_controllers(self, identities):
+        for identity in self.found.keys() - set(identities):
+            self.found_card.remove(self.found.pop(identity))
+
+    def refresh_found_controllers(self):
+        self.found_panel.set_visible(not self.connected)
+        searching = self.searching()
+        self.none_found.set_visible(not self.found)
+        self.none_found.title.set_text(translate("正在找主控…" if searching else "没有找到主控"))
+        # With an empty list the card says it already. The button keeps its place, so that nothing moves.
+        self.search_again.set_opacity(1 if self.found or not searching else 0)
+        self.search_again.set_sensitive(not searching)
+        self.search_again.set_label(translate("正在找…" if searching else "再找一次"))
+        trying = self.trying or (self.peer.get("host") if self.running and not self.identity_changed else "")
+        paired = product_discovery.identity_of(self.peer["fingerprint"]) if trying and trying == self.peer.get("host") else ""
+        for identity, row in self.found.items():
+            chosen = row.port == self.client.PRODUCT_PORT and (row.address == trying or identity == paired)
+            row.connect_button.set_label(translate("正在连接" if chosen else "连接"))
+            row.connect_button.set_sensitive(not chosen)
+            set_primary(row.connect_button, len(self.found) == 1 and not self.running)
+
+    def connect_to_found(self, row):
+        if row.port != self.client.PRODUCT_PORT:
+            self.notify(fill("这台主控使用端口 %1。Omarchy 只能连接使用端口 %2 的主控。", row.port, self.client.PRODUCT_PORT))
+            return
+        self.address.set_text(row.address)
+        self.connect_to_address(listed=True)
+
     def screen_name(self):
         return self.peer.get("name") or self.ui.get("name") or os.uname().nodename
 
-    def connect_to_address(self):
+    def connect_to_address(self, listed=False):
         address = self.address.get_text().strip()
         if not address or self.busy:
             return
@@ -841,10 +1319,10 @@ class ProductWindow:
         elif known and self.running:
             self.address.grab_focus()
             self.address.select_region(0, -1)
-        elif known:
+        elif known and not listed:
             self.perform(self.start_service)
         else:
-            self.probe_peer(address)
+            self.probe_peer(address, listed)
 
     def start_service(self):
         problem = self.client.issue(os.environ)
@@ -871,11 +1349,44 @@ class ProductWindow:
 
         self.perform(work, done)
 
-    def probe_peer(self, address):
+    def probe_peer(self, address, listed=False):
         def work():
-            return self.client.pairing_candidate(address, self.client.PRODUCT_PORT, self.screen_name())
+            peer = self.client.pairing_candidate(address, self.client.PRODUCT_PORT, self.screen_name())
+            paired = bool(self.peer) and peer["fingerprint"] == self.peer["fingerprint"]
+            # Someone may have removed this computer there. Then the controller asks again, and the code is needed here too.
+            return peer, paired and self.client.controller_accepts(peer)
 
-        self.perform(work, lambda peer: peer and self.confirm_pairing(peer))
+        def done(result):
+            peer, accepted = result or (None, False)
+            if accepted:
+                self.use_paired(peer, listed)
+            elif peer:
+                self.confirm_pairing(peer)
+            else:
+                self.show_trying("")
+
+        self.show_trying(address)
+        self.perform(work, done)
+
+    def use_paired(self, peer, listed):
+        """The paired controller, maybe at another address. It accepts this computer and shows no code, so there is nothing to compare."""
+        def work():
+            problem = self.client.issue(os.environ)
+            if problem:
+                raise problem
+            self.stop_service()
+            if listed:  # a name that was typed once stays
+                self.client.use_address(self.peer, peer["host"])
+            else:
+                self.client.write_private(self.client.HOME / "peer.json", json.dumps(peer).encode())
+            self.client.call_user("start", self.client.SERVICE, check=True)
+
+        self.perform(work, self.refresh_saved_peer)
+
+    def show_trying(self, address):
+        self.trying = address
+        if not self.closed:
+            self.refresh_found_controllers()
 
     def confirm_pairing(self, peer):
         sheet = Sheet(self.window, translate("配对"), translate("两台电脑显示的码一样吗？"))
@@ -886,6 +1397,7 @@ class ProductWindow:
         refuse = sheet.answer(translate("不一样，取消"), "danger")
         sheet.answer(translate("一样，允许连接"), "primary", action=lambda: self.save_peer(peer))
         sheet.window.set_focus(refuse)
+        sheet.window.connect("unmap", lambda *_: self.show_trying(""))
         self.pairing_sheet = sheet.present()
 
     @staticmethod
@@ -908,10 +1420,12 @@ class ProductWindow:
             self.client.activity("paired", peer["host"])
             self.client.call_user("start", self.client.SERVICE, check=True)
 
+        self.show_trying(peer["host"])
         self.perform(work, self.refresh_saved_peer)
 
     def refresh_saved_peer(self, _result=None):
         self.peer = self.client.load_settings()
+        self.trying = ""
         self.started_with = None
         if self.peer:
             self.address.set_text(self.peer["host"])
@@ -955,23 +1469,23 @@ class ProductWindow:
         name_widget(self.receipt_notice, translate("文件接收"))
         self.receipt_notice.set_visible(False)
 
-        # Cards keep one width and line up from the left, up to three a row.
+        # Cards keep one width and line up from the left, up to three a row. The phone is always the last one.
         self.file_cards = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3,
                                       min_children_per_line=1, homogeneous=True, row_spacing=12, column_spacing=12,
                                       halign=Gtk.Align.START)
+        self.phone_card = self.make_phone_card()
+        self.phone_slot = Gtk.FlowBoxChild(child=self.phone_card)
+        self.file_cards.append(self.phone_slot)
         self.file_empty = label("", "soft")
 
-        self.file_task_name = label("", "item-title")
-        self.file_task_text = label("", "soft")
-        words = add(vertical(1), self.file_task_name, self.file_task_text)
-        words.set_hexpand(True)
-        self.file_progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER)
-        self.file_progress.set_size_request(190, -1)
-        name_widget(self.file_progress, translate("文件传输进度"))
+        # Computers exchange one file at a time. Every file of the phone has a row of its own below it.
+        self.peer_row = TransferRow(190)
         cancel = name_widget(button(translate("取消")), translate("取消传输"))
         cancel.connect("clicked", lambda *_: self.peer_command({"op": "cancel"}))
-        task_card = vertical(0, "card")
-        task_card.append(add(hbox(16, "line"), words, self.file_progress, cancel))
+        self.peer_row.actions.append(cancel)
+        self.peer_row.set_visible(False)
+        task_card = add(vertical(0, "card"), self.peer_row)
+        self.phone_rows = PhoneRows(self.phone, task_card, finished=False)
         self.file_task = add(vertical(16), label(translate("正在传输"), "section-title"), task_card)
         self.file_task.set_visible(False)
         self.file_message = label("", "soft", selectable=True)
@@ -1040,8 +1554,8 @@ class ProductWindow:
             self.file_devices = devices
             self.file_self = local
             self.render_file_cards()
-        self.file_empty.set_text(translate("还没有连接可以传文件的设备。" if local and local != "connecting" else
-                                          "开始共享或连接主控后，这里会显示可以传文件的设备。"))
+        self.file_empty.set_text(translate("还没有连接可以传文件的电脑。" if local and local != "connecting" else
+                                          "开始共享或连接主控后，其他电脑也会显示在这里。"))
         self.learn_controller(state)
         if state:
             self.render_file_receipt(state.get("fileReceipt", {}))
@@ -1049,16 +1563,15 @@ class ProductWindow:
         stage = transfer.get("stage")
         inbound = transfer.get("direction") == "in"
         # An incoming request is answered in the notice above.
-        self.file_task.set_visible(bool(transfer) and not (inbound and stage == "waiting"))
+        self.peer_row.set_visible(bool(transfer) and not (inbound and stage == "waiting"))
         if transfer:
             direction = fill("来自 %1" if inbound else "发到 %1", transfer["peer"])
             sent, total = transfer.get("bytes", 0), transfer.get("total", 0)
-            self.file_task_name.set_text(transfer["name"])
-            self.file_task_text.set_text(
-                fill("%1，%2", direction, translate(state.get("status", ""))) if stage == "waiting" else
+            self.peer_row.set_file(
+                transfer["name"], fill("%1，%2", direction, translate(state.get("status", ""))) if stage == "waiting" else
                 fill("%1，%2，共 %3", direction, file_size_label(sent), file_size_label(total)))
-            self.file_progress.set_visible(stage != "waiting")
-            self.file_progress.set_fraction(max(0, min(1, sent / total)) if total else float(stage == "verifying"))
+            self.peer_row.set_progress(stage != "waiting", *((sent, total) if total else (stage == "verifying", 1)))
+        self.refresh_tasks()
         if state:
             status = "" if transfer else state.get("status", "")
             # What happened before this window opened is in the list already.
@@ -1108,8 +1621,82 @@ class ProductWindow:
         return {"confirm": "在线，由对方确认", "direct": "在线，直接保存",
                 "autoOpen": "在线，收到后自动打开"}.get(row.get("fileMode"), "在线，可以接收文件")
 
+    def make_phone_card(self):
+        self.phone_type = label("", "soft", wrap=False)
+        self.phone_dot = dot()
+        self.phone_state = label("")
+        self.phone_show = button(translate("显示二维码"))
+        self.phone_show.connect("clicked", lambda *_: self.show_phone_code())
+        self.phone_choose = self.file_chooser(PHONE)
+        self.phone_leave = name_widget(button(translate("断开"), "text-link"), translate("断开手机"))
+        self.phone_leave.connect("clicked", lambda *_: self.phone.disconnect())
+        actions = add(hbox(6), self.phone_show, self.phone_choose, self.phone_leave)
+        actions.set_margin_top(10)
+        box = add(vertical(1, "file-card"), add(hbox(5), label(translate("手机"), "item-title", wrap=False), self.phone_type),
+                  add(hbox(7), self.phone_dot, self.phone_state), actions)
+        self.accept_drops(box, PHONE)
+        return box
+
+    # The phone session asks its owner for these
+
+    def phone_options(self):
+        network = self.ui.get("phoneNetwork")
+        return {"encrypted": self.ui.get("encryptPhone") is True, "computer": self.screen_name(),
+                "network": network if isinstance(network, str) else ""}
+
+    def phone_changed(self):
+        if self.closed:
+            return
+        phone = self.phone
+        ending = phone.ending() if phone.state == product_phone.ENDED else None
+        moving = phone.running()
+        self.phone_type.set_text(phone.phone if phone.linked else translate("iPhone 或安卓"))
+        self.phone_state.set_text(
+            ending.title if ending else translate("未连接，扫码就能互传文件") if not phone.linked else
+            translate("手机不在网页上") if phone.away else
+            fill("已连接，正在传输 %1 个文件", moving) if moving else translate("已连接"))
+        set_tone(self.phone_dot, "live" if phone.linked and not phone.away else "warn" if ending and ending.problem else "")
+        # The same buttons while the phone is away. Another one would move every card whenever the phone leaves the page.
+        self.phone_show.set_visible(not phone.linked)
+        self.phone_choose.set_visible(phone.linked)
+        self.phone_leave.set_visible(phone.linked)
+        self.arrange_file_cards()
+        self.refresh_tasks()
+        if self.phone_dialog:
+            self.phone_dialog.refresh()
+
+    def phone_notice(self, text):
+        self.tell(PHONE, text)
+
+    def show_phone_code(self):
+        if self.phone.linked:
+            return
+        if self.phone_dialog:
+            self.phone_dialog.close()
+        self.phone.begin()
+        self.phone_dialog = PhoneDialog(self)
+        self.phone_dialog.present()
+
+    def refresh_tasks(self):
+        self.phone_rows.refresh()
+        self.file_task.set_visible(self.peer_row.get_visible() or bool(self.phone_rows.rows))
+
+    def file_chooser(self, peer, name=""):
+        """The GTK picker takes either files or a folder, so the button offers both."""
+        choose = Gtk.MenuButton(label=translate("选择文件"), valign=Gtk.Align.CENTER)
+        name_widget(choose, translate("选文件发给手机") if peer == PHONE else fill("选文件发送给 %1", name))
+        choices = vertical(2)
+        popover = Gtk.Popover(child=choices, has_arrow=False)
+        for text, folder in (("选择文件…", False), ("选择文件夹…", True)):
+            item = Gtk.Button(child=label(translate(text), wrap=False))
+            item.connect("clicked", lambda _item, pick=folder: (popover.popdown(), self.choose_file(peer, pick)))
+            choices.append(item)
+        choose.set_popover(popover)
+        return choose
+
     def render_file_cards(self):
-        empty(self.file_cards)
+        for box in self.file_cards_list:
+            self.file_cards.remove(box.get_parent())
         self.file_links.clear()
         self.file_states.clear()
         self.file_cards_list = []
@@ -1125,18 +1712,8 @@ class ProductWindow:
             mark = dot()
             set_tone(mark, "" if row.get("offline") else "live" if can_receive else "warn")
             state = label(translate(self.availability(row)))
-            # The GTK picker takes either files or a folder, so the button offers both.
-            choose = Gtk.MenuButton(label=translate("选择文件"), valign=Gtk.Align.CENTER)
-            name_widget(choose, fill("选文件发送给 %1", name))
+            choose = self.file_chooser(peer, name)
             choose.set_sensitive(can_receive)
-            choices = vertical(2)
-            popover = Gtk.Popover(child=choices, has_arrow=False)
-            for text, folder in (("选择文件…", False), ("选择文件夹…", True)):
-                item = Gtk.Button(child=label(translate(text), wrap=False))
-                item.connect("clicked", lambda _item, target=peer, pick=folder, menu=popover:
-                             (menu.popdown(), self.choose_file(None, target, pick)))
-                choices.append(item)
-            choose.set_popover(popover)
             link = button(translate("打开剪贴板里的链接"), "text-link")
             name_widget(link, fill("在 %1 打开链接", name))
             link.connect("clicked", lambda _button, target=peer: self.refresh_file_clipboard(target))
@@ -1151,9 +1728,8 @@ class ProductWindow:
                 self.accept_drops(box, peer)
             else:
                 box.add_css_class("unavailable")
+            self.file_cards.insert(box, len(self.file_cards_list))
             self.file_cards_list.append(box)
-            self.file_cards.append(box)
-        self.file_cards.set_visible(bool(self.file_links))
         self.file_empty.set_visible(not self.file_links)
         self.arrange_file_cards()
         self.update_link_buttons()
@@ -1179,15 +1755,16 @@ class ProductWindow:
 
     def arrange_file_cards(self):
         """Up to three cards a row share the width, none wider than the limit."""
-        if not self.file_cards_list or not self.width:
+        if not self.width:
             return
-        for box in self.file_cards_list:
+        cards = [*self.file_cards_list, self.phone_card]
+        for box in cards:
             box.set_size_request(-1, -1)
-        smallest = max(CARD_WIDTH[0], *(box.measure(Gtk.Orientation.HORIZONTAL, -1)[0] for box in self.file_cards_list))
+        smallest = max(CARD_WIDTH[0], *(box.measure(Gtk.Orientation.HORIZONTAL, -1)[0] for box in cards))
         available = self.width - (54 if self.narrow else 172) - 41
         columns = max(1, min(3, (available + 12) // (smallest + 12)))
         width = max(smallest, min((available - (columns - 1) * 12) // columns, max(smallest, CARD_WIDTH[1])))
-        for box in self.file_cards_list:
+        for box in cards:
             box.set_size_request(width, -1)
 
     def update_link_buttons(self):
@@ -1249,21 +1826,30 @@ class ProductWindow:
         self.clipboard.read_text_async(None, received)
 
     def send_files(self, files, peer):
-        if not self.file_devices.get(peer, {}).get("caps", 0) & 4:
+        if peer != PHONE and not self.file_devices.get(peer, {}).get("caps", 0) & 4:
             self.show_file_message(translate("目标设备已离线或未允许接收文件。"))
             return False
         paths = [item.get_path() for item in files if item.is_native()]
         if not paths or len(paths) != len(files) or any(not path for path in paths):
-            self.show_file_message(translate("请选择本地普通文件。"))
+            self.tell(peer, translate("请选择本地普通文件。"))
             return False
         if self.file_packing:
-            self.show_file_message(translate("正在压缩上一个文件夹，请稍候。"))
+            self.tell(peer, translate("正在压缩上一个文件夹，请稍候。"))
             return True
+        # Files dropped before a phone is connected open the QR code, which says what will be waiting.
+        if peer == PHONE and not self.phone.linked and not self.phone_dialog:
+            self.show_phone_code()
         folders = [path for path in paths if Path(path).is_dir() and not Path(path).is_symlink()]
         if folders:
             self.pack_and_send(paths, folders, peer)
             return True
         return self.send_paths(paths, peer)
+
+    def tell(self, peer, text, seconds=8):
+        """The QR window covers this page, so it repeats what concerns the phone."""
+        self.show_file_message(text, seconds)
+        if peer == PHONE and self.phone_dialog:
+            self.phone_dialog.show_note(text, seconds)
 
     def show_file_message(self, text, seconds=8):
         """Results stay for a moment; the file list keeps the lasting record."""
@@ -1282,13 +1868,16 @@ class ProductWindow:
             self.file_message_timer = GLib.timeout_add_seconds(seconds, hide)
 
     def send_paths(self, paths, peer):
+        if peer == PHONE:
+            # The service answers for each file, so one that cannot be sent does not hold up the others.
+            sent = self.phone.add(paths)
+            if not sent:
+                self.tell(peer, translate("连接已经结束，文件没有发送。"))
+            return sent
         refusal = self.client.unsendable(paths)
         if refusal:
             message, (name, *sizes) = refusal
-            text = translate(message).replace("%1", name)
-            if sizes:
-                text = text.replace("%2", file_size_label(sizes[0])).replace("%3", file_size_label(sizes[1]))
-            self.show_file_message(text)
+            self.show_file_message(fill(message, name, *map(file_size_label, sizes)))
             return False
         self.peer_command({"op": "send", "to": peer, "path": paths[0], "paths": paths})
         return True
@@ -1296,7 +1885,8 @@ class ProductWindow:
     def pack_and_send(self, paths, folders, peer):
         """Folders go as one .zip each, made off the main thread; the archives wait in outgoing for two days."""
         self.file_packing = True
-        self.show_file_message(fill("正在压缩「%1」…", Path(folders[0]).name), seconds=0)
+        phone_round = self.phone.round
+        self.tell(peer, fill("正在压缩「%1」…", product_phone.readable(Path(folders[0]).name)), seconds=0)
 
         def work():
             made, failed = {}, None
@@ -1304,7 +1894,7 @@ class ProductWindow:
                 try:
                     made[folder] = str(self.client.pack_folder(folder))
                 except OSError:
-                    failed = Path(folder).name
+                    failed = product_phone.readable(Path(folder).name)
                     break
             GLib.idle_add(finished, made, failed)
 
@@ -1312,37 +1902,53 @@ class ProductWindow:
             self.file_packing = False
             if self.closed:
                 return False
+            self.tell(peer, "")
+            # The phone may have left in the meantime, and another one may have come.
+            ended = peer == PHONE and self.phone.round != phone_round
             if failed:
+                self.tell(peer, fill("「%1」压缩失败，没有发送。", failed))
+            elif ended:
+                self.tell(peer, translate("连接已经结束，文件没有发送。"))
+            if failed or ended or not self.send_paths([made.get(path, path) for path in paths], peer):
                 for archive in made.values():
                     shutil.rmtree(Path(archive).parent, ignore_errors=True)
-                self.show_file_message(translate("「%1」压缩失败，没有发送。").replace("%1", failed))
-                return False
-            ready = [made.get(path, path) for path in paths]
-            if not self.send_paths(ready, peer):
-                for archive in made.values():
-                    shutil.rmtree(Path(archive).parent, ignore_errors=True)
-            else:
-                self.show_file_message("")
             return False
 
         threading.Thread(target=work, name="deskskim-pack", daemon=True).start()
 
-    def choose_file(self, _button, peer, folder=False):
+    def choose_file(self, peer, folder=False):
         title = translate("选择要发送的文件夹" if folder else "选择要发送的文件")
         action = Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN
-        chooser = Gtk.FileChooserNative.new(title, self.window, action, translate("发送文件"), translate("取消"))
+        parent = self.phone_dialog.window if peer == PHONE and self.phone_dialog else self.window
+        chooser = Gtk.FileChooserNative.new(title, parent, action, translate("发送文件"), translate("取消"))
         chooser.set_select_multiple(not folder)
+        # A picker can stay open for long, and what was meant for one phone must not reach the next one.
+        phone_round = self.phone.round
+
         def done(dialog, response):
-            if response == Gtk.ResponseType.ACCEPT:
-                files = dialog.get_files()
-                self.send_files([files.get_item(i) for i in range(files.get_n_items())], peer)
+            files = dialog.get_files() if response == Gtk.ResponseType.ACCEPT else None
             dialog.destroy()
+            if self.closed or not files:
+                return
+            if peer == PHONE and not (self.phone.active and self.phone.round == phone_round):
+                self.tell(peer, translate("连接已经结束，文件没有发送。"))
+            else:
+                self.send_files([files.get_item(i) for i in range(files.get_n_items())], peer)
+
         chooser.connect("response", done)
+        self.picker = chooser
         chooser.show()
 
     def drop_file(self, _target, drop, _x, _y, peer):
+        phone_round, linked = self.phone.round, self.phone.linked
+        limit = PHONE_DROP_LIMIT if peer == PHONE else DROP_LIMIT
+
         def finish(files):
-            accepted = not self.closed and self.send_files(files, peer)
+            # Reading the names takes a moment, in which the phone can leave.
+            ended = peer == PHONE and (self.phone.round != phone_round or linked and not self.phone.linked)
+            if ended and not self.closed:
+                self.tell(peer, translate("连接已经结束，文件没有发送。"))
+            accepted = not self.closed and not ended and self.send_files(files, peer)
             drop.finish(Gdk.DragAction.COPY if accepted else Gdk.DragAction(0))
 
         def read_file_list(source, result):
@@ -1369,8 +1975,8 @@ class ProductWindow:
                 try:
                     chunk = reader.read_bytes_finish(result).get_data()
                     contents.extend(chunk)
-                    if chunk and len(contents) < 65536:
-                        reader.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, None, read_chunk)
+                    if chunk and len(contents) < limit:
+                        reader.read_bytes_async(DROP_LIMIT, GLib.PRIORITY_DEFAULT, None, read_chunk)
                         return
                     uris = GLib.uri_list_extract_uris(contents.decode("utf-8")) if not chunk else []
                 except (GLib.Error, UnicodeError):
@@ -1615,6 +2221,9 @@ class ProductWindow:
             return True
         accel = "" if key in (Gdk.KEY_BackSpace, Gdk.KEY_Delete) and not mods else \
             Gtk.accelerator_name(Gdk.keyval_to_lower(key), mods)
+        if accel and not ordinary_key(key):
+            self.describe_shortcut("这里不支持符号键和小键盘，请换一个键。")
+            return True
         try:
             if accel:
                 WindowShortcut.chord(accel)
@@ -1661,6 +2270,10 @@ class ProductWindow:
         self.receive_folder.connect("clicked", lambda *_: self.choose_receive_folder())
         self.receive_row.words.append(self.receive_folder)
         self.receive_files.connect("notify::selected", lambda *_: self.syncing or self.save_receive_mode())
+        # Counts from the next QR code, so a connected phone is not cut off.
+        self.encrypt_phone = self.setting_switch(
+            incoming, "加密手机传输", "手机连接时会先提示不安全，需要手动继续。", self.ui.get("encryptPhone") is True,
+            lambda encrypted: self.save_ui(encryptPhone=encrypted))
         self.receive_links = self.setting_switch(
             incoming, "打开对方发来的网页链接", "用本机默认浏览器打开。", False, self.save_receive_links)
 
@@ -1739,7 +2352,31 @@ class ProductWindow:
         self.volume.connect("value-changed", self.change_volume)
         self.audio_volume = line(box, translate("接收音量"), translate("超过 100% 会放大声音，过响的部分自动压低。"),
                                  add(hbox(10), self.volume, self.volume_value))
+        self.returning = self.setting_switch(card(page), "在主控播放这台电脑的声音", " ", self.options["return_audio"],
+                                             lambda enabled: self.save_options(return_audio=enabled))
         self.show_audio_targets([])
+
+    def returning_text(self):
+        """(text, whether it needs the user) for the sound of this computer."""
+        usual = "鼠标移到这台电脑，或主控对它开启 Sound Stick 时，声音改从主控播放，这台电脑的扬声器不响。", False
+        # Only what the running connection was started with says something about the switch.
+        if not self.options["return_audio"] or not self.connected or not (self.started_with or {}).get("return_audio"):
+            return usual
+        return {
+            "standby": ("已就绪。鼠标移到这台电脑，或主控对它开启 Sound Stick 时，声音改从主控播放。", False),
+            "playing": ("正在把声音送到主控，这台电脑的扬声器不响。听不到时，看主控的「设置 → 声音」。", False),
+            "controller-too-old": ("主控的 DeskSkim 版本太旧，不能播放。更新主控的 DeskSkim，再重新连接。", True),
+            "controller-cannot-play": ("主控的系统还不能播放。目前只有 Windows 主控支持。", True),
+            "unsupported": ("需要 PipeWire。安装并启动 PipeWire 后重新连接主控。", True),
+            "failed": ("没能播放。主控要用 Windows，DeskSkim 要更新到最新版，并在「设置 → 声音」里允许播放。也确认这台电脑的 WirePlumber 在运行，再重新连接。", True),
+            "disconnected": ("声音的连接断开了。断开主控再重新连接就能恢复。", True),
+        }.get(self.client.return_state(), usual)
+
+    def refresh_returning(self):
+        self.sync(self.returning.control, self.options["return_audio"])
+        text, problem = self.returning_text()
+        describe(self.returning, translate(text))
+        set_tone(self.returning.detail, "warn" if problem else "")
 
     def change_volume(self, scale):
         value = self.client.set_audio_volume(round(scale.get_value()))
@@ -1789,12 +2426,13 @@ class ProductWindow:
                   1 if receiving else 0)
         describe(self.audio_row, translate(
             "需要 PipeWire 播放和虚拟设备工具。" if not self.audio_tools else
-            "主控的声音不会送到这台电脑。" if not receiving else "主控的声音会送到这里，连接时自动创建。" if not target else
-            "主控的声音会送到这里。"))
+            "主控的麦克风声音不会送到这台电脑。" if not receiving else "主控的麦克风声音会送到这里，连接时自动创建。" if not target else
+            "主控的麦克风声音会送到这里。"))
         describe(self.audio_app, fill("把那个软件的输入设备设为 %1。", MICROPHONE) if not target else
                  fill("把那个软件的输入设备设为 %1 配对的输入。", target))
         for row in (self.audio_app, self.audio_check, self.audio_volume):
             row.set_visible(receiving)
+        self.refresh_returning()
 
     def save_audio(self):
         selected = self.audio_target.get_selected()
@@ -1966,6 +2604,7 @@ class ProductWindow:
         if self.closed or name == self.screen_name():
             return
         try:
+            self.follow_controller()
             if self.peer:
                 # The controller is known by its identity, so a new name needs no new pairing.
                 peer = self.client.profile_settings(self.peer["host"], self.peer["port"], name, self.peer["fingerprint"])
@@ -2049,6 +2688,9 @@ def show(client):
         (window or ProductWindow(app, client).window).present()
 
     def shutdown(app):
+        for window in app.get_windows():
+            if hasattr(window, "deskskim_view"):
+                window.deskskim_view.phone.quit()
         app.deskskim_tray.close()
         app.deskskim_shortcut.close()
 

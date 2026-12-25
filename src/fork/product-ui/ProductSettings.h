@@ -2,15 +2,22 @@
 #pragma once
 
 #include "common/Settings.h"
+#include "scroll/pointer_speed.h"
+#include "../../../apps/deskskim-audio/return_state.h"
 
 #include <QProcessEnvironment>
 #include <algorithm>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
+#ifdef QT_GUI_LIB
 #include <QKeySequence>
+#endif
 #include <QSaveFile>
 #include <QVariantMap>
+
+#include <limits>
+#include <optional>
 
 namespace deskskim::product {
 inline const auto kStartOnUnlock = QStringLiteral("deskskimProduct/startOnUnlock");
@@ -24,6 +31,11 @@ inline const auto kAllowVoice = QStringLiteral("deskskimProduct/allowVoice");
 inline const auto kLegacyCapsBoot = QStringLiteral("deskskimProduct/legacyCapsBoot");
 inline const auto kHostGestures = QStringLiteral("deskskimProduct/hostGestures");
 inline const auto kMouseShakeReturn = QStringLiteral("deskskimProduct/mouseShakeReturn");
+inline const auto kSmoothScrolling = QStringLiteral("deskskimProduct/smoothScrolling");
+inline const auto kPointerSpeeds = QStringLiteral("deskskimProduct/pointerSpeeds");
+inline const auto kSoundStick = QStringLiteral("deskskimProduct/soundStick"); // the device heard wherever the mouse is
+inline const auto kEncryptPhone = QStringLiteral("deskskimProduct/encryptPhone"); // off unless the user turns it on
+inline const auto kPhoneNetwork = QStringLiteral("deskskimProduct/phoneNetwork"); // chosen in the QR window last time
 inline const auto kAudioInput = QStringLiteral("deskskimProduct/audioInput");
 inline const auto kAudioOutput = QStringLiteral("deskskimProduct/audioOutput");
 inline const auto kAudioVolume = QStringLiteral("deskskimProduct/audioVolume");
@@ -33,6 +45,7 @@ inline const auto kEncryptionNoticeDismissed = QStringLiteral("deskskimProduct/e
 inline const auto kLockExcluded = QStringLiteral("deskskimProduct/lockExcluded");
 inline const auto kFileSharingShortcut = QStringLiteral("deskskimProduct/fileSharingShortcut");
 
+#ifdef QT_GUI_LIB
 inline QKeySequence defaultFileSharingShortcut()
 {
 #ifdef Q_OS_MACOS
@@ -49,6 +62,7 @@ inline QKeySequence fileSharingShortcut()
   return stored.isValid() ? QKeySequence::fromString(stored.toString(), QKeySequence::PortableText) :
                             defaultFileSharingShortcut();
 }
+#endif
 
 inline QString peerSocketName()
 {
@@ -66,6 +80,58 @@ inline bool mouseShakeReturnEnabled()
 {
   const auto value = Settings::value(kMouseShakeReturn);
   return !value.isValid() || value.toBool();
+}
+
+// Only a controlled Mac uses it. The core reads it when it starts.
+inline bool smoothScrollingEnabled()
+{
+  const auto value = Settings::value(kSmoothScrolling);
+  return !value.isValid() || value.toBool();
+}
+
+inline double pointerSpeedValue(const QVariant &value)
+{
+  bool valid = false;
+  const double speed = value.toDouble(&valid);
+  return valid && value.typeId() != QMetaType::Bool ? scroll::validPointerSpeed(speed) : scroll::kDefaultPointerSpeed;
+}
+
+inline double pointerSpeed(const QString &device)
+{
+  return pointerSpeedValue(Settings::value(kPointerSpeeds).toMap().value(device));
+}
+
+inline QString pointerSpeedAction(const QString &device, double speed)
+{
+  const auto encoded = device.toUtf8().toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+  const auto number = QString::number(scroll::validPointerSpeed(speed), 'g', std::numeric_limits<double>::max_digits10);
+  return QStringLiteral("pointerSpeed:%1:%2").arg(number, QString::fromLatin1(encoded));
+}
+
+inline std::optional<std::pair<QString, double>> parsePointerSpeedAction(const QString &action)
+{
+  if (action.size() > 1024)
+    return std::nullopt;
+
+  const auto parts = action.split(u':');
+  if (parts.size() != 3 || parts[0] != QStringLiteral("pointerSpeed"))
+    return std::nullopt;
+
+  bool valid = false;
+  const double speed = parts[1].toDouble(&valid);
+  if (!valid || !std::isfinite(speed) || speed < scroll::kMinPointerSpeed || speed > scroll::kMaxPointerSpeed)
+    return std::nullopt;
+
+  const auto encoded = parts[2].toLatin1();
+  const auto decoded = QByteArray::fromBase64Encoding(
+      encoded, QByteArray::Base64UrlEncoding | QByteArray::AbortOnBase64DecodingErrors
+  );
+  if (!decoded || decoded.decoded.isEmpty() || decoded.decoded.size() > 512 || decoded.decoded.contains('\0') ||
+      !decoded.decoded.isValidUtf8() ||
+      decoded.decoded.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals) != encoded)
+    return std::nullopt;
+
+  return std::pair{QString::fromUtf8(decoded.decoded), speed};
 }
 
 inline bool hostGesturesEnabled(const QProcessEnvironment &environment = QProcessEnvironment::systemEnvironment())
@@ -133,6 +199,16 @@ inline bool voicePermission()
   return permission(kAllowVoice, "DESKSKIM_ENABLE_DOUBAO_RIGHT_CONTROL");
 }
 
+// Playing the sound of this computer on the controller. Windows cannot capture it for that yet.
+inline bool returnAudio()
+{
+#ifdef Q_OS_WIN
+  return false;
+#else
+  return permission(kReturnAudio, returnAudioVariable);
+#endif
+}
+
 // Percent of the received loudness that reaches the virtual microphone.
 inline constexpr int kMaxAudioVolume = 200;
 
@@ -181,11 +257,15 @@ inline QVariantMap coreSettings()
     insert(kAllowIme, receiveIme());
     insert(kAllowVoice, voicePermission());
     insert(kAudioOutput, Settings::value(kAudioOutput));
+    insert(kReturnAudio, returnAudio());
     for (const auto &key : {Settings::Client::InvertXScroll, Settings::Client::InvertYScroll,
                             Settings::Client::LanguageSync})
       insert(key, Settings::value(key).toBool());
     for (const auto &key : {Settings::Client::XScrollScale, Settings::Client::YScrollScale})
       insert(key, Settings::value(key).toDouble());
+#ifdef Q_OS_MACOS
+    insert(kSmoothScrolling, smoothScrollingEnabled());
+#endif
   } else if (mode == Settings::CoreMode::Server) {
     for (const auto &key : {Settings::Server::EnableClipboard, Settings::Server::EnableHeartbeat,
                             Settings::Server::EnableSwitchDelay, Settings::Server::EnableSwitchDoubleTap,
@@ -235,6 +315,7 @@ inline void applyProcessEnvironment(QProcessEnvironment &environment, Settings::
     publishAudioVolume();
     environment.insert(QStringLiteral("DESKSKIM_AUDIO_VOLUME"), audioVolumePath());
     apply(kAudioOutput, QStringLiteral("DESKSKIM_AUDIO_OUTPUT"));
+    applyFlag(kReturnAudio, QLatin1String(returnAudioVariable));
   }
 }
 } // namespace deskskim::product

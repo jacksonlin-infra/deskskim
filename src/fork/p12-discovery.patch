@@ -1,0 +1,246 @@
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+index 32429f8..b453f88 100644
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -24,6 +24,7 @@
+ #include "client/ServerProxy1_8.h"
+ #include "common/NetworkProtocol.h"
+ #include "common/Settings.h"
++#include "discovery/controller_address.h"
+ #include "deskflow/Clipboard.h"
+ #include "deskflow/Computer.h"
+ #include "deskflow/DeskflowException.h"
+@@ -55,6 +56,13 @@ constexpr KeyButton voiceButton = 0;
+ constexpr double voicePulseSeconds = 0.060;
+ constexpr double voiceLeaseSeconds = 0.900;
+ 
++// Outlives the client, which is made again for every address.
++deskskim::discovery::Admission &admission()
++{
++  static deskskim::discovery::Admission instance;
++  return instance;
++}
++
+ }
+ 
+ // Client
+@@ -126,6 +134,9 @@ void Client::connect(size_t addressIndex)
+     // has changed (which can happen frequently if this is a laptop
+     // being shuttled between various networks).  patch by Brent
+     // Priddy.
++    const auto host = QString::fromStdString(m_serverAddress.getHostname());
++    admission().trying(host);
++    ipcSendToClient("tryingController", host);
+     m_resolvedAddressesCount = m_serverAddress.resolve(addressIndex);
+ 
+     // m_serverAddress will be null if the hostname address is not reolved
+@@ -913,6 +924,25 @@ void Client::handleConnected()
+ {
+   LOG_VERBOSE("connected, waiting for hello");
+   cleanupConnecting();
++
++  // The certificate was checked, so this is where the controller is, even if it does not accept the session.
++  if (auto *filter = dynamic_cast<PacketStreamFilter *>(m_stream)) {
++    const auto *input = dynamic_cast<const SecureSocket *>(filter->getStream());
++    if (input && input->verifiedPeer().isValid()) {
++      const auto fingerprint = QString::fromLatin1(input->verifiedPeer().data.toHex());
++      const auto host = QString::fromStdString(m_serverAddress.getHostname());
++      using deskskim::discovery::Admission;
++      const auto answer = admission().ask(host, fingerprint);
++      if (answer != Admission::Answer::Later)
++        ipcSendToClient("verifiedController", fingerprint + QLatin1Char(' ') + host);
++      if (answer != Admission::Answer::Yes) {
++        cleanupTimer();
++        cleanupStream();
++        sendConnectionFailedEvent("another paired controller answers at this address");
++        return;
++      }
++    }
++  }
+   setupConnection();
+ 
+   // reset clipboard state
+diff --git a/src/lib/deskflow/ClientApp.cpp b/src/lib/deskflow/ClientApp.cpp
+index 500c2ac..b25da3a 100644
+--- a/src/lib/deskflow/ClientApp.cpp
++++ b/src/lib/deskflow/ClientApp.cpp
+@@ -18,6 +18,7 @@
+ #include "deskflow/Computer.h"
+ #include "deskflow/DisplayException.h"
+ #include "deskflow/ipc/CoreIpc.h"
++#include "discovery/controller_address.h"
+ #include "net/NetworkAddress.h"
+ #include "net/SocketException.h"
+ #include "net/SocketMultiplexer.h"
+@@ -51,16 +52,9 @@ ClientApp::ClientApp(IEventQueue *events, const QString &processName) : App(even
+ void ClientApp::parseArgs()
+ {
+   // save server addresses (comma-separated list supported)
+-  if (const auto addressList = Settings::value(Settings::Client::RemoteHost).toString(); !addressList.isEmpty()) {
++  if (const auto addresses = deskskim::discovery::serverAddresses(); !addresses.isEmpty()) {
+     const int port = Settings::value(Settings::Core::Port).toInt();
+-    const QStringList addresses = addressList.split(',', Qt::SkipEmptyParts);
+-
+-    for (const QString &addr : addresses) {
+-      const QString trimmedAddr = addr.trimmed();
+-      if (trimmedAddr.isEmpty()) {
+-        continue;
+-      }
+-
++    for (const QString &trimmedAddr : addresses) {
+       try {
+         NetworkAddress netAddr(trimmedAddr.toStdString(), port);
+         netAddr.resolve();
+diff --git a/src/lib/deskflow/ServerApp.cpp b/src/lib/deskflow/ServerApp.cpp
+index 51d5a67..ce1a540 100644
+--- a/src/lib/deskflow/ServerApp.cpp
++++ b/src/lib/deskflow/ServerApp.cpp
+@@ -23,6 +23,7 @@
+ #include "net/SocketException.h"
+ #include "net/SocketMultiplexer.h"
+ #include "net/TCPSocketFactory.h"
++#include "peer_protocol.h"
+ #include "server/ClientListener.h"
+ #include "server/ClientProxy.h"
+ #include "server/Config.h"
+@@ -312,6 +313,7 @@ void ServerApp::closeClientListener(ClientListener *listen)
+ void ServerApp::stopServer()
+ {
+   using enum ServerState;
++  m_discovery.reset();
+   if (m_serverState == Started) {
+     closeServer(m_server);
+     closeClientListener(m_listener);
+@@ -459,6 +461,23 @@ deskflow::Computer *ServerApp::openServerComputer()
+   return computer;
+ }
+ 
++// Lets computers in the same network find this one. Sharing does not depend on it.
++void ServerApp::answerDiscovery()
++{
++  // Without a certificate there is nothing that a client could recognise this computer by.
++  if (!Settings::value(Settings::Security::TlsEnabled).toBool())
++    return;
++  const auto certificate = Settings::value(Settings::Security::Certificate).toString();
++  m_discovery = std::make_unique<deskskim::discovery::Responder>(deskskim::discovery::Responder::Profile{
++      Settings::value(Settings::Core::ComputerName).toString(), deskskim::peer::systemName(),
++      deskskim::discovery::certificateIdentity(certificate),
++      static_cast<quint16>(Settings::value(Settings::Core::Port).toInt()),
++      QHostAddress(Settings::value(Settings::Core::Interface).toString())
++  });
++  if (const auto error = m_discovery->error(); !error.isEmpty())
++    LOG_WARN("other computers cannot find this one on the network: %s", qPrintable(error));
++}
++
+ bool ServerApp::startServer()
+ {
+   using enum ServerState;
+@@ -491,6 +510,7 @@ bool ServerApp::startServer()
+     LOG_DEBUG("started server, waiting for clients");
+     ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+     m_serverState = Started;
++    answerDiscovery();
+     return true;
+   } catch (SocketAddressInUseException &e) {
+     LOG_CRIT("cannot listen for clients: %s", e.what());
+diff --git a/src/lib/deskflow/ServerApp.h b/src/lib/deskflow/ServerApp.h
+index 58f4d1c..f2f792d 100644
+--- a/src/lib/deskflow/ServerApp.h
++++ b/src/lib/deskflow/ServerApp.h
+@@ -12,6 +12,7 @@
+ #include "arch/IArchMultithread.h"
+ #include "common/LayoutTrial.h"
+ #include "deskflow/App.h"
++#include "discovery/responder.h"
+ #include "net/NetworkAddress.h"
+ #include "server/Config.h"
+ 
+@@ -68,6 +69,7 @@ public:
+   // Regular functions
+   //
+ 
++  void answerDiscovery();
+   void requestLayoutTrial(const QString &action);
+   void requestWorkbenchAction(const QString &action);
+   void reloadConfig();
+@@ -121,6 +123,8 @@ private:
+   deskflow::Computer *m_serverComputer = nullptr;
+   PrimaryClient *m_primaryClient = nullptr;
+   ClientListener *m_listener = nullptr;
++  // Exists while clients can connect.
++  std::unique_ptr<deskskim::discovery::Responder> m_discovery;
+   QString m_microphoneSource = qEnvironmentVariable("DESKSKIM_AUDIO_INPUT");
+   EventQueueTimer *m_timer = nullptr;
+   NetworkAddress *m_deskflowAddress = nullptr;
+diff --git a/src/lib/gui/MainWindow.cpp b/src/lib/gui/MainWindow.cpp
+index 93b04d1..38abe7b 100644
+--- a/src/lib/gui/MainWindow.cpp
++++ b/src/lib/gui/MainWindow.cpp
+@@ -1049,6 +1049,10 @@ void MainWindow::confirmPeer(const QString &fingerprint, bool reviewed)
+     return;
+   }
+ 
++  // An address found on the network belongs to somebody else. Nobody asked to pair with them.
++  if (isClient && m_product && m_product->refuseFoundController())
++    return;
++
+   // Anyone on the network can reach the port. Ask only when the user is adding
+   // a device; otherwise leave a notice on the devices page.
+   // One code at a time, so a second device cannot cover the one being compared.
+@@ -1089,6 +1093,7 @@ void MainWindow::confirmPeer(const QString &fingerprint, bool reviewed)
+       auto names = Settings::value("deskskimProduct/pairedHosts").toMap();
+       names.insert(sha256Text, Settings::value(Settings::Client::RemoteHost));
+       Settings::setValue("deskskimProduct/pairedHosts", names);
++      if (m_product) m_product->choseController(sha256Text);
+       m_checkedServers.removeAll(sha256Text);
+       m_coreProcess.start();
+     } else {
+diff --git a/src/lib/gui/core/CoreProcess.cpp b/src/lib/gui/core/CoreProcess.cpp
+index fe0cf14..af3093b 100644
+--- a/src/lib/gui/core/CoreProcess.cpp
++++ b/src/lib/gui/core/CoreProcess.cpp
+@@ -794,6 +794,11 @@ void CoreProcess::onCoreIpcMessageReceived(const QString &command, const QString
+   } else if (command == "verifiedDevice") {
+     if (args.size() > 65 && args.size() <= 320 && args.at(64) == u' ')
+       Q_EMIT verifiedDevice(args.left(64), args.mid(65));
++  } else if (command == "tryingController") {
++    m_triedController = args;
++  } else if (command == "verifiedController") {
++    if (m_mode == Settings::CoreMode::Client && isStarted() && args.size() > 65 && args.at(64) == u' ')
++      Q_EMIT verifiedController(args.left(64), args.mid(65));
+   } else if (command == "peerFingerprint") {
+     Q_EMIT peerFingerprint(args);
+   } else if (command == "missingKeyboardLayouts") {
+diff --git a/src/lib/gui/core/CoreProcess.h b/src/lib/gui/core/CoreProcess.h
+index fb96df5..8f0b9e1 100644
+--- a/src/lib/gui/core/CoreProcess.h
++++ b/src/lib/gui/core/CoreProcess.h
+@@ -76,6 +76,11 @@ public:
+   {
+     return m_processState;
+   }
++  // The host that the core of a controlled computer is connecting to, one of those in its settings.
++  const QString &triedController() const
++  {
++    return m_triedController;
++  }
+   ConnectionState connectionState() const
+   {
+     return m_connectionState;
+@@ -109,6 +114,8 @@ Q_SIGNALS:
+   void focusChanged(const QString &previous, const QString &next);
+   void verifiedDevice(const QString &id, const QString &name);
+   void peerFingerprint(const QString &fingerprint);
++  // The paired controller with this certificate was reached at this address. It may still refuse the session.
++  void verifiedController(const QString &fingerprint, const QString &address);
+   void missingKeyboardLayouts(const QString &layouts);
+ 
+ private Q_SLOTS:
+@@ -143,6 +150,7 @@ private:
+   Settings::CoreMode m_mode = Settings::CoreMode::None;
+   QMutex m_processMutex;
+   QString m_secureSocketVersion;
++  QString m_triedController;
+   std::optional<ProcessMode> m_lastProcessMode = std::nullopt;
+   QTimer m_retryTimer;
+   deskflow::gui::ipc::CoreIpcClient *m_coreIpcClient = nullptr;

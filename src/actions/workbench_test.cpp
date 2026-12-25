@@ -16,8 +16,9 @@ private Q_SLOTS:
     WorkbenchState state;
     const QJsonArray rows{
         QJsonObject{{"name", "primary"}, {"primary", true}, {"input", true}},
-        QJsonObject{{"name", "MacBook"}, {"input", true}, {"clipboard", false}, {"microphone", true}},
-        QJsonObject{{"name", "Omarchy"}, {"input", true}, {"clipboard", true}, {"microphone", false}}};
+        QJsonObject{{"name", "MacBook"}, {"input", true}, {"clipboard", false}, {"microphone", true},
+                    {"sharesSound", true}, {"playingSound", true}},
+        QJsonObject{{"name", "Omarchy"}, {"input", true}, {"clipboard", true}, {"microphone", false}, {"sharesSound", true}}};
     QVERIFY(state.update({{"version", 1}, {"devices", rows}, {"focus", "primary"}}));
     QVERIFY(state.select("Omarchy"));
     QVERIFY(state.update({{"version", 1}, {"devices", rows}, {"focus", "MacBook"}, {"microphoneMode", "follow"}}));
@@ -26,6 +27,9 @@ private Q_SLOTS:
     QVERIFY(state.devices()[1].input);
     QVERIFY(!state.devices()[1].clipboard);
     QVERIFY(state.devices()[1].microphone);
+    QVERIFY(state.devices()[1].sharesSound && state.devices()[1].playingSound);
+    QVERIFY(state.devices()[2].sharesSound && !state.devices()[2].playingSound);
+    QVERIFY(!state.devices()[0].sharesSound);
     QVERIFY(state.devices()[2].input);
     QVERIFY(!state.devices()[2].microphone);
   }

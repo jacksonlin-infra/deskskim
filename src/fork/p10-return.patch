@@ -1,0 +1,439 @@
+diff --git a/src/lib/client/CMakeLists.txt b/src/lib/client/CMakeLists.txt
+index a6d7210..53f8167 100644
+--- a/src/lib/client/CMakeLists.txt
++++ b/src/lib/client/CMakeLists.txt
+@@ -14,4 +14,4 @@ add_library(client STATIC
+   ServerProxy1_8.h
+ )
+ 
+-target_link_libraries(client PUBLIC common PRIVATE deskskim-native-clipboard deskskim-audio-route deskskim-actions)
++target_link_libraries(client PUBLIC common PRIVATE deskskim-native-clipboard deskskim-audio-route deskskim-audio-return deskskim-actions)
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+index b453f88..b03fbd1 100644
+--- a/src/lib/client/Client.cpp
++++ b/src/lib/client/Client.cpp
+@@ -13,6 +13,8 @@
+ #include "desktopclipboard.h"
+ #include "desktopcapture.h"
+ #include "helper.h"
++#include "return_helper.h"
++#include "return_state.h"
+ #include "lock_client.h"
+ #include "net/KeyAction.h"
+ 
+@@ -653,6 +655,17 @@ void Client::openExtension()
+                          Settings::value(Settings::Security::Certificate).toString(), input->verifiedPeer().data,
+                          input->inputAssociationToken());
+   }
++#endif
++#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
++  const bool returnAudio = qEnvironmentVariableIsSet(deskskim::returnAudioVariable) ?
++                               qEnvironmentVariableIntValue(deskskim::returnAudioVariable) == 1 :
++                               Settings::value(deskskim::kReturnAudio).toBool();
++  if (returnAudio && input->verifiedPeer().isValid()) {
++    m_returnHelper = std::make_unique<deskskim::ReturnHelper>();
++    m_returnHelper->start(QString::fromStdString(m_serverAddress.getHostname()), m_serverAddress.getPort(),
++                          Settings::value(Settings::Security::Certificate).toString(), input->verifiedPeer().data,
++                          input->inputAssociationToken(), deskskim::returnStatePath(Settings::settingsFile()));
++  }
+ #endif
+   using enum EventTypes;
+   try {
+@@ -911,6 +924,7 @@ void Client::cleanupTimer()
+ void Client::cleanupStream()
+ {
+   m_audioHelper.reset();
++  m_returnHelper.reset();
+   m_peer.reset();
+   m_orderedVoice = false;
+   m_serverSupportsOrderedVoice = false;
+diff --git a/src/lib/client/Client.h b/src/lib/client/Client.h
+index e5ac7bb..07a7adf 100644
+--- a/src/lib/client/Client.h
++++ b/src/lib/client/Client.h
+@@ -26,6 +26,7 @@ class ClipboardSocket;
+ class DesktopClipboard;
+ class DesktopCapture;
+ class AudioHelper;
++class ReturnHelper;
+ class LockClient;
+ }
+ 
+@@ -254,6 +255,7 @@ private:
+   QUuid m_lastCapture;
+   std::unique_ptr<deskskim::DesktopCapture> m_desktopCapture;
+   std::unique_ptr<deskskim::AudioHelper> m_audioHelper;
++  std::unique_ptr<deskskim::ReturnHelper> m_returnHelper;
+   std::unique_ptr<deskskim::PeerProcess> m_peer;
+   std::unique_ptr<deskskim::LockClient> m_lockClient;
+   std::unique_ptr<deskskim::ClipboardSocket> m_clipboardSocket;
+diff --git a/src/lib/server/CMakeLists.txt b/src/lib/server/CMakeLists.txt
+index fc4ae31..33186f7 100644
+--- a/src/lib/server/CMakeLists.txt
++++ b/src/lib/server/CMakeLists.txt
+@@ -42,7 +42,7 @@ add_library(server STATIC
+   Server.h
+ )
+ 
+-target_link_libraries(server PUBLIC common PRIVATE net deskskim-native-clipboard deskskim-audio-route deskskim-actions)
++target_link_libraries(server PUBLIC common PRIVATE net deskskim-native-clipboard deskskim-audio-route deskskim-audio-return deskskim-actions)
+ 
+ if(UNIX)
+   target_link_libraries(server PUBLIC app)
+diff --git a/src/lib/server/ClientListener.cpp b/src/lib/server/ClientListener.cpp
+index 8b69d14..2af6610 100644
+--- a/src/lib/server/ClientListener.cpp
++++ b/src/lib/server/ClientListener.cpp
+@@ -14,6 +14,7 @@
+ #include "desktopclipboard.h"
+ #include "desktopcapture.h"
+ #include "wire.h"
++#include "return_controller.h"
+ #include "net/LockAction.h"
+ #include "workbench.h"
+ #include "deskflow/ipc/CoreIpc.h"
+@@ -103,6 +104,15 @@ void ClientListener::setServer(Server *server, [[maybe_unused]] const QString &m
+     m_events->addHandler(EventTypes::Timer, m_audioTimer, [this](const auto &) { updateAudio(); });
+     LOG_INFO("DeskSkim audio source enabled (%s)", m_syntheticAudio ? "synthetic" : "WASAPI");
+   }
++  if (auto output = m_securityLevel == SecurityLevel::PlainText ? nullptr : deskskim::makeReturnOutput()) {
++    m_return = std::make_unique<deskskim::ReturnController>(std::move(output), [this](const auto &session, const auto &bytes) {
++      for (const auto &[socket, channel] : m_extensions) {
++        // Without these messages the device stops by itself, so a connection that does not move needs no queue.
++        if (channel.returnsAudio && channel.generation == session && socket->outputPending() < 64 * bytes.size())
++          socket->write(bytes.constData(), bytes.size());
++      }
++    });
++  }
+   if (m_server->clipboardExtensionRequested()) {
+     m_clipboardRelay = std::make_unique<deskskim::ClipboardRelay>();
+     m_desktopClipboard = std::make_unique<deskskim::DesktopClipboard>();
+@@ -172,6 +182,12 @@ void ClientListener::stop()
+     m_audioCapture.reset();
+ #endif
+   }
++  if (m_returnTimer) {
++    m_events->removeHandlers(m_returnTimer);
++    m_events->deleteTimer(m_returnTimer);
++    m_returnTimer = nullptr;
++  }
++  m_return.reset();
+   while (!m_extensions.empty())
+     closeExtension(m_extensions.begin()->first);
+ 
+@@ -316,6 +332,11 @@ void ClientListener::readExtension(SecureSocket *socket)
+       closeExtension(socket);
+     return;
+   }
++  if (channel.returnsAudio) {
++    if (!readReturn(socket))
++      closeExtension(socket);
++    return;
++  }
+   const auto size = socket->getSize();
+   if (channel.replied || size > ext::OfferSize || channel.deadline.hasExpired()) {
+     closeExtension(socket);
+@@ -332,6 +353,10 @@ void ClientListener::readExtension(SecureSocket *socket)
+ 
+   auto status = ext::Status::Invalid;
+   if (request.startsWith("DSKP") || request.startsWith("DSKF")) { acceptDesktop(socket,request,request.startsWith("DSKF")); return; }
++  if (request.startsWith(deskskim::returnChannelMagic)) {
++    acceptReturn(socket, request);
++    return;
++  }
+   if (request.startsWith(deskskim::lockChannelMagic)) {
+     const auto capabilities = ext::capabilities(request, true);
+     if (request[4] == ext::ProtocolMajor && request[5] == ext::ProtocolMinor &&
+@@ -459,6 +484,93 @@ bool ClientListener::readAudio(SecureSocket *socket)
+   return true;
+ }
+ 
++void ClientListener::acceptReturn(SecureSocket *socket, const QByteArray &request)
++{
++  namespace ext = deskflow::extension;
++  auto &channel = m_extensions.at(socket);
++  // Older versions answer Invalid to everything they do not know, so a device takes that for "too old".
++  auto status = ext::Status::Invalid;
++  if (request[4] == ext::ProtocolMajor && request[5] == ext::ProtocolMinor && ext::capabilities(request, true) == 0 &&
++      ext::payloadLimit(request, true) == 0) {
++    status = ext::Status::Incompatible;
++    if (m_return) {
++      channel.generation = m_server->claimReturn(socket->verifiedPeer().data, request.last(ext::TokenSize));
++      status = channel.generation.isNull() ? ext::Status::Unauthorized : ext::Status::Accepted;
++    }
++  }
++  channel.replied = channel.returnsAudio = true;
++  const auto response = ext::reply(status, channel.generation);
++  socket->write(response.constData(), response.size());
++  LOG_INFO("sound of a device %s", status == ext::Status::Accepted     ? "can be played here"
++                                   : status == ext::Status::Incompatible ? "refused, this system cannot play it"
++                                                                         : "refused");
++  if (status != ext::Status::Accepted)
++    return;
++  m_return->joined(channel.generation, std::chrono::steady_clock::now());
++  if (!m_returnTimer) {
++    m_returnTimer = m_events->newTimer(0.01, nullptr);
++    m_events->addHandler(EventTypes::Timer, m_returnTimer, [this](const auto &) { updateReturn(); });
++  }
++}
++
++bool ClientListener::readReturn(SecureSocket *socket)
++{
++  using namespace deskskim;
++  // Keyboard and mouse share this thread: take a little at a time and leave the rest for the next timer.
++  constexpr uint32_t atOnce = 8 * (returnPrefixBytes + returnFrameBytes);
++  constexpr uint32_t tooMuch = 400 * (returnPrefixBytes + returnFrameBytes);
++  const auto session = m_extensions.at(socket).generation;
++  const auto size = socket->getSize();
++  // Refused: the device closes the connection when it has the answer, or the deadline does.
++  if (session.isNull())
++    return size == 0;
++  if (!m_return || !m_server->hasInputGeneration(session) || size > tooMuch)
++    return false;
++  if (!size)
++    return true;
++  QByteArray bytes(std::min<uint32_t>(size, atOnce), Qt::Uninitialized);
++  bytes.truncate(socket->read(bytes.data(), bytes.size()));
++  const auto now = std::chrono::steady_clock::now();
++  m_return->focus(m_server->activeInputGeneration(), now);
++  return m_return->receive(session, bytes, now);
++}
++
++void ClientListener::focusChanged()
++{
++  if (m_returnTimer)
++    m_return->focus(m_server->activeInputGeneration(), std::chrono::steady_clock::now());
++}
++
++void ClientListener::updateReturn()
++{
++  m_return->focus(m_server->activeInputGeneration(), std::chrono::steady_clock::now());
++  for (auto next = m_extensions.begin(); next != m_extensions.end();) {
++    const auto current = next++;
++    if (current->second.returnsAudio && !readReturn(current->first))
++      closeExtension(current->first);
++  }
++
++  const auto heard = m_return->heard();
++  QString name;
++  if (!heard.isNull()) {
++    for (const auto &peer : m_server->lockTargets()) {
++      if (peer.inputSession == heard)
++        name = peer.name;
++    }
++  }
++  if (name != m_heard) {
++    const auto stats = m_return->stats();
++    LOG_DEBUG("playing the sound of \"%s\" (so far %llu gaps, %llu jumps, buffer %.0f ms)", qPrintable(name),
++              static_cast<unsigned long long>(stats.underruns), static_cast<unsigned long long>(stats.jumps), stats.targetMs);
++    m_heard = name;
++  }
++  if (m_return->idle()) {
++    m_events->removeHandlers(m_returnTimer);
++    m_events->deleteTimer(m_returnTimer);
++    m_returnTimer = nullptr;
++  }
++}
++
+ void ClientListener::setMicrophoneSource([[maybe_unused]] const QString &source)
+ {
+ #ifdef Q_OS_WIN
+@@ -640,9 +752,21 @@ void ClientListener::updateWorkbench()
+     case Mode::Off: mode = QStringLiteral("off"); break;
+     }
+   }
++  // The device that is heard here, and how the output is doing.
++  auto returnOutput = QStringLiteral("unavailable");
++  if (m_return) {
++    switch (m_return->output()) {
++    case ReturnOutput::State::Idle: returnOutput = QStringLiteral("idle"); break;
++    case ReturnOutput::State::Opening: returnOutput = QStringLiteral("opening"); break;
++    case ReturnOutput::State::Playing: returnOutput = QStringLiteral("playing"); break;
++    case ReturnOutput::State::NoDevice: returnOutput = QStringLiteral("no-device"); break;
++    case ReturnOutput::State::Unavailable: returnOutput = QStringLiteral("no-session"); break;
++    case ReturnOutput::State::Failed: returnOutput = QStringLiteral("failed"); break;
++    }
++  }
+   const QJsonObject snapshot{
+       {"version", 1}, {"devices", devices}, {"focus", m_server->activeScreenName()}, {"microphoneMode", mode},
+-      {"microphoneTarget", m_fixedAudioTargetName}
++      {"microphoneTarget", m_fixedAudioTargetName}, {"returnDevice", m_heard}, {"returnOutput", returnOutput}
+   };
+   const auto bytes = QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
+   if (bytes != m_lastWorkbenchSnapshot || m_workbenchRefresh.hasExpired()) {
+@@ -895,6 +1019,8 @@ void ClientListener::closeExtension(SecureSocket *socket)
+   m_events->removeHandlers(channel->second.timer);
+   m_events->deleteTimer(channel->second.timer);
+   if (channel->second.desktop && m_peer) m_peer->send({{"op","peerDown"},{"peer",deskskim::peer::generation(channel->second.generation)}});
++  if (channel->second.returnsAudio && m_return)
++    m_return->departed(channel->second.generation);
+   if (channel->second.clipboard)
+     m_clipboardRelay->departed(channel->second.generation);
+   const bool cancel = m_capture && m_captureTarget == channel->second.generation;
+diff --git a/src/lib/server/ClientListener.h b/src/lib/server/ClientListener.h
+index 7eacc6f..be7aaa7 100644
+--- a/src/lib/server/ClientListener.h
++++ b/src/lib/server/ClientListener.h
+@@ -32,6 +32,7 @@ class LockBatch;
+ enum class AudioStream;
+ class AudioSender;
+ class WinCapture;
++class ReturnController;
+ struct AudioRouteCommand;
+ class ClipboardRelay;
+ class ClipboardSocket;
+@@ -77,6 +78,8 @@ public:
+   void sendKeyAction(deskskim::KeyAction action, const QUuid &session);
+   void adjustMicrophone(InputFilter::MicrophoneAction::Mode mode, const QString &deviceName = {});
+   void setMicrophoneSource(const QString &source);
++  // The mouse went to another computer: the sound changes at once and not with the next timer.
++  void focusChanged();
+   void cancelCapture();
+   bool capturingArea() const { return m_capture != nullptr; }
+ 
+@@ -113,6 +116,9 @@ private:
+   void updateClipboard();
+   void updateAudio();
+   bool readAudio(SecureSocket *socket);
++  void acceptReturn(SecureSocket *socket, const QByteArray &request);
++  bool readReturn(SecureSocket *socket);
++  void updateReturn();
+   bool readLock(SecureSocket *socket);
+   void updateLock();
+   void publishLockResults(qint64 now);
+@@ -163,8 +169,13 @@ private:
+     int desktop = 0;
+     QByteArray peerBuffer;
+     quint32 keyCapabilities = 0;
++    bool returnsAudio = false;
+   };
+   std::map<SecureSocket *, Extension> m_extensions;
++  // Sound of the controlled computers, played here. Null when this system cannot play it.
++  std::unique_ptr<deskskim::ReturnController> m_return;
++  EventQueueTimer *m_returnTimer = nullptr; // only while a device could send
++  QString m_heard;
+   EventQueueTimer *m_lockTimer = nullptr;
+   std::unique_ptr<deskskim::LockBatch> m_lockBatch;
+   QDeadlineTimer m_localLockDue;
+diff --git a/src/lib/server/InputSessions.h b/src/lib/server/InputSessions.h
+index 9328679..898e2e8 100644
+--- a/src/lib/server/InputSessions.h
++++ b/src/lib/server/InputSessions.h
+@@ -20,7 +20,7 @@
+ 
+ namespace deskflow::server {
+ 
+-// A device opens six channels: clipboard, two for sound, lock and two for files.
++// A device opens up to seven channels: clipboard, two for the microphone, lock, two for files and its own sound.
+ // The limit is for each device, so that none of them can take the places of the others.
+ inline constexpr int maximumDeviceChannels = 16;
+ 
+@@ -50,6 +50,7 @@ public:
+                                    deskskim::audioAssociation(deskskim::AudioStream::Media, associationToken),
+                                    deskskim::lockAssociation(associationToken),
+                                    deskskim::peer::credential(associationToken,false), deskskim::peer::credential(associationToken,true),
++                                   deskskim::returnAssociation(associationToken),
+                                    QDeadlineTimer(45000)});
+     return true;
+   }
+@@ -65,6 +66,11 @@ public:
+                                                                               &Session::audioMedia);
+   }
+ 
++  QUuid claimReturn(const QByteArray &fingerprint, const QByteArray &token)
++  {
++    return claim(fingerprint, token, &Session::audioReturn);
++  }
++
+   QUuid claimDesktop(const QByteArray &fingerprint, const QByteArray &token, bool data)
+   { return claim(fingerprint,token,data ? &Session::peerData : &Session::peerControl); }
+ 
+@@ -124,6 +130,7 @@ private:
+     QByteArray audioMedia;
+     QByteArray lock;
+     QByteArray peerControl, peerData;
++    QByteArray audioReturn;
+     QDeadlineTimer expires;
+   };
+ 
+diff --git a/src/lib/server/Server.cpp b/src/lib/server/Server.cpp
+index 6fd6e80..f06857e 100644
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -678,6 +678,8 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
+     // cut over
+     const auto previousScreen = QString::fromStdString(getName(m_active));
+     m_active = dst;
++    if (m_clientListener)
++      m_clientListener->focusChanged();
+     activatePointerSpeed();
+     const QJsonArray transition{previousScreen, QString::fromStdString(getName(dst))};
+     ipcSendToClient("focusChanged", QString::fromLatin1(QJsonDocument(transition).toJson(QJsonDocument::Compact).toBase64()));
+@@ -2415,6 +2417,8 @@ void Server::forceLeaveClient(const BaseClientProxy *client)
+ 
+     dispatchKeyActions(m_keyActions.focusChanged(keyActionTarget(m_primaryClient)));
+     m_active = m_primaryClient;
++    if (m_clientListener)
++      m_clientListener->focusChanged();
+     activatePointerSpeed();
+ 
+     // enter new computer (unless we already have because of the
+diff --git a/src/lib/server/Server.h b/src/lib/server/Server.h
+index 01d7e11..68d4801 100644
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -171,6 +171,10 @@ public:
+   {
+     return m_inputSessions.claimAudio(fingerprint, token, stream);
+   }
++  QUuid claimReturn(const QByteArray &fingerprint, const QByteArray &token)
++  {
++    return m_inputSessions.claimReturn(fingerprint, token);
++  }
+   QUuid claimDesktop(const QByteArray &fp,const QByteArray &token,bool data) { return m_inputSessions.claimDesktop(fp,token,data); }
+   QUuid claimLock(const QByteArray &fingerprint, const QByteArray &token)
+   {
+diff --git a/src/unittests/server/InputSessionTests.cpp b/src/unittests/server/InputSessionTests.cpp
+index da7284d..4b203ec 100644
+--- a/src/unittests/server/InputSessionTests.cpp
++++ b/src/unittests/server/InputSessionTests.cpp
+@@ -123,6 +123,39 @@ private Q_SLOTS:
+     QVERIFY(open(QByteArray(32, 'B')));
+   }
+ 
++  void returnCredentialHasOnePurposeAndOneInputSession()
++  {
++    using deskskim::AudioStream;
++    deskflow::server::InputSessions sessions;
++    const int connection = 0;
++    const QByteArray fingerprint(32, 'F');
++    const QByteArray input(32, 'I');
++    const auto credential = deskskim::returnAssociation(input);
++    QVERIFY(deskskim::returnAssociation(QByteArray(31, 'I')).isEmpty());
++    // Nobody is paired yet.
++    QVERIFY(sessions.claimReturn(fingerprint, credential).isNull());
++    QVERIFY(sessions.admit(&connection, fingerprint, input));
++    const auto generation = sessions.generation(&connection);
++    // Another paired device, and the credentials of the other channels.
++    QVERIFY(sessions.claimReturn(QByteArray(32, 'G'), credential).isNull());
++    for (const auto &other : {input, deskskim::audioAssociation(AudioStream::Control, input),
++                              deskskim::audioAssociation(AudioStream::Media, input), deskskim::lockAssociation(input)})
++      QVERIFY(sessions.claimReturn(fingerprint, other).isNull());
++    QVERIFY(sessions.claimAudio(fingerprint, credential, AudioStream::Control).isNull());
++    QVERIFY(sessions.claimAudio(fingerprint, credential, AudioStream::Media).isNull());
++    QVERIFY(sessions.claimExtension(fingerprint, credential).isNull());
++    QCOMPARE(sessions.claimReturn(fingerprint, credential), generation);
++    QVERIFY(sessions.claimReturn(fingerprint, credential).isNull());
++    // The microphone is not affected.
++    QCOMPARE(sessions.claimAudio(fingerprint, deskskim::audioAssociation(AudioStream::Control, input), AudioStream::Control),
++             generation);
++
++    sessions.remove(&connection);
++    QVERIFY(sessions.claimReturn(fingerprint, credential).isNull());
++    QVERIFY(sessions.admit(&connection, fingerprint, QByteArray(32, 'N')));
++    QVERIFY(sessions.claimReturn(fingerprint, credential).isNull());
++  }
++
+   void separatePeersStayActive()
+   {
+     deskflow::server::InputSessions sessions;

@@ -20,4 +20,14 @@ inline QByteArrayView audioStreamMagic(AudioStream stream)
   return stream == AudioStream::Media ? "DSAM" : "DSAC";
 }
 
+// The other direction, from a controlled computer to the controller, has a connection and a credential of its own.
+inline constexpr char returnChannelMagic[] = "DSAR";
+
+inline QByteArray returnAssociation(QByteArrayView inputAssociation)
+{
+  if (inputAssociation.size() != 32)
+    return {};
+  return QMessageAuthenticationCode::hash("DeskSkim audio return v1", inputAssociation, QCryptographicHash::Sha256);
+}
+
 }

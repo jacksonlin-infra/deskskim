@@ -217,7 +217,7 @@ diff --git a/src/lib/common/UrlConstants.h b/src/lib/common/UrlConstants.h
 diff --git a/docs/HelpMain.md b/docs/HelpMain.md
 --- a/docs/HelpMain.md
 +++ b/docs/HelpMain.md
-@@ -1,24 +1,49 @@
+@@ -1,24 +1,129 @@
 -Welcome to the Deskflow Help!
 +# DeskSkim
  
@@ -237,11 +237,49 @@ diff --git a/docs/HelpMain.md b/docs/HelpMain.md
  
 -* View the [Wiki](https://github.com/deskflow/deskflow/wiki) Online resource
 +1. 在插着键盘和鼠标的电脑上选「这台电脑」，它就是主控。其他电脑选「另一台电脑」，它们是被控。
-+2. 在主控的「设备」页点「添加设备」，记下显示的地址。
-+3. 在被控电脑的「连接」页填入这个地址，点「连接」。
-+4. 两台电脑显示相同的配对码时，再点允许。
++2. 在主控上点「开始共享」。
++3. 在被控电脑的「连接」页，点列表里主控旁边的「连接」。列表里没有时，填主控「添加设备」里显示的地址。
++4. 两台电脑显示相同的配对码时，再点允许。列表里的名字不能证明身份，一定要核对。
 +5. 在主控的「设备」页把屏幕拖到和桌上一样的位置。鼠标从相邻的边穿过去。
  
++已配对的主控换了地址，只要没有手动断开，被控电脑会在局域网里找到它，自己重新连接。
++
++主控的「设备」页顶部会出现提示，点「核对配对码…」就能看到配对码。没有这个提示，说明它已经允许过这台设备，配对码在主控的「设置 → 高级 → 已配对的设备」里。
++
++### 点亮全部屏幕
++
++在主控的「快捷操作」里设一个快捷键，主控自己和连着的设备一起亮屏。
++
++- 锁着的不会解锁，睡眠的叫不醒。
++- 主控自己的屏幕不需要别的设置。要点亮其他设备，主控和那台设备都要打开扩展功能：在「设置 → 权限」里第一次允许截图、接收文件这类功能时会一起打开，重新连接后生效。Omarchy 和被控的 Mac 一开始就是打开的。
++- 0.2.1 及更早版本的设备和 Ubuntu 的屏幕点不亮。Mac 的屏幕已经熄灭时能不能点亮，还没有测试过。
++
++### 在主控听被控电脑的声音
++
++鼠标移到哪台电脑，就在主控上听到哪台的声音，那台电脑自己的扬声器不响。鼠标离开后恢复原样。主控「设备」页的卡片上，喇叭图标表示那台电脑开了这项功能，绿色带声波的是正在播放的那台。
++
++1. 打开主控的「设置 → 声音」。「被控电脑的声音」旁边有「允许播放」时，点一下。主控窗口底部出现「现在重连」时点它，还没开始共享就点「开始共享」。
++2. 在被控电脑的「设置 → 声音」打开「在主控播放这台电脑的声音」。Mac 询问是否允许录制系统音频时，请点允许。
++3. 被控电脑窗口底部出现「现在重连」时点它，还没连接就点「连接」。两台电脑各自应用自己的改动，只点一边不够。以后每次连接都会自动用上。
++
++需要知道的几点：
++
++- 主控要用 Windows。被控电脑可以是 macOS 14.2 以上、Ubuntu 或 Omarchy，被控的 Windows 还不支持。
++- 看视频时，声音可能比画面略晚，口型不一定对得上。
++- 主控外放开会时可能有回声，建议戴耳机。
++- Mac 更新 DeskSkim 后可能要重新授权。显示没有权限时，先在「系统设置 → 隐私与安全性 → 录屏与系统录音」里允许 DeskSkim，再回来把开关关掉重新打开。
++- 在 Mac 上收回授权后，DeskSkim 认不出来：两边都没有声音，却仍然显示正在把声音送到主控。重新允许，再把开关关掉重新打开。
++- Linux 需要 PipeWire 和 WirePlumber。播放时，系统的声音设置里会出现名为 DeskSkim 的输出，这是正常的。自己指定了输出设备的程序，声音不会送到主控。
++
++### 和手机互传文件
++
++1. 手机和电脑连同一个局域网。在「文件」页的「手机」卡片上点「显示二维码」，用手机的相机扫码，在浏览器里打开。
++2. 发给电脑：在手机网页上点「选择照片或文件」，文件默认保存到电脑的「下载 / DeskSkim」，可以在「设置 → 权限」里更改。手机连上后，二维码窗口里写着现在保存到哪里。
++3. 发给手机：在二维码窗口点「选择文件」，再到手机上下载。单个文件最大 1 GB。
++4. 传完点「断开」。关掉手机上的网页、电脑锁屏，或 10 分钟没有传输，会自动断开。电脑上显示「手机不在网页上」时，切回网页就能接着用。
++
++传输默认不加密，请只在信得过的网络里使用。加密能防什么、不能防什么，见[安全问题](Security.md)。
++
 -### Chat with us
 -* Main discussion on Matrix: [`#deskflow:matrix.org`](https://matrix.to/#/#deskflow:matrix.org) ([Matrix clients](https://matrix.org/ecosystem/clients/))
 -* Discussion also happens on IRC: `#deskflow` or `#deskflow-dev` on [Libera Chat](https://libera.chat/)
@@ -252,8 +290,10 @@ diff --git a/docs/HelpMain.md b/docs/HelpMain.md
 -[Raising Issues]:Issues.md
 -[Security Policy]:Security.md
 +- **连不上**：两台电脑要在同一个局域网，端口要一致，防火墙要允许 DeskSkim。
++- **列表里没有主控**：主控要正在共享，并且在同一个局域网。主控的防火墙要放行 UDP 24881：Windows 把当前网络当作「公用网络」时会拦住，信得过这个网络就改成「专用网络」；Ubuntu 启用了 ufw 时运行 `sudo ufw allow 24881`。0.2.1 及更早版本的主控不会出现，请填地址。
++- **手机打不开网页**：手机要连同一个 Wi-Fi，并关掉 VPN。再点二维码窗口里的「手机打不开？」，照里面的说明做。
 +- **macOS 上不能控制**：在「系统设置 → 隐私与安全性 → 辅助功能」中允许 DeskSkim。更新后仍提示没有权限时，先移除旧的 DeskSkim，再重新添加。
-+- **图片、截图、文件或麦克风不可用**：在「设置 → 权限」和「设置 → 麦克风」中打开。两台电脑各自设置。
++- **图片、截图、文件或麦克风不可用**：在「设置 → 权限」和「设置 → 声音」中打开。两台电脑各自设置。
 +- **提示需要重连**：新设置会在重连后生效，点「现在重连」。
  
 +### 更多
@@ -267,16 +307,56 @@ diff --git a/docs/HelpMain.md b/docs/HelpMain.md
 +### Getting started
 +
 +1. On the computer with the keyboard and mouse, choose “This computer”. It becomes the controller. On the others, choose “Another computer”.
-+2. On the controller, open Devices, click “Add device” and note the address.
-+3. On the other computer, open Connection, enter that address and click “Connect”.
-+4. Allow the connection only if both computers show the same pairing code.
++2. On the controller, click “Start sharing”.
++3. On the other computer, open Connect and click “Connect” next to the controller in the list. If it is not there, enter the address shown under “Add device” on the controller.
++4. Allow the connection only if both computers show the same pairing code. A name in the list proves nothing, so always compare.
 +5. On the controller, drag the screens to match your desk. The pointer crosses where two screens touch.
++
++If a paired controller gets a new address and you have not disconnected, the controlled computer finds it on the local network and reconnects by itself.
++
++On the controller, click “Compare pairing code…” in the notice at the top of the Devices page to see the code. If there is no notice, the controller already allows this device, and its code is on the controller under Settings → Advanced → Paired devices.
++
++### Turn on all screens
++
++Choose a shortcut under Shortcuts on the controller. It turns on the controller's screen and those of the connected devices.
++
++- Locked computers stay locked, and computers that are asleep do not wake up.
++- The controller's own screen needs nothing else. To reach other devices, both the controller and the device need extended features. They turn on when you first allow something like screenshots or receiving files under Settings → Permissions, and work after you reconnect. Omarchy and a controlled Mac have them from the start.
++- It cannot turn on the screen of a device with 0.2.1 or earlier, or of a computer with Ubuntu. It has not been tested yet with a Mac whose display was off.
++
++### Hear controlled computers on the controller
++
++While the pointer is on a controlled computer, its sound plays on the controller and its own speakers stay silent. When the pointer leaves, its speakers work as before. On the controller's Devices page, a speaker icon marks the computers that have this turned on. It is green with sound waves on the one that is playing.
++
++1. On the controller, open Settings → Sound. If there is an “Allow” button next to “Sound of controlled computers”, click it. If “Reconnect now” appears at the bottom of that window, click it. If sharing has not started yet, click “Start sharing”.
++2. On the controlled computer, turn on “Play this computer's sound on the controller” under Settings → Sound. If macOS asks whether DeskSkim may record your system audio, allow it.
++3. If “Reconnect now” appears at the bottom of the window on the controlled computer, click it. If it is not connected yet, click “Connect”. Each computer applies its own change, so doing this on only one of them is not enough. From then on it works with every connection.
++
++What to know:
++
++- The controller must run Windows. The controlled computer can run macOS 14.2 or later, Ubuntu or Omarchy. Controlled Windows computers are not supported yet.
++- In videos the sound can be slightly late, so lips may not match.
++- In meetings, others may hear an echo if the controller plays through speakers. Use headphones.
++- After an update of DeskSkim, a Mac may need permission again. If it reports no permission, allow DeskSkim in System Settings → Privacy & Security → Screen & System Audio Recording, then come back and turn the switch off and on again.
++- DeskSkim cannot tell when you withdraw the permission on a Mac. Both computers are silent, but it still says that it is sending the sound. Allow it again, then turn the switch off and on again.
++- Linux needs PipeWire and WirePlumber. During playback the system's sound settings show an output called DeskSkim, which is normal. Programs that use an output device of their own choice are not heard on the controller.
++
++### Exchange files with a phone
++
++1. Connect the phone to the same local network. On the Files page, click “Show QR code” on the Phone card, scan it with the phone's camera and open the page in the browser.
++2. To send files to the computer, tap “Choose photos or files” on the phone's page. They are saved to Downloads / DeskSkim on the computer by default. You can change the folder under Settings → Permissions. Once the phone is connected, the QR code window shows the current folder.
++3. To send files to the phone, click “Choose files” in the QR code window, then download them on the phone. A file can be up to 1 GB.
++4. Click “Disconnect” when you are done. It also disconnects when the page on the phone is closed, when the computer locks, or after 10 minutes without a transfer. If the computer shows “The phone left the page”, go back to the page to continue.
++
++Transfers are not encrypted by default, so use this only on a network you trust. See [Security](Security.md) for what encryption does and does not protect against.
 +
 +### Common questions
 +
 +- **Cannot connect**: both computers need the same local network and the same port, and the firewall must allow DeskSkim.
++- **The controller is not in the list**: it must be sharing and on the same local network. Its firewall must allow UDP 24881. Windows blocks it when it treats the current network as public, so change the network to private if you trust it. On Ubuntu with ufw, run `sudo ufw allow 24881`. Controllers with 0.2.1 or earlier are not listed, so enter the address.
++- **The phone cannot open the page**: connect it to the same Wi-Fi and turn off its VPN. Then click “Phone cannot open it?” in the QR code window and follow the advice.
 +- **No control on macOS**: allow DeskSkim in System Settings → Privacy & Security → Accessibility. If it still reports missing access after an update, remove the old entry and add DeskSkim again.
-+- **Images, screenshots, files or the microphone are unavailable**: turn them on under Settings → Permissions and Settings → Microphone. Each computer has its own settings.
++- **Images, screenshots, files or the microphone are unavailable**: turn them on under Settings → Permissions and Settings → Sound. Each computer has its own settings.
 +- **A reconnect is needed**: new settings take effect after you click “Reconnect now”.
 +
 +### More
@@ -333,7 +413,7 @@ diff --git a/docs/Issues.md b/docs/Issues.md
 diff --git a/docs/Security.md b/docs/Security.md
 --- a/docs/Security.md
 +++ b/docs/Security.md
-@@ -1,22 +1,5 @@
+@@ -1,22 +1,21 @@
 -# Security Policy
 +# 安全问题 · Security
  
@@ -359,6 +439,22 @@ diff --git a/docs/Security.md b/docs/Security.md
 -and proof of concept together, so a fixed build is always available at the point the
 -details go public. You will be credited in the advisory unless you ask otherwise.
 +Please do not describe vulnerabilities in public issues. Use GitHub's [private report form](https://github.com/jacksonlin-infra/deskskim/security/advisories/new) and include steps to reproduce if you can.
++
++## 自动找到主控 · Finding controllers
++
++主控共享时，会把电脑名、系统和端口告诉同一个局域网里来询问的电脑，不加密。列表里的名字不能证明身份，第一次连接一定要核对配对码。自动找到的新地址，只有证书和配对时一样才会使用。
++
++While it is sharing, a controller tells computers on the same local network its name, system and port when they ask. This is not encrypted. A name in the list proves nothing, so always compare the pairing code on the first connection. An address that was found by itself is used only if the certificate there is the one it was paired with.
++
++## 和手机互传文件 · Files and phones
++
++传输默认不加密，同一个 Wi-Fi 里的人可能看到文件内容，请只在信得过的网络里使用。
++
++在「设置 → 权限」里打开「加密手机传输」，可以防止别人旁听。证书由这台电脑自己生成，手机没法核对它，所以浏览器可能会先提示连接不安全。也因为这样，加密防不了有人主动冒充这台电脑，打开后也请只在信得过的网络里使用。
++
++Transfers are not encrypted by default. People on the same Wi-Fi may be able to see the files, so use this only on a network you trust.
++
++“Encrypt phone transfers” under Settings → Permissions stops others from reading along. This computer makes its own certificate and the phone cannot check it, so the browser may first warn that the connection is not private. For the same reason, encryption does not stop someone who actively pretends to be this computer. Use it only on a network you trust.
 diff --git a/docs/Readme.md b/docs/Readme.md
 --- a/docs/Readme.md
 +++ b/docs/Readme.md

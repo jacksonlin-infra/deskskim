@@ -31,7 +31,7 @@ prefix=$stage/opt/deskskim
 mkdir -p "$stage"/{DEBIAN,usr/bin,usr/share/applications} "$work/debian" "$prefix/lib"
 cmake --install "$build" --strip --prefix "$prefix"
 
-bins=("$prefix"/bin/{deskskim,deskskim-core,deskskim-clipboard,deskskim-audio-receiver})
+bins=("$prefix"/bin/{deskskim,deskskim-core,deskskim-clipboard,deskskim-audio-receiver,deskskim-audio-sender,deskskim-phone})
 for program in "${bins[@]}"; do
   test -x "$program"
 done
@@ -122,14 +122,14 @@ dependencies=$(
 test -n "$dependencies"
 cat > "$stage/DEBIAN/control" <<EOF
 Package: deskskim
-Version: 0.2.1
+Version: 0.3.0
 Architecture: $arch
 Section: utils
 Priority: optional
 Maintainer: DeskSkim Developers
 Installed-Size: $(du -sk "$stage" | cut -f1)
-Depends: $dependencies, pipewire-bin, zip
-Recommends: xdg-desktop-portal
+Depends: $dependencies, libpipewire-0.3-0t64, pipewire-bin, zip
+Recommends: wireplumber, xdg-desktop-portal
 Description: Keyboard and mouse sharing utility
  Share a keyboard, mouse, and clipboard between trusted computers.
  Built for Ubuntu 24.04 with Wayland and X11 support.

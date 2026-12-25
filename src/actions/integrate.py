@@ -44,6 +44,19 @@ create_test(
 )
 target_sources(PeerFileTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../apps/deskskim-actions/peer_files.cpp")
 create_test(
+  NAME PeerWorkerTests
+  DEPENDS deskskim-actions
+  LIBS net
+  SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../apps/deskskim-actions/peer_worker_test.cpp"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+add_dependencies(PeerWorkerTests deskskim-clipboard)
+target_compile_definitions(PeerWorkerTests PRIVATE DESKSKIM_PEER_PROGRAM="$<TARGET_FILE:deskskim-clipboard>")
+if(APPLE)
+  get_filename_component(DESKSKIM_OPENSSL_LIBRARIES "${OPENSSL_CRYPTO_LIBRARY}" DIRECTORY)
+  target_compile_definitions(PeerWorkerTests PRIVATE DESKSKIM_OPENSSL_LIBRARIES="${DESKSKIM_OPENSSL_LIBRARIES}")
+endif()
+create_test(
   NAME KeyActionTests
   DEPENDS deskskim-actions
   SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../apps/deskskim-actions/key_actions_test.cpp"

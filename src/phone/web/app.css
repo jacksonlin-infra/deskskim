@@ -1,0 +1,118 @@
+/* Every color, size and distance is a variable here. The rules below only use the variables. */
+:root {
+  --ground: #ffffff; --panel: #ffffff; --line: #dfe8f6; --line-strong: #b4c5e0;
+  --ink: #14203a; --soft: #4c5d7d; --off: #8c9bb8;
+  --accent: #4636f0; --accent-ink: #ffffff; --accent-wash: #eaebff;
+  --live: #007a52; --live-fill: #10bf83; --warn-wash: #fff1d1; --bad: #c22f20;
+
+  --text-note: 13px; --text-small: 14px; --text-item: 15px; --text: 16px; --text-large: 17px;
+  --text-section: 20px; --text-title: 26px;
+  --bold: 600; --heavy: 650; --tight: 1.3; --normal: 1.5;
+
+  --s1: 7px; --s2: 8px; --s3: 10px; --s4: 12px; --s5: 14px; --s6: 16px; --s7: 20px; --s8: 24px; --s9: 32px;
+  --page: 520px; --touch: 44px; --bar: 56px; --button: 64px; --logo: 26px; --dot: 8px; --track: 6px; --number: 28px;
+  --arrow-width: 72px; --arrow-height: 88px; --arrow-right: 18px; --say-top: 20vh;
+  --hair: 1px; --focus: 2px; --round-small: 3px; --round-button: 7px; --round: 9px; --round-image: 10px;
+  --patience: 400ms;
+
+  --edge-left: max(var(--s6), env(safe-area-inset-left)); --edge-right: max(var(--s6), env(safe-area-inset-right));
+  --edge-bottom: env(safe-area-inset-bottom);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #171e25; --panel: #1f2830; --line: #303b45; --line-strong: #4a5864;
+    --ink: #e8edf1; --soft: #9fadb9; --off: #6b7985;
+    --accent: #9d94ff; --accent-ink: #14112f; --accent-wash: #2b2a4d;
+    --live: #4fd0a6; --live-fill: #4fd0a6; --warn-wash: #3a2d18; --bad: #ff8d7e;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { color-scheme: light dark; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { margin: 0; background: var(--ground); color: var(--ink);
+  font: var(--text)/var(--normal) -apple-system, "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", Roboto, sans-serif; }
+button { font: inherit; color: inherit; cursor: pointer; }
+:focus-visible { outline: var(--focus) solid var(--accent); outline-offset: var(--focus); }
+h1, h2, p, ol { margin: 0; }
+p { text-wrap: pretty; }
+.soft { color: var(--soft); }
+.num { font-variant-numeric: tabular-nums; }
+
+/* The page. A large phone held sideways does not stretch it. */
+.sheet, .sheet > main { display: flex; flex-direction: column; }
+.sheet { max-width: var(--page); min-height: 100vh; min-height: 100dvh; margin: 0 auto;
+  padding: env(safe-area-inset-top) var(--edge-right) 0 var(--edge-left); }
+.sheet > main { flex: 1; padding-bottom: calc(var(--s7) + var(--edge-bottom)); }
+
+.pill { display: inline-flex; flex: none; align-items: center; gap: var(--s1); font-size: var(--text-small); white-space: nowrap; }
+.pill::before { content: ""; width: var(--dot); height: var(--dot); border-radius: 50%; background: var(--off); }
+.pill.live::before { background: var(--live-fill); }
+.card { background: var(--panel); border: var(--hair) solid var(--line); border-radius: var(--round); }
+
+/* Which computer this is */
+.top { display: flex; flex: none; align-items: center; gap: var(--s3); min-height: var(--bar);
+  margin: 0 calc(-1 * var(--edge-right)) 0 calc(-1 * var(--edge-left)); padding: 0 var(--edge-right) 0 var(--edge-left);
+  border-bottom: var(--hair) solid var(--line); }
+.top img { flex: none; width: var(--logo); height: var(--logo); }
+.top strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--bold); }
+
+.block { margin-top: var(--s8); }
+.block + .block { margin-top: var(--s9); }
+.block > * + * { margin-top: var(--s4); }
+.block h2 { font-size: var(--text-section); line-height: var(--tight); font-weight: var(--heavy); }
+.block > .soft, .blank { font-size: var(--text-small); }
+
+/* The one large button of a page */
+.go { display: block; width: 100%; min-height: var(--bar); padding: 0 var(--s7); border: var(--hair) solid var(--accent);
+  border-radius: var(--round); background: var(--accent); color: var(--accent-ink); font-size: var(--text-large); font-weight: var(--bold); }
+.go:active { background: var(--accent-wash); color: var(--accent); }
+
+/* Buttons in a row */
+.do { flex: none; min-width: var(--button); min-height: var(--touch); padding: 0 var(--s5); border: var(--hair) solid var(--line-strong);
+  border-radius: var(--round-button); background: var(--panel); font-size: var(--text-item); }
+.do.get { border-color: var(--accent); color: var(--accent); font-weight: var(--bold); }
+.do:active { background: var(--accent-wash); }
+.do.wide { width: 100%; }
+#leave { margin-top: var(--s9); }
+
+/* One file. A long name loses its middle, so the extension stays visible. */
+.item { padding: var(--s4) var(--s4) var(--s4) var(--s5); }
+.item + .item { border-top: var(--hair) solid var(--line); }
+.item > .line { display: flex; align-items: center; gap: var(--s4); min-height: var(--touch); }
+.item > .line > div { flex: 1; min-width: 0; }
+.item .fname { font-weight: var(--bold); font-size: var(--text-item); }
+.fname { display: flex; min-width: 0; }
+.fname > span { white-space: pre; }
+.fname > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.fname > span:last-child { flex: none; }
+.item p { color: var(--soft); font-size: var(--text-note); }
+.item p.done, .look p.done { color: var(--live); }
+.item p.bad, .look p.bad { color: var(--bad); }
+.bar { height: var(--track); margin-top: var(--s2); border-radius: var(--round-small); background: var(--line); overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+.blank { padding: var(--s6) var(--s5); color: var(--soft); }
+
+/* Stays in sight while files are moving */
+.keep { position: sticky; bottom: 0; margin: 0 calc(-1 * var(--edge-right)) 0 calc(-1 * var(--edge-left));
+  padding: var(--s4) var(--edge-right) calc(var(--s4) + var(--edge-bottom)) var(--edge-left);
+  background: var(--warn-wash); border-top: var(--hair) solid var(--line); font-size: var(--text-small); }
+.sheet > main:has(~ .keep:not([hidden])) { padding-bottom: var(--s8); }
+
+/* A page that only says something */
+.say { padding-top: var(--say-top); }
+.say h1 { font-size: var(--text-title); line-height: var(--tight); font-weight: var(--heavy); }
+.say p { margin-top: var(--s4); }
+.say .go { margin-top: var(--s8); }
+.say.waiting { animation: appear 0s var(--patience) both; }
+@keyframes appear { from { visibility: hidden; } }
+.corner { position: absolute; top: calc(var(--s4) + env(safe-area-inset-top)); right: var(--arrow-right);
+  width: var(--arrow-width); height: var(--arrow-height); color: var(--accent); }
+.steps { margin-top: var(--s8); padding: 0; list-style: none; counter-reset: step; }
+.steps li { display: flex; align-items: center; gap: var(--s5); min-height: var(--bar); counter-increment: step; font-size: var(--text-large); }
+.steps li + li { border-top: var(--hair) solid var(--line); }
+.steps li::before { content: counter(step); flex: none; width: var(--number); color: var(--accent); font-size: var(--text-section); font-weight: var(--heavy); }
+
+/* One picture */
+.look img { display: block; width: 100%; height: auto; border: var(--hair) solid var(--line); border-radius: var(--round-image); }
+.look p { margin: var(--s5) 0; }
